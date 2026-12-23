@@ -1,0 +1,1019 @@
+// Shared reactive app state + polling. Uses Svelte 5 runes (`.svelte.ts`).
+
+import * as api from './ipc';
+import { resolveOutbound } from './outbound';
+import { ProxySwitchCoordinator } from './proxy-switch';
+import { theme } from './theme.svelte';
+import type {
+  AppInfo,
+  AppPrefs,
+  ConnectionEntry,
+  CoreStatus,
+  EgressInfo,
+  LogLine,
+  ProfileSummary,
+  ProxyMap,
+  RuleMode,
+  RuntimeMetrics,
+  TrafficPoint,
+  TrafficStats,
+  UpdateReport,
+} from './ipc';
+
+export interface Toast {
+  kind: 'ok' | 'err' | 'info';
+  text: string;
+  id: number;
+}
+
+export type Tab = 'dashboard' | 'proxies' | 'profiles' | 'traffic' | 'logs' | 'settings';
+
+/**
+ * Right-hand slide-over opened from the dashboard. `proxies` focuses one
+ * strategy group (the rest stay collapsed); `profiles` offers quick
+ * subscription switching, refresh and import without leaving the dashboard.
+ */
+export type DrawerState =
+  | { kind: 'proxies'; group: string | null }
+  | { kind: 'profiles' };
+
+/**
+ * Dashboard tiles (id = stable key, label = shown in the editor).
+ * `span` is how many of the 12 grid columns the tile occupies
+ * (3 = quarter, 5 / 7 = the bottom row, 6 = half); `tall` tiles span the two
+ * bottom rows so the dashboard fills the window without a black hole below.
+ *
+ * DIY cards are extra tiles the user adds from the card library. They start
+ * **hidden** (see `DEFAULT_DASH_HIDDEN`) so a fresh dashboard keeps the
+ * designed layout until the user opts in.
+ */
+export const DASH_CARDS = [
+  { id: 'status', label: '连接指挥', span: 6, tall: false, diy: false },
+  { id: 'traffic', label: '实时流量', span: 6, tall: false, diy: false },
+  // The two compact switch tiles share a row of their own (half width each),
+  // so their 50 px height is never stretched to match a taller neighbour.
+  { id: 'sysproxy', label: '系统代理', span: 6, tall: false, diy: false },
+  { id: 'tun', label: '虚拟网卡', span: 6, tall: false, diy: false },
+  { id: 'services', label: '服务连通性', span: 6, tall: false, diy: false },
+  { id: 'config', label: '配置与流量', span: 6, tall: false, diy: false },
+  { id: 'connections', label: '实时连接', span: 7, tall: true, diy: false },
+  { id: 'groups', label: '策略组', span: 5, tall: false, diy: false },
+  { id: 'system', label: '系统与网络', span: 5, tall: false, diy: false },
+  // DIY cards (hidden by default, user can add them from the card library)
+  { id: 'today', label: '今日流量', span: 3, tall: false, diy: true },
+  { id: 'week', label: '近 7 天流量', span: 6, tall: false, diy: true },
+  { id: 'top_rank', label: '流量排行', span: 6, tall: false, diy: true },
+  { id: 'quick_speed', label: '快捷测速', span: 3, tall: false, diy: true },
+  { id: 'kernel_info', label: '内核与版本', span: 3, tall: false, diy: true },
+  { id: 'quick_actions', label: '快捷操作', span: 3, tall: false, diy: true },
+  { id: 'mini_logs', label: '实时日志', span: 6, tall: false, diy: true },
+  { id: 'uptime', label: '运行计时', span: 3, tall: false, diy: true },
+] as const;
+
+export type DashCardId = (typeof DASH_CARDS)[number]['id'];
+
+/** Grid columns a tile spans (12-column Bento grid; see `.bento` in app.css). */
+export function dashCardSpan(id: DashCardId): number {
+  return DASH_CARDS.find((c) => c.id === id)?.span ?? 3;
+}
+
+/** `true` when the tile spans the two bottom rows (the connection table). */
+export function dashCardTall(id: DashCardId): boolean {
+  return DASH_CARDS.find((c) => c.id === id)?.tall ?? false;
+}
+
+/** Narrowest / widest a tile may be resized to (12-column Bento grid). */
+export const DASH_SPAN_MIN = 3;
+export const DASH_SPAN_MAX = 12;
+
+const DASH_KEY = 'aether-clash-dash-layout';
+/**
+ * Current layout schema.
+ * 4 → 5: the DIY cards arrived. A stored v4 layout never had them, so they are
+ * added hidden instead of silently doubling the dashboard's height.
+ */
+const DASH_VERSION = 5;
+const DEFAULT_DASH_ORDER: DashCardId[] = DASH_CARDS.map((c) => c.id);
+/** DIY cards start hidden; the user adds them from the card library. */
+const DEFAULT_DASH_HIDDEN: DashCardId[] = DASH_CARDS.filter((c) => c.diy).map((c) => c.id);
+
+/**
+ * Schema 3 (the 4-card-per-row grid) → current (hero + dual-track traffic).
+ * Several old tiles were merged, so the saved *order* is dropped, but the
+ * user's *hidden* choices are carried over: a new tile stays hidden when every
+ * old tile that fed into it was hidden.
+ */
+function migrateDashLayout(v: number, hidden: string[]): DashCardId[] | null {
+  if (v !== 3) return null;
+  const sourcesOf: Partial<Record<DashCardId, string[]>> = {
+    status: ['status', 'outbound'],
+    traffic: ['upload', 'download'],
+    sysproxy: ['sysproxy'],
+    tun: ['tun'],
+    services: ['services'],
+    config: ['config'],
+    connections: ['connections'],
+    groups: ['groups'],
+    system: ['lanip', 'memory'],
+  };
+  const hiddenSet = new Set(hidden);
+  return (Object.entries(sourcesOf) as [DashCardId, string[]][])
+    .filter(([, sources]) => sources.every((src) => hiddenSet.has(src)))
+    .map(([id]) => id);
+}
+
+/** Keep only the sizes that describe a known card with a usable span. */
+function sanitizeDashSizes(
+  raw: Record<string, { span: number; tall: boolean }> | undefined,
+  valid: Set<string>,
+): Partial<Record<DashCardId, { span: number; tall: boolean }>> {
+  const out: Partial<Record<DashCardId, { span: number; tall: boolean }>> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [id, size] of Object.entries(raw)) {
+    if (!valid.has(id) || !size || typeof size !== 'object') continue;
+    const span = Number(size.span);
+    if (!Number.isInteger(span) || span < DASH_SPAN_MIN || span > DASH_SPAN_MAX) continue;
+    out[id as DashCardId] = { span, tall: size.tall === true };
+  }
+  return out;
+}
+
+/** Single poll cadence: status + traffic + metrics + proxies in one tick. */
+const POLL_INTERVAL_MS = 2500;
+/** The health probe runs every Nth tick (≈ 5 s). */
+const HEALTH_EVERY_TICKS = 2;
+/** Traffic statistics refresh every Nth tick (≈ 10 s). */
+const STATS_EVERY_TICKS = 4;
+/** Connections / logs refresh every Nth tick (≈ 5 s). */
+const CONNECTIONS_EVERY_TICKS = 2;
+/** Delay before retrying an exit that did not answer. */
+const EGRESS_RETRY_MS = 15_000;
+/** Minimum gap between probes when the exit itself changed. */
+const EGRESS_MIN_GAP_MS = 1_500;
+
+class AppStore {
+  info = $state<AppInfo | null>(null);
+  status = $state<CoreStatus | null>(null);
+  profiles = $state<ProfileSummary[]>([]);
+  ruleMode = $state<RuleMode>('rule');
+  busy = $state<string | null>(null);
+  /** Labels of the actions currently in flight (oldest first). */
+  private busyStack: string[] = [];
+  /** Label of the kernel / proxy state change in flight, if any. */
+  private exclusiveBusy: string | null = null;
+  /**
+   * `true` while the backend is switching the proxy mode on its own thread
+   * (tray menu, launch-time restore) or the mode machine has a pending
+   * transition. Polled with the status; the UI must not start another kernel /
+   * proxy operation while it holds.
+   */
+  backendSwitching = $state(false);
+  toast = $state<Toast | null>(null);
+  health = $state<string | null>(null);
+  traffic = $state<TrafficPoint[]>([]);
+  logs = $state<LogLine[]>([]);
+  connections = $state<ConnectionEntry[]>([]);
+  lastReport = $state<UpdateReport | null>(null);
+  metrics = $state<RuntimeMetrics | null>(null);
+  proxies = $state<ProxyMap>({});
+  tab = $state<Tab>('dashboard');
+  /** Cumulative session totals (derived from the traffic ring, not fake). */
+  totalUp = $state(0);
+  totalDown = $state(0);
+  /** Dashboard card visibility + order (editable via the ✎ button). */
+  dashOrder = $state<DashCardId[]>([...DEFAULT_DASH_ORDER]);
+  dashHidden = $state<DashCardId[]>([...DEFAULT_DASH_HIDDEN]);
+  dashEditing = $state(false);
+  /** Custom sizes for each card (persisted). */
+  dashSizes = $state<Partial<Record<DashCardId, { span: number; tall: boolean }>>>({});
+  /** Card library dialog visibility. */
+  dashLibraryOpen = $state(false);
+  /** Drag-and-drop state: the card being dragged / the card it would land on. */
+  dashDragging = $state<DashCardId | null>(null);
+  dashDragOver = $state<DashCardId | null>(null);
+  /** Quick appearance popover visibility (header palette button). */
+  appearanceOpen = $state(false);
+  /** Shared node-switch coordinator across 代理 page and dashboard drawer. */
+  readonly proxySwitch = new ProxySwitchCoordinator({
+    session: () => this.sessionId,
+    select: (group, name) => this.runVoid('切换节点', () => api.selectProxy(group, name)),
+    list: () => api.listProxies(),
+  });
+
+  /** Slide-over drawer opened from the dashboard (null = closed). */
+  drawer = $state<DrawerState | null>(null);
+  /** Launch preferences (auto start kernel / restore last mode). */
+  prefs = $state<AppPrefs | null>(null);
+  /** Persistent traffic statistics for the 流量统计 page. */
+  stats = $state<TrafficStats | null>(null);
+  /** Public egress IP + geo (null until the first probe answers). */
+  egress = $state<EgressInfo | null>(null);
+  /**
+   * Kernel session counter: bumped every time a new kernel process starts
+   * (stopped → running, or a re-apply that restarts it). Anything cached per
+   * session (service delays, egress IP) must be discarded when it changes — a
+   * restart can select the *same* node name.
+   */
+  sessionId = $state(0);
+  /** Group the 代理 page should scroll to and expand (set by the dashboard). */
+  focusGroup = $state<string | null>(null);
+  /** Egress probes currently running (a stale one may overlap a current one). */
+  private egressInFlight = 0;
+  /** Key the displayed `egress` belongs to (`''` when nothing is shown). */
+  private egressKeyShown = '';
+  /** Last key seen by `refreshEgress` (to detect that the exit changed). */
+  private egressKeySeen = '';
+  /** Key of the newest probe that was started. */
+  private egressKeyProbed = '';
+  private egressProbedAt = 0;
+
+  initTheme(): void {
+    theme.init();
+  }
+
+  disposeTheme(): void {
+    theme.dispose();
+  }
+
+  /** Toggle light/dark quickly (auto → opposite of current). */
+  toggleTheme(): void {
+    theme.setMode(theme.resolved === 'dark' ? 'light' : 'dark');
+  }
+
+  loadDashLayout(): void {
+    let raw: string | null = null;
+    try {
+      raw = localStorage.getItem(DASH_KEY);
+    } catch {
+      /* ignore */
+    }
+    if (!raw) return;
+    try {
+      const p = JSON.parse(raw) as {
+        v?: number;
+        order?: string[];
+        hidden?: string[];
+        sizes?: Record<string, { span: number; tall: boolean }>;
+      };
+      const valid = new Set<string>(DEFAULT_DASH_ORDER);
+      const migrated = migrateDashLayout(p.v ?? 0, p.hidden ?? []);
+      if (p.v === DASH_VERSION) {
+        const order = (p.order ?? []).filter((x): x is DashCardId => valid.has(x));
+        // Keep any newly added cards at the end.
+        for (const id of DEFAULT_DASH_ORDER) if (!order.includes(id)) order.push(id);
+        this.dashOrder = order;
+        this.dashHidden = (p.hidden ?? []).filter((x): x is DashCardId => valid.has(x));
+        this.dashSizes = sanitizeDashSizes(p.sizes, valid);
+      } else if (p.v === DASH_VERSION - 1) {
+        // v4 had no DIY cards: keep the user's order, hidden set and sizes, and
+        // add the new cards hidden (they would otherwise double the dashboard).
+        const order = (p.order ?? []).filter((x): x is DashCardId => valid.has(x));
+        for (const id of DEFAULT_DASH_ORDER) if (!order.includes(id)) order.push(id);
+        const hidden = new Set((p.hidden ?? []).filter((x): x is DashCardId => valid.has(x)));
+        for (const id of DEFAULT_DASH_HIDDEN) hidden.add(id);
+        this.dashOrder = order;
+        this.dashHidden = [...hidden];
+        this.dashSizes = sanitizeDashSizes(p.sizes, valid);
+      } else if (migrated) {
+        // Merged layout: default order, hidden choices preserved.
+        this.dashOrder = [...DEFAULT_DASH_ORDER];
+        const hidden = new Set(migrated.filter((x) => valid.has(x)));
+        for (const id of DEFAULT_DASH_HIDDEN) hidden.add(id);
+        this.dashHidden = [...hidden];
+        this.dashSizes = {};
+      }
+    } catch {
+      /* corrupt → defaults */
+    }
+  }
+
+  private saveDashLayout(): void {
+    try {
+      localStorage.setItem(
+        DASH_KEY,
+        JSON.stringify({
+          v: DASH_VERSION,
+          order: this.dashOrder,
+          hidden: this.dashHidden,
+          sizes: this.dashSizes,
+        }),
+      );
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /**
+   * Move a card one step up/down **in the visible list**. Hidden cards keep
+   * their slots: only the two visible cards swap positions inside `dashOrder`,
+   * so what the user sees moves and what is persisted matches it (no "clicked
+   * 上移, nothing happened" when the neighbour slot is hidden).
+   */
+  moveDashCard(id: DashCardId, dir: -1 | 1): void {
+    const visible = this.dashOrder.filter((x) => !this.dashHidden.includes(x));
+    const i = visible.indexOf(id);
+    const j = i + dir;
+    if (i < 0 || j < 0 || j >= visible.length) return;
+    const a = this.dashOrder.indexOf(visible[i]);
+    const b = this.dashOrder.indexOf(visible[j]);
+    if (a < 0 || b < 0) return;
+    const next = [...this.dashOrder];
+    [next[a], next[b]] = [next[b], next[a]];
+    this.dashOrder = next;
+    this.saveDashLayout();
+  }
+
+  resetDashLayout(): void {
+    this.dashOrder = [...DEFAULT_DASH_ORDER];
+    this.dashHidden = [...DEFAULT_DASH_HIDDEN];
+    this.dashSizes = {};
+    this.dashEditing = false;
+    this.dashDragging = null;
+    this.dashDragOver = null;
+    this.saveDashLayout();
+  }
+
+  /**
+   * Drop `fromId` onto `toId`, reordering the **visible** cards.
+   *
+   * Hidden cards keep their slots (as in [`moveDashCard`]): the move is applied
+   * to the visible subsequence and written back, so what the user sees is what
+   * moves and what is persisted matches it.
+   */
+  moveDashCardTo(fromId: DashCardId, toId: DashCardId): void {
+    if (fromId === toId) return;
+    const visible = this.dashOrder.filter((x) => !this.dashHidden.includes(x));
+    const from = visible.indexOf(fromId);
+    const to = visible.indexOf(toId);
+    if (from < 0 || to < 0) return;
+
+    const reordered = [...visible];
+    const [moved] = reordered.splice(from, 1);
+    reordered.splice(to, 0, moved);
+    let i = 0;
+    this.dashOrder = this.dashOrder.map((id) =>
+      this.dashHidden.includes(id) ? id : reordered[i++],
+    );
+    this.saveDashLayout();
+  }
+
+  /** Update the size of a card (span is clamped to the grid's range). */
+  setDashCardSize(id: DashCardId, span: number, tall: boolean): void {
+    const wanted = Math.round(span);
+    const clamped = Number.isFinite(wanted)
+      ? Math.max(DASH_SPAN_MIN, Math.min(DASH_SPAN_MAX, wanted))
+      : DASH_SPAN_MIN;
+    this.dashSizes[id] = { span: clamped, tall };
+    this.saveDashLayout();
+  }
+
+  /** Drop the custom size of a card (back to the designed one). */
+  resetDashCardSize(id: DashCardId): void {
+    if (!(id in this.dashSizes)) return;
+    const next = { ...this.dashSizes };
+    delete next[id];
+    this.dashSizes = next;
+    this.saveDashLayout();
+  }
+
+  /** Get the effective span of a card (custom or default). */
+  getDashCardSpan(id: DashCardId): number {
+    return this.dashSizes[id]?.span ?? dashCardSpan(id);
+  }
+
+  /** Get the effective tall flag of a card (custom or default). */
+  isDashCardTall(id: DashCardId): boolean {
+    return this.dashSizes[id]?.tall ?? dashCardTall(id);
+  }
+
+  /** Add a card from the library (or bring a hidden one back). */
+  addDashCard(id: DashCardId): void {
+    if (this.dashHidden.includes(id)) {
+      this.dashHidden = this.dashHidden.filter((x) => x !== id);
+      this.saveDashLayout();
+    } else if (!this.dashOrder.includes(id)) {
+      // Card not in order at all (a future card that shipped hidden)
+      this.dashOrder = [...this.dashOrder, id];
+      this.saveDashLayout();
+    }
+  }
+
+  /** Remove a card from the dashboard (any card can be removed). */
+  removeDashCard(id: DashCardId): void {
+    if (!this.dashHidden.includes(id)) {
+      this.dashHidden = [...this.dashHidden, id];
+      this.saveDashLayout();
+    }
+  }
+
+  go(tab: Tab, focusGroup?: string): void {
+    // Navigating is a page-level action: a dashboard drawer never survives it.
+    this.drawer = null;
+    this.tab = tab;
+    // Only meaningful for the 代理 page; never leak a stale target elsewhere.
+    this.focusGroup = tab === 'proxies' ? (focusGroup ?? null) : null;
+  }
+
+  /** Open the right-hand slide-over from the dashboard. */
+  openDrawer(next: DrawerState): void {
+    this.drawer = next;
+  }
+
+  closeDrawer(): void {
+    this.drawer = null;
+  }
+
+  /** Hand the pending 代理 target to the page (it clears it once applied). */
+  takeFocusGroup(): string | null {
+    return this.focusGroup;
+  }
+
+  clearFocusGroup(): void {
+    this.focusGroup = null;
+  }
+
+  private toastSeq = 0;
+  private toastTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Single poll loop (status + traffic + metrics + proxies), see `pollTick`. */
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private pollBusy = false;
+  private pollTicks = 0;
+  private started = false;
+  /**
+   * Per-source request sequence. Every `await` result is committed only when
+   * no newer request for that source has been issued meanwhile, so a slow
+   * response can never overwrite fresher state (e.g. rings cleared after the
+   * kernel stopped).
+   */
+  private seq = { status: 0, traffic: 0, metrics: 0, proxies: 0, connections: 0, logs: 0, egress: 0, ruleMode: 0 };
+
+  /** `true` while the kernel is believed to be serving traffic. */
+  private kernelIsRunning(): boolean {
+    const state = this.status?.kernel_state;
+    return state === 'running' || state === 'verifying';
+  }
+
+  /**
+   * Forget everything that belongs to a kernel session (traffic ring, totals,
+   * proxy map, live connections). Idempotent and allocation-free when already
+   * empty, so the 2.5 s poll does not churn reactive state while the kernel is
+   * stopped.
+   */
+  private dropSessionData(): void {
+    this.seq.traffic += 1;
+    this.seq.proxies += 1;
+    this.seq.connections += 1;
+    if (this.traffic.length) this.traffic = [];
+    if (this.totalUp !== 0) this.totalUp = 0;
+    if (this.totalDown !== 0) this.totalDown = 0;
+    if (Object.keys(this.proxies).length) this.proxies = {};
+    if (this.connections.length) this.connections = [];
+  }
+
+  notify(kind: Toast['kind'], text: string): void {
+    this.toastSeq += 1;
+    this.toast = { kind, text, id: this.toastSeq };
+    if (this.toastTimer) clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => {
+      this.toast = null;
+    }, kind === 'err' ? 6000 : 3200);
+  }
+
+  dismissToast(): void {
+    this.toast = null;
+  }
+
+  /** Run an action with a busy label and toast-on-error. Returns null on failure. */
+  async run<T>(label: string, fn: () => Promise<T>): Promise<T | null> {
+    this.busyStack.push(label);
+    this.busy = label;
+    try {
+      return await fn();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.notify('err', `${label}失败：${msg}`);
+      return null;
+    } finally {
+      // `busy` only clears when the *last* pending action finishes: a second
+      // action completing early must not re-enable the controls while the first
+      // one (e.g. a TUN switch waiting for UAC) is still running.
+      const i = this.busyStack.lastIndexOf(label);
+      if (i >= 0) this.busyStack.splice(i, 1);
+      this.busy = this.busyStack.length ? this.busyStack[this.busyStack.length - 1] : null;
+    }
+  }
+
+  /**
+   * [`run`] for actions that change kernel / proxy state. Only one of them may
+   * be in flight at a time: the backend serialises them, and starting a second
+   * one while the first waits for an administrator prompt is exactly how the
+   * UI ends up showing one mode while another kernel runs.
+   *
+   * A switch the backend started on its own (tray menu, launch-time restore)
+   * counts as "one in flight" too — it is not visible in the frontend's own
+   * state, only through `backendSwitching`.
+   */
+  async runExclusive<T>(label: string, fn: () => Promise<T>): Promise<T | null> {
+    if (this.exclusiveBusy) {
+      this.notify('info', `正在${this.exclusiveBusy}，请稍候`);
+      return null;
+    }
+    if (this.backendSwitching) {
+      this.notify('info', '后台正在切换代理模式（例如等待管理员授权），请稍候');
+      return null;
+    }
+    this.exclusiveBusy = label;
+    try {
+      return await this.run(label, fn);
+    } finally {
+      this.exclusiveBusy = null;
+    }
+  }
+
+  /** Like [`run`], for commands that return nothing: `true` on success. */
+  async runVoid(label: string, fn: () => Promise<void>): Promise<boolean> {
+    const res = await this.run<boolean>(label, async () => {
+      await fn();
+      return true;
+    });
+    return res === true;
+  }
+
+  /** Like [`runExclusive`], for commands that return nothing: `true` on success. */
+  async runExclusiveVoid(label: string, fn: () => Promise<void>): Promise<boolean> {
+    const res = await this.runExclusive<boolean>(label, async () => {
+      await fn();
+      return true;
+    });
+    return res === true;
+  }
+
+  async refreshStatus(): Promise<void> {
+    const seq = ++this.seq.status;
+    let next: CoreStatus;
+    try {
+      next = await api.coreStatus();
+    } catch (e) {
+      // Status polling must never spam toasts; surface once via health banner.
+      if (seq === this.seq.status) {
+        this.health = `无法读取内核状态：${e instanceof Error ? e.message : String(e)}`;
+      }
+      return;
+    }
+    if (seq !== this.seq.status) return; // superseded by a newer poll
+
+    const wasRunning = this.kernelIsRunning();
+    const prevLastGood = this.status?.last_good ?? null;
+    const prevMode = this.status?.mode ?? null;
+    this.status = next;
+    const running = this.kernelIsRunning();
+    // A new kernel process: the kernel just came up, a profile was (re-)applied
+    // (`start_or_reload_main` restarts it), or a TUN switch replaced it with
+    // the helper-owned kernel. Same node names, but every cached per-session
+    // value (delays, egress IP) belongs to the previous process.
+    const restarted =
+      !wasRunning ||
+      next.last_good !== prevLastGood ||
+      (prevMode !== next.mode && (prevMode === 'tun' || next.mode === 'tun'));
+    if (running && restarted) {
+      this.sessionId += 1;
+    }
+    if (!(running && wasRunning)) {
+      // Either the kernel just stopped or a new session started: the rings and
+      // the proxy map belong to the old session. Bumping the sequences makes
+      // any in-flight sample of that session get dropped on arrival.
+      this.dropSessionData();
+    }
+
+    // Satellite data for this snapshot (each guarded by its own sequence).
+    await Promise.all([
+      running ? this.refreshTraffic() : Promise.resolve(),
+      this.refreshMetrics(),
+      // The proxy map + actual kernel rule mode drive the dashboard's group
+      // shortcuts, outbound pills and speed test. Reading `GET /configs` from
+      // mihomo keeps tray-reopened windows and custom overrides in sync.
+      running ? this.refreshProxies() : Promise.resolve(),
+      running ? this.refreshRuleMode() : Promise.resolve(),
+      this.refreshBackendSwitching(),
+    ]);
+
+    // Never awaited: the probe is a network round-trip that may take seconds,
+    // and the status poll must not stall behind it. `refreshEgress` itself
+    // decides whether a probe is needed (see its guards).
+    void this.refreshEgress();
+  }
+
+  async refreshRuleMode(): Promise<void> {
+    const seq = ++this.seq.ruleMode;
+    try {
+      const mode = await api.getRuleMode();
+      if (seq !== this.seq.ruleMode || !this.kernelIsRunning()) return;
+      if (mode === 'rule' || mode === 'global' || mode === 'direct') {
+        this.ruleMode = mode;
+      }
+    } catch {
+      /* keep current mode when controller is temporarily unreachable */
+    }
+  }
+
+  /**
+   * Is the backend switching the proxy mode on its own (tray menu, launch-time
+   * restore) or holding a pending transition? Such a switch may be waiting
+   * behind an administrator prompt, so the UI must not start another kernel /
+   * proxy operation until it is over.
+   */
+  async refreshBackendSwitching(): Promise<void> {
+    try {
+      this.backendSwitching = await api.modeSwitchActive();
+    } catch {
+      /* best effort: an older backend simply never reports a switch */
+    }
+  }
+
+  async refreshProfiles(): Promise<void> {
+    try {
+      this.profiles = await api.listProfiles();
+    } catch {
+      /* handled by caller when needed */
+    }
+  }
+
+  async refreshTraffic(): Promise<void> {
+    if (!this.kernelIsRunning()) {
+      this.dropSessionData();
+      return;
+    }
+    const seq = ++this.seq.traffic;
+    try {
+      const pts = await api.trafficRecent(60);
+      // Drop a stale sample: a newer request was issued, or the kernel stopped
+      // while this one was in flight.
+      if (seq !== this.seq.traffic || !this.kernelIsRunning()) return;
+      this.traffic = pts;
+      // Each sample is the controller's per-second rate (bytes/s). Summing the
+      // ring (≈ last 60 s) gives a real "近 60 秒流量" figure — no accumulation
+      // guesses, no fake numbers.
+      this.totalUp = pts.reduce((a, p) => a + p.up, 0);
+      this.totalDown = pts.reduce((a, p) => a + p.down, 0);
+    } catch {
+      /* kernel may have just stopped */
+    }
+  }
+
+  async refreshMetrics(): Promise<void> {
+    const seq = ++this.seq.metrics;
+    try {
+      const m = await api.runtimeMetrics();
+      if (seq !== this.seq.metrics) return;
+      this.metrics = m;
+    } catch {
+      /* metrics are best-effort */
+    }
+  }
+
+  /**
+   * Apply a proxy map that a caller has just read back from the kernel
+   * (verified node switch). Bumps the proxy sequence so an older in-flight
+   * refresh cannot overwrite the newer answer.
+   */
+  applyProxies(map: ProxyMap): void {
+    if (!this.kernelIsRunning()) return;
+    this.seq.proxies += 1;
+    this.proxies = map;
+  }
+
+  /** Refresh the proxy map (dashboard speed test + group shortcuts). */
+  async refreshProxies(): Promise<void> {
+    if (!this.kernelIsRunning()) {
+      this.dropSessionData();
+      return;
+    }
+    const seq = ++this.seq.proxies;
+    try {
+      const map = await api.listProxies();
+      if (seq !== this.seq.proxies || !this.kernelIsRunning()) return;
+      this.proxies = map;
+    } catch {
+      /* kernel may be transitioning */
+    }
+  }
+
+  async refreshLogs(limit = 200): Promise<void> {
+    const seq = ++this.seq.logs;
+    try {
+      const lines = await api.logsRecent(limit);
+      if (seq !== this.seq.logs) return;
+      this.logs = lines;
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async refreshConnections(): Promise<void> {
+    if (!this.kernelIsRunning()) {
+      this.connections = [];
+      return;
+    }
+    const seq = ++this.seq.connections;
+    try {
+      const resp = await api.connections();
+      if (seq !== this.seq.connections || !this.kernelIsRunning()) return;
+      this.connections = resp.connections ?? [];
+    } catch {
+      if (seq === this.seq.connections) this.connections = [];
+    }
+  }
+
+  /**
+   * Probe the public egress IP.
+   *
+   * The answer is only valid for the exit it was measured through, so:
+   * * the key covers everything that can change the exit — kernel session,
+   *   proxy mode, outbound (rule / global / direct) mode and **every** group's
+   *   current selection;
+   * * when the key changes, the displayed answer is dropped at once and any
+   *   probe still running for the previous exit is invalidated;
+   * * a reply is committed only when it is still the newest request **and** the
+   *   key is unchanged, so a late answer can never land on another exit;
+   * * a failed probe shows nothing and is retried after [`EGRESS_RETRY_MS`].
+   */
+  async refreshEgress(): Promise<void> {
+    const key = this.egressKey();
+    if (key !== this.egressKeySeen) {
+      // The exit changed: what is on screen was measured through the previous
+      // one, and any answer still in flight for it is stale.
+      this.egressKeySeen = key;
+      this.egressKeyShown = '';
+      if (this.egress) this.egress = null;
+      this.seq.egress += 1;
+    }
+    if (this.egressKeyShown === key) return; // the shown answer is current
+    // A probe for *this* exit already runs; one for a previous exit does not
+    // block the current one (it can only be discarded).
+    if (this.egressInFlight > 0 && this.egressKeyProbed === key) return;
+    const since = Date.now() - this.egressProbedAt;
+    if (since < (key === this.egressKeyProbed ? EGRESS_RETRY_MS : EGRESS_MIN_GAP_MS)) return;
+
+    const seq = ++this.seq.egress;
+    this.egressInFlight += 1;
+    this.egressKeyProbed = key;
+    try {
+      const info = await api.egressIpInfo();
+      // Superseded while in flight (exit changed again): never commit.
+      if (seq !== this.seq.egress || key !== this.egressKey()) return;
+      if (info) {
+        this.egress = info;
+        this.egressKeyShown = key;
+      }
+    } catch {
+      /* best-effort: nothing is shown, the next poll retries */
+    } finally {
+      this.egressInFlight -= 1;
+      // Only the newest probe sets the retry clock (a stale one finishing late
+      // must not postpone the probe for the current exit).
+      if (seq === this.seq.egress) this.egressProbedAt = Date.now();
+    }
+  }
+
+  /** Everything that can change the exit the probe goes through. */
+  private egressKey(): string {
+    const target = resolveOutbound(this.proxies, this.ruleMode);
+    return [
+      this.sessionId,
+      // A restart (new config version) can change the exit even when the node
+      // name stays the same.
+      this.status?.last_good ?? '',
+      // `verifying` → `running` is not a new exit: collapse both to `up`.
+      this.kernelIsRunning() ? 'up' : 'down',
+      this.status?.mode ?? '',
+      this.ruleMode,
+      // The group the mode routes through and the node it finally selects
+      // (same resolver as the dashboard's status card and probes).
+      target.entry ?? '',
+      target.node ?? '',
+      target.unresolved ?? '',
+    ].join('|');
+  }
+
+  async checkHealth(): Promise<void> {
+    try {
+      const msg = await api.kernelHealthCheck();
+      if (msg) {
+        // Read-only probe: the Rust background monitor performs the actual
+        // recovery (restoring the system proxy), so the UI only surfaces it.
+        this.health = msg;
+        await this.refreshStatus();
+        await this.refreshProfiles();
+      } else if (this.health) {
+        this.health = null;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async bootstrap(): Promise<void> {
+    this.busy = '加载中';
+    try {
+      const [info, lockRaw] = await Promise.all([api.appInfo(), api.coreLock()]);
+      this.info = info;
+      try {
+        const lock = JSON.parse(lockRaw) as { version?: string };
+        if (lock.version && this.info) {
+          this.info = { ...this.info, kernel_version: lock.version };
+        }
+      } catch {
+        /* lock parse is best-effort */
+      }
+      await Promise.all([this.refreshStatus(), this.refreshProfiles(), this.refreshPrefs()]);
+      this.loadDashLayout();
+      // First egress probe runs in the background: it must never delay the
+      // first frame (it is a network round-trip through the tunnel).
+      void this.refreshEgress();
+    } catch (e) {
+      this.notify('err', `初始化失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      this.busy = null;
+    }
+    // The poll loop is deliberately **not** started here: the caller owns that
+    // decision. A window that was hidden while this was still in flight must
+    // not come back to life on its own when it finishes (see the floating
+    // ball, which starts polling only while it is visible).
+  }
+
+  /**
+   * Start the shared poll loop (idempotent). Separate from `bootstrap` so the
+   * caller decides when collection begins — and so a window that was hidden
+   * mid-bootstrap does not resume by itself.
+   */
+  startPolling(): void {
+    if (this.started) return;
+    this.started = true;
+    this.pollTicks = 0;
+    this.pollTimer = setInterval(() => {
+      void this.pollTick();
+    }, POLL_INTERVAL_MS);
+  }
+
+  /**
+   * One poll tick: kernel status plus the traffic ring, runtime metrics and the
+   * proxy map that belong to that snapshot — one round of IPC instead of three
+   * independent timers. The health probe runs every other tick (≈ 5 s) and the
+   * traffic statistics every fourth (≈ 10 s). Ticks never overlap, and every
+   * response is dropped if a newer one already won.
+   */
+  private async pollTick(): Promise<void> {
+    if (this.pollBusy) return;
+    this.pollBusy = true;
+    try {
+      await this.refreshStatus();
+      this.pollTicks += 1;
+      // The probe is read-only: when it reports nothing, the status we already
+      // fetched this tick stands; only a non-null message triggers a re-read
+      // (and `checkHealth` does that re-read itself).
+      if (this.pollTicks % HEALTH_EVERY_TICKS === 0) await this.checkHealth();
+      if (this.pollTicks % STATS_EVERY_TICKS === 0) {
+        // The tray can flip the floating ball / close behaviour behind the
+        // window's back: re-read the preferences so the switches stay honest.
+        await Promise.all([this.refreshStats(), this.refreshPrefs()]);
+      }
+      if (this.pollTicks % CONNECTIONS_EVERY_TICKS === 0 && this.tab === 'dashboard') {
+        // The dashboard's live-connection table and its "最近请求" tab. Other
+        // views poll what they show themselves (the 请求 page has its own
+        // timers), so the shared loop must not overwrite their buffers.
+        await Promise.all([this.refreshConnections(), this.refreshLogs(120)]);
+      }
+    } catch {
+      /* refreshStatus/checkHealth handle their own failures */
+    } finally {
+      this.pollBusy = false;
+    }
+  }
+
+  stopPolling(): void {
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    this.pollTimer = null;
+    this.pollBusy = false;
+    this.started = false;
+    // Invalidate everything still in flight: the store is going away.
+    this.seq.status += 1;
+    this.seq.traffic += 1;
+    this.seq.metrics += 1;
+    this.seq.proxies += 1;
+    this.seq.connections += 1;
+    this.seq.logs += 1;
+    this.seq.egress += 1;
+    this.seq.ruleMode += 1;
+  }
+
+  async refreshPrefs(): Promise<void> {
+    try {
+      this.prefs = await api.appPrefsGet();
+    } catch {
+      /* prefs are best-effort at boot */
+    }
+  }
+
+  /** Patch launch preferences and mirror the server's answer. */
+  async setPrefs(patch: {
+    autoStartKernel?: boolean;
+    restoreLastMode?: boolean;
+    closeAction?: api.CloseAction;
+    floatingEnabled?: boolean;
+    floatingPos?: [number, number];
+  }): Promise<boolean> {
+    const next = await this.run('保存设置', () => api.appPrefsSet(patch));
+    if (next) {
+      this.prefs = next;
+      return true;
+    }
+    return false;
+  }
+
+  async refreshStats(): Promise<void> {
+    try {
+      this.stats = await api.trafficStats();
+    } catch {
+      /* statistics are best-effort */
+    }
+  }
+
+  async resetStats(): Promise<void> {
+    const ok = await this.runVoid('重置流量统计', () => api.resetTrafficStats());
+    if (ok) {
+      this.notify('ok', '流量统计已重置');
+      await this.refreshStats();
+    }
+  }
+
+  /** Switch proxy mode (Direct / SystemProxy / Tun). */
+  async setMode(mode: 'direct' | 'system_proxy' | 'tun'): Promise<void> {
+    const res = await this.runExclusive('切换模式', () => api.setMode(mode));
+    if (res) {
+      // `res.mode` is the mode that actually took effect (the backend converges
+      // to direct when the kernel lost the right to use a proxy).
+      if (res.ok) this.notify('ok', `已切换到 ${modeLabel(res.mode)}`);
+      else this.notify('err', res.message ?? `切换到 ${modeLabel(mode)} 失败`);
+    }
+    await this.refreshStatus();
+  }
+
+  async setRuleMode(mode: RuleMode): Promise<void> {
+    const ok = await this.runExclusiveVoid('切换规则模式', () => api.patchMode(mode));
+    if (ok) {
+      this.seq.ruleMode += 1;
+      this.ruleMode = mode;
+      this.notify('ok', `规则模式：${ruleModeLabel(mode)}`);
+      // `global` routes through `GLOBAL`, `direct` through `DIRECT`: both
+      // change the exit, so the egress answer has to be re-derived now (the
+      // poll would otherwise show the previous exit for up to 2.5 s).
+      await this.refreshProxies();
+      void this.refreshEgress();
+    } else {
+      // Whatever is running may already have changed the mode: re-read it.
+      await this.refreshRuleMode();
+    }
+  }
+
+  async kernelStart(): Promise<void> {
+    const active = this.profiles.find((p) => p.meta.active) ?? this.profiles[0];
+    if (!active) {
+      this.notify('err', '请先导入订阅');
+      return;
+    }
+    const report = await this.runExclusive('启动内核', () => api.kernelStart(active.meta.id));
+    if (report) {
+      this.lastReport = report;
+      if (report.outcome.ok) this.notify('ok', `内核已启动（${report.version ?? '—'}）`);
+      else this.notify('err', `启动失败：${report.error ?? '未知错误'}`);
+    }
+    await this.refreshStatus();
+    await this.refreshProfiles();
+  }
+
+  async kernelStop(): Promise<void> {
+    const ok = await this.runExclusiveVoid('停止内核', () => api.kernelStop());
+    if (ok) this.notify('ok', '内核已停止，系统代理已按所有权还原');
+    await this.refreshStatus();
+  }
+}
+
+export function modeLabel(mode: string): string {
+  return mode === 'direct' ? '直连' : mode === 'system_proxy' ? '系统代理' : mode === 'tun' ? 'TUN' : mode;
+}
+
+export function ruleModeLabel(mode: string): string {
+  return mode === 'rule' ? '规则' : mode === 'global' ? '全局' : mode === 'direct' ? '直连' : mode;
+}
+
+export const kernelStateLabel: Record<string, string> = {
+  stopped: '已停止',
+  starting: '启动中',
+  verifying: '验证中',
+  running: '运行中',
+  reloading: '重载中',
+  rolling_back: '回滚中',
+  failed: '失败',
+};
+
+export const store = new AppStore();

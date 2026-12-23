@@ -1,0 +1,16 @@
+{
+  "identifier": "default",
+  "description": "Default capability for the Aether Clash windows: core defaults plus the window controls used by the custom (borderless) title bar and by the floating ball's pointer dragging.",
+  "windows": ["main", "floating"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
+    "core:window:allow-set-always-on-top",
+    "core:window:allow-is-maximized",
+    "core:window:allow-outer-position",
+    "core:window:allow-set-position"
+  ]
+}

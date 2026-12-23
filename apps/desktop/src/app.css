@@ -1,0 +1,1115 @@
+/* ==========================================================================
+   Aether Clash — Material 3 flat design system (FlClash-inspired).
+
+   Design rules (keep it feeling like a desktop utility, not a landing page):
+   • flat matte surfaces, one hairline outline per card — no glows, no
+     gradients, no coloured shadows;
+   • a single accent (`--primary`) for the one primary action per view;
+   • 4 scale steps of type (22 / 14 / 12.5 / 11.5) with tabular numerals;
+   • motion is limited to 120–180 ms colour/opacity transitions.
+
+   Dynamic tokens written by `lib/theme.svelte.ts` onto <html>:
+     --primary --on-primary --primary-container --on-primary-container
+     --primary-soft --primary-ring --accent --accent-2 --accent-grad
+     --wave-stroke --switch-on-track --switch-on-thumb --glow
+
+   Data attributes on <html>:
+     [data-theme="dark"|"light"]  [data-pure-black="on"|"off"]
+     [data-border="none"|"subtle"|"outlined"|"accent"]
+     [data-radius="sharp"|"standard"|"rounded"]
+   ========================================================================== */
+
+:root {
+  --font-sans: 'Inter', system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
+
+  /* ---- dark (default): matte charcoal ---- */
+  --bg: #0f1013;
+  --side: #121317;
+  --card: #191b20;
+  --card-2: #22252d;
+  --card-hover: #2a2d36;
+  --line: rgba(255, 255, 255, 0.05);
+  --line-strong: rgba(255, 255, 255, 0.10);
+  --text: #e6e7ee;
+  --text-strong: #ffffff;
+  --muted: #9a9dab;
+  --faint: #6f7280;
+
+  /* status (tonal pills: soft fill + high-contrast ink) */
+  --ok: #7ce89a;
+  --ok-ink: #0b2e1a;
+  --ok-soft: rgba(124, 232, 154, 0.14);
+  --warn: #f6c86e;
+  --warn-ink: #3a2506;
+  --warn-soft: rgba(246, 200, 110, 0.14);
+  --bad: #fda4af;
+  --bad-ink: #450a18;
+  --bad-soft: rgba(253, 164, 175, 0.14);
+  --info: #a5b4fc;
+
+  /* functional semantic colours (shared by charts, rate read-outs and bars) */
+  --up: #a5b4fc;      /* upload — blue-violet */
+  --down: #6ee7b7;    /* download — emerald */
+  --mem-app: var(--primary);
+  --mem-kernel: #f2b96b;
+
+  /* fallbacks until theme.svelte.ts writes the derived tokens */
+  --primary: #b4c5ff;
+  --on-primary: #152046;
+  --primary-container: #9fb3ff;
+  --on-primary-container: #111b3d;
+  --primary-soft: rgba(180, 197, 255, 0.16);
+  --primary-ring: rgba(180, 197, 255, 0.42);
+  --accent: #b4c5ff;
+  --accent-2: #b4c5ff;
+  /* flat fill (see theme.svelte.ts: the old gradient made the UI look "AI") */
+  --accent-grad: #b4c5ff;
+  --wave-stroke: #b4c5ff;
+  --switch-on-track: #b4c5ff;
+  --switch-on-thumb: #1a2756;
+
+  /* Unified stacking scale: popovers < card library < dashboard drawer <
+     toast < close-confirm modal, so drawer results stay visible while the
+     close confirmation always sits on top. */
+  --z-popover: 40;
+  --z-popover-panel: 41;
+  --z-library: 80;
+  --z-library-panel: 81;
+  --z-drawer: 90;
+  --z-modal-backdrop: 120;
+  --z-modal: 121;
+  --z-toast: 110;
+
+  --radius-card: 18px;
+  --radius-inner: 12px;
+  --radius-xs: 8px;
+  --shadow: 0 10px 28px rgba(0, 0, 0, 0.38);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --tile-shadow: none;
+  /* hairline ring only — no coloured halo */
+  --glow: 0 0 0 1px rgba(180, 197, 255, 0.28);
+  --border-color: rgba(255, 255, 255, 0.06);
+  --border-width: 1px;
+  --window-border: transparent;
+
+  /* ---- layout scale (driven by [data-density] / [data-font-size]) ---- */
+  --gap: 12px;
+  --pad-y: 12px;
+  --pad-x: 14px;
+  --row-pad-y: 4px;
+  --ui-scale: 1;
+
+  /* M3 switch palette */
+  --switch-off-track: #2b2e38;
+  --switch-off-thumb: #8e92a4;
+  --switch-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+
+  color-scheme: dark;
+}
+
+/* ---- interface density ---- */
+[data-density='compact'] {
+  --gap: 8px;
+  --pad-y: 9px;
+  --pad-x: 12px;
+  --row-pad-y: 2px;
+}
+[data-density='relaxed'] {
+  --gap: 16px;
+  --pad-y: 16px;
+  --pad-x: 18px;
+  --row-pad-y: 6px;
+}
+
+/* ---- interface font size (scales the global type scale) ---- */
+[data-font-size='small'] { --ui-scale: 0.92; }
+[data-font-size='standard'] { --ui-scale: 1; }
+[data-font-size='large'] { --ui-scale: 1.1; }
+
+/* ---- light: soft grey-white Material 3 ---- */
+[data-theme='light'] {
+  color-scheme: light;
+  /* Faintly cool paper instead of flat grey: white cards read as raised
+     surfaces rather than floating in a void. */
+  --bg: #f1f4fb;
+  --side: #e8ecf6;
+  --card: #ffffff;
+  --card-2: #f1f4fb;
+  --card-hover: #e5eaf5;
+  --line: rgba(15, 23, 42, 0.07);
+  --line-strong: rgba(15, 23, 42, 0.13);
+  --text: #1c1e25;
+  --text-strong: #0f1116;
+  --muted: #575c6d;
+  --faint: #6d7385;
+
+  --ok: #0b6b34;
+  --ok-ink: #ffffff;
+  --ok-soft: rgba(16, 185, 129, 0.14);
+  --warn: #7a4a05;
+  --warn-ink: #ffffff;
+  --warn-soft: rgba(245, 158, 11, 0.16);
+  --bad: #9f1239;
+  --bad-ink: #ffffff;
+  --bad-soft: rgba(244, 63, 94, 0.12);
+  --info: #3730a3;
+
+  --up: #5458e8;      /* upload — indigo */
+  --down: #0b7a55;    /* download — emerald */
+  --mem-app: var(--primary);
+  --mem-kernel: #e08a2b;
+
+  --shadow: 0 14px 32px rgba(15, 23, 42, 0.16);
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06), 0 4px 10px -4px rgba(15, 23, 42, 0.1);
+  --tile-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 12px 26px -20px rgba(15, 23, 42, 0.32);
+  --border-color: rgba(15, 23, 42, 0.10);
+
+  --switch-off-track: #dfe4f0;
+  --switch-off-thumb: #ffffff;
+  --switch-thumb-shadow: 0 1px 3px rgba(15, 23, 42, 0.3);
+}
+
+/* ---- pure black (AMOLED) override in dark ---- */
+[data-pure-black='on'] {
+  --bg: #000000;
+  --side: #050506;
+  --card: #0c0d10;
+  --card-2: #16171c;
+  --card-hover: #1e2026;
+  --line: rgba(255, 255, 255, 0.05);
+  --line-strong: rgba(255, 255, 255, 0.12);
+  --border-color: rgba(255, 255, 255, 0.07);
+}
+
+/* ---- card radius presets ---- */
+[data-radius='sharp'] {
+  --radius-card: 12px;
+  --radius-inner: 8px;
+  --radius-xs: 6px;
+}
+[data-radius='standard'] {
+  --radius-card: 18px;
+  --radius-inner: 12px;
+  --radius-xs: 8px;
+}
+[data-radius='rounded'] {
+  --radius-card: 26px;
+  --radius-inner: 16px;
+  --radius-xs: 12px;
+}
+
+/* ---- card border style presets ---- */
+[data-border='none'] {
+  --border-color: transparent;
+  --border-width: 1px;
+  --window-border: transparent;
+}
+[data-border='subtle'] {
+  --border-color: rgba(255, 255, 255, 0.06);
+  --window-border: rgba(255, 255, 255, 0.06);
+}
+[data-theme='light'][data-border='subtle'] {
+  --border-color: rgba(15, 23, 42, 0.09);
+  --window-border: rgba(15, 23, 42, 0.09);
+}
+[data-border='outlined'] {
+  --border-color: rgba(255, 255, 255, 0.18);
+  --window-border: rgba(255, 255, 255, 0.16);
+}
+[data-theme='light'][data-border='outlined'] {
+  --border-color: rgba(15, 23, 42, 0.22);
+  --window-border: rgba(15, 23, 42, 0.22);
+}
+[data-border='accent'] {
+  --border-color: var(--primary-ring);
+  --window-border: var(--primary-ring);
+}
+
+/* ---- legacy token aliases ------------------------------------------------
+   Older views were authored against the pre-Bento token names. Aliasing them
+   onto the new tonal tokens keeps every screen on the dynamic palette without
+   touching the markup. Custom properties resolve at use time, so changing
+   --card / --radius-card on <html> flows straight through these aliases. */
+:root {
+  --panel: var(--card);
+  --panel-2: var(--card-2);
+  --panel-solid: var(--card);
+  --radius: var(--radius-card);
+  --radius-sm: var(--radius-inner);
+  --accent-soft: var(--primary-soft);
+  --accent-ring: var(--primary-ring);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: calc(13px * var(--ui-scale));
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  overflow: hidden;
+}
+
+#app {
+  height: 100%;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+/* ---------- Buttons ---------- */
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid var(--line-strong);
+  background: var(--card-2);
+  color: var(--text);
+  border-radius: var(--radius-inner);
+  padding: 8px 14px;
+  cursor: pointer;
+  font-size: calc(12.5px * var(--ui-scale));
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+button:hover:not(:disabled) {
+  background: var(--card-hover);
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+button:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+button.primary {
+  background: var(--primary);
+  border-color: transparent;
+  color: var(--on-primary);
+  font-weight: 600;
+}
+
+button.primary:hover:not(:disabled) {
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+}
+
+button.danger {
+  border-color: transparent;
+  background: var(--bad-soft);
+  color: var(--bad);
+}
+
+button.danger:hover:not(:disabled) {
+  background: var(--bad-soft);
+  filter: brightness(1.12);
+}
+
+button.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}
+
+button.ghost:hover:not(:disabled) {
+  background: var(--card-2);
+  color: var(--text);
+}
+
+button.active {
+  background: var(--primary-soft);
+  border-color: transparent;
+  color: var(--primary);
+}
+
+button.icon-only {
+  padding: 7px;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+}
+
+button.sm {
+  padding: 5px 10px;
+  font-size: calc(11.5px * var(--ui-scale));
+  border-radius: var(--radius-xs);
+}
+
+/* ---------- Inputs ---------- */
+input,
+textarea,
+select {
+  background: var(--card-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-inner);
+  padding: 9px 12px;
+  outline: none;
+  color: var(--text);
+  transition: border-color 0.14s ease;
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--faint);
+}
+
+input:focus,
+textarea:focus,
+select:focus {
+  border-color: var(--primary-ring);
+}
+
+textarea {
+  resize: vertical;
+  font-family: var(--font-mono);
+  font-size: calc(12px * var(--ui-scale));
+  line-height: 1.55;
+}
+
+/* ---------- Typography ---------- */
+h1,
+h2,
+h3 {
+  margin: 0;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-strong);
+}
+
+h1 { font-size: calc(20px * var(--ui-scale)); }
+h2 { font-size: calc(13.5px * var(--ui-scale)); }
+h3 { font-size: calc(12.5px * var(--ui-scale)); }
+
+.muted { color: var(--muted); }
+.faint { color: var(--faint); }
+.mono { font-family: var(--font-mono); }
+.small { font-size: calc(11.5px * var(--ui-scale)); }
+.num { font-variant-numeric: tabular-nums; }
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+a:hover { text-decoration: underline; }
+
+/* ---------- Tonal pills ---------- */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: calc(11px * var(--ui-scale));
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--card-2);
+  color: var(--muted);
+  border: none;
+  white-space: nowrap;
+  line-height: 1.5;
+}
+
+.badge.ok { color: var(--ok-ink); background: var(--ok); }
+.badge.warn { color: var(--warn-ink); background: var(--warn); }
+.badge.bad { color: var(--bad-ink); background: var(--bad); }
+.badge.accent { color: var(--on-primary); background: var(--primary); }
+
+/* Light scheme: tonal status pills (soft fill + dark ink). A solid saturated
+   block on a white canvas reads as an error banner; this stays quiet. */
+[data-theme='light'] .badge.ok { color: var(--ok); background: var(--ok-soft); }
+[data-theme='light'] .badge.warn { color: var(--warn); background: var(--warn-soft); }
+[data-theme='light'] .badge.bad { color: var(--bad); background: var(--bad-soft); }
+
+/* Soft tonal variant (used inside dark cards) */
+.badge.soft-ok { color: var(--ok); background: var(--ok-soft); }
+.badge.soft-warn { color: var(--warn); background: var(--warn-soft); }
+.badge.soft-bad { color: var(--bad); background: var(--bad-soft); }
+.badge.soft-accent { color: var(--primary); background: var(--primary-soft); }
+
+/* Status dot */
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--faint);
+  flex: none;
+  display: inline-block;
+}
+.dot.ok { background: var(--ok); }
+.dot.warn { background: var(--warn); }
+.dot.bad { background: var(--bad); }
+.badge .dot { background: currentColor; }
+
+/* ---------- Surfaces ---------- */
+.panel {
+  background: var(--card);
+  border: var(--border-width) solid var(--border-color);
+  border-radius: var(--radius-card);
+  padding: 16px;
+  box-shadow: var(--tile-shadow);
+}
+
+.panel-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.panel-title h2 {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+/* ---------- Layout helpers ---------- */
+.row { display: flex; align-items: center; gap: 8px; }
+.row.wrap { flex-wrap: wrap; }
+.spacer { flex: 1; }
+.stack { display: flex; flex-direction: column; gap: 12px; }
+.empty {
+  color: var(--muted);
+  text-align: center;
+  padding: 24px 10px;
+  font-size: calc(12.5px * var(--ui-scale));
+}
+.hint {
+  font-size: calc(11.5px * var(--ui-scale));
+  color: var(--muted);
+  margin: 8px 0 0;
+  line-height: 1.6;
+}
+.err { color: var(--bad); }
+
+/* Key/value grid used across cards. */
+.kv {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr);
+  gap: 7px 12px;
+  font-size: calc(12px * var(--ui-scale));
+  align-items: baseline;
+}
+
+/* ---------- Segmented control ----------
+   The pill grows to fit its longest label instead of crushing every segment
+   into an equal share: `flex: 1 0 auto` lets short segments absorb leftover
+   space while long ones (e.g. "粘贴 YAML / Base64") keep their natural width.
+   In a flex row the control is content-sized (and wraps inside `.row.wrap`);
+   in a flex column / grid it stretches, and the segments share the extra room
+   evenly. Nothing is clipped and two labels can never overlap. */
+.seg {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  flex: 0 1 auto;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--card-2);
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.seg > button {
+  flex: 1 0 auto;
+  white-space: nowrap;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: calc(12px * var(--ui-scale));
+  font-weight: 600;
+}
+
+.seg > button:hover:not(:disabled) {
+  background: transparent;
+  color: var(--text);
+}
+
+.seg > button.active,
+.seg > button.active:hover:not(:disabled) {
+  background: var(--primary);
+  color: var(--on-primary);
+}
+
+.seg > button:disabled {
+  opacity: 0.4;
+}
+
+/* ---------- Material 3 Switch ---------- */
+.switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  user-select: none;
+  font-size: calc(12.5px * var(--ui-scale));
+}
+
+.switch input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.switch .track {
+  width: 48px;
+  height: 28px;
+  border-radius: 999px;
+  background: var(--switch-off-track);
+  border: 1px solid transparent;
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+  position: relative;
+  transition: background 0.2s cubic-bezier(0.2, 0, 0, 1), border-color 0.2s ease,
+    box-shadow 0.2s ease;
+  flex: none;
+}
+
+.switch .track::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 4px;
+  width: 18px;
+  height: 18px;
+  margin-top: -9px;
+  border-radius: 50%;
+  background: var(--switch-off-thumb);
+  box-shadow: var(--switch-thumb-shadow);
+  transition: transform 0.22s cubic-bezier(0.2, 0.9, 0.3, 1.05), background 0.18s ease,
+    width 0.18s ease, height 0.18s ease, margin-top 0.18s ease, left 0.18s ease,
+    box-shadow 0.18s ease;
+}
+
+.switch input:checked + .track {
+  background: var(--switch-on-track);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.switch input:checked + .track::after {
+  transform: translateX(21px);
+  background: var(--switch-on-thumb);
+  width: 22px;
+  height: 22px;
+  margin-top: -11px;
+  left: 2px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+}
+
+.switch input:focus-visible + .track {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.switch input:disabled + .track {
+  opacity: 0.4;
+}
+
+/* Larger switch used on the dashboard's top-level cards. */
+.switch.big .track {
+  width: 56px;
+  height: 32px;
+}
+.switch.big .track::after {
+  width: 20px;
+  height: 20px;
+  margin-top: -10px;
+  left: 5px;
+}
+.switch.big input:checked + .track::after {
+  transform: translateX(24px);
+  width: 24px;
+  height: 24px;
+  margin-top: -12px;
+  left: 3px;
+}
+
+/* ---------- Scrollbars ---------- */
+.scroll { overflow-y: auto; }
+
+.scroll::-webkit-scrollbar,
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--primary-ring);
+  background-clip: content-box;
+}
+
+/* ---------- Tables ---------- */
+table { width: 100%; border-collapse: collapse; }
+
+th,
+td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: calc(12px * var(--ui-scale));
+}
+
+th {
+  color: var(--muted);
+  font-weight: 600;
+  font-size: calc(11px * var(--ui-scale));
+  position: sticky;
+  top: 0;
+  background: var(--card);
+  z-index: 1;
+}
+
+tbody tr:last-child td {
+  border-bottom: none;
+}
+
+tbody tr:hover {
+  background: var(--card-2);
+}
+
+/* ---------- Semantic colours ---------- */
+.delay-good { color: var(--ok); }
+.delay-mid { color: var(--warn); }
+.delay-bad { color: var(--bad); }
+.delay-none { color: var(--muted); }
+
+.level-error { color: var(--bad); }
+.level-warning { color: var(--warn); }
+.level-info { color: var(--info); }
+.level-debug { color: var(--muted); }
+
+/* ---------- Page shell shared by every view ---------- */
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+  /* Fill the window when the content is shorter (the dashboard stretches its
+     grid), grow past it when longer (the container scrolls). */
+  flex: 1 0 auto;
+  /* Keep the reading width on very wide monitors: the Bento grid is designed
+     for ~1450px and would otherwise stretch into a sparse wall of cards. */
+  width: 100%;
+  max-width: 1446px;
+  margin-inline: auto;
+}
+
+.page-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 32px;
+  padding: 2px 2px 0;
+}
+
+.page-head h1 {
+  font-size: calc(18px * var(--ui-scale));
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+/* 32×32 circular icon button (header actions, card corner actions). */
+.round-btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: var(--card-2);
+  color: var(--muted);
+  flex: none;
+}
+
+.round-btn:hover:not(:disabled) {
+  background: var(--card-hover);
+  color: var(--text);
+}
+
+.round-btn.on {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.round-btn.sm {
+  width: 24px;
+  height: 24px;
+  background: transparent;
+}
+
+.round-btn.sm:hover:not(:disabled) {
+  background: var(--card-2);
+}
+
+/* ---------- Bento grid (dashboard): 12 columns ----------
+   3 = quarter, 6 = half, 7 / 5 = the asymmetric bottom row (~60% / 40%).
+   No `grid-auto-flow: dense`: back-filling gaps would make the visual order
+   disagree with the saved `dashOrder`.
+   Every span 3…12 is defined: in edit mode a card can be resized to any of
+   them (the corner handle picks the exact column count). */
+.bento {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: var(--gap);
+  align-items: stretch;
+}
+
+.bento > .span3 { grid-column: span 3; }
+.bento > .span4 { grid-column: span 4; }
+.bento > .span5 { grid-column: span 5; }
+.bento > .span6 { grid-column: span 6; }
+.bento > .span7 { grid-column: span 7; }
+.bento > .span8 { grid-column: span 8; }
+.bento > .span9 { grid-column: span 9; }
+.bento > .span10 { grid-column: span 10; }
+.bento > .span11 { grid-column: span 11; }
+.bento > .span12 { grid-column: span 12; }
+
+/* Six columns: quarters become halves, the bottom row goes full width. The
+   breakpoint is 1199px (not 1080): the 12-column grid only gives the connection
+   table's numeric columns their 59px once the window is ≥ 1200px wide. */
+@media (max-width: 1199px) {
+  .bento {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .bento > .span3,
+  .bento > .span4 {
+    grid-column: span 3;
+  }
+  .bento > .span5,
+  .bento > .span6,
+  .bento > .span7,
+  .bento > .span8,
+  .bento > .span9,
+  .bento > .span10,
+  .bento > .span11,
+  .bento > .span12 {
+    grid-column: span 6;
+  }
+}
+
+@media (max-width: 640px) {
+  .bento {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .bento > .span3,
+  .bento > .span4,
+  .bento > .span5,
+  .bento > .span6,
+  .bento > .span7,
+  .bento > .span8,
+  .bento > .span9,
+  .bento > .span10,
+  .bento > .span11,
+  .bento > .span12 {
+    grid-column: span 1;
+  }
+}
+
+/* One Bento card. Flat, hairline outline, no shadow — the grid supplies the
+   rhythm; `overflow: hidden` lets the chart / glow bleed to the card edge.
+   `container-type` makes every card a query container, so a card can adapt to
+   the width it was resized to (see the compact rules in Dashboard.svelte). */
+.tile {
+  background: var(--card);
+  border: var(--border-width) solid var(--border-color);
+  border-radius: var(--radius-card);
+  padding: var(--pad-y) var(--pad-x);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  position: relative;
+  overflow: hidden;
+  container-type: inline-size;
+  box-shadow: var(--tile-shadow);
+}
+
+/* Compact (row) tile: icon · text · switch as a fixed three-column grid, so the
+   switch can never drop to a second line (or to the bottom-left corner) when
+   the middle text wraps or the font scale grows. */
+.tile.compact {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) 48px;
+  align-items: center;
+  align-self: start; /* never stretched to a taller neighbour's row height */
+  gap: 10px;
+  padding: 0 var(--pad-x);
+  min-height: 50px;
+}
+
+/* Edit-mode tool strip needs a line of its own inside a compact (row) tile. */
+.tile.compact > .card-tools {
+  grid-column: 1 / -1;
+  margin: 8px -6px 0;
+}
+
+.tile-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: calc(12px * var(--ui-scale));
+  font-weight: 600;
+  color: var(--muted);
+  min-width: 0;
+}
+
+.tile-head .label {
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tile-head .spacer {
+  flex: 1;
+}
+
+/* Inset capsule used inside a card (2×2 matrices, port strip, group tiles). */
+.subcard {
+  background: var(--card-2);
+  border-radius: var(--radius-inner);
+  padding: 8px 10px;
+  min-width: 0;
+}
+
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+/* Big tabular figure (rates, IPs, memory). */
+.figure {
+  font-size: calc(26px * var(--ui-scale));
+  font-weight: 600;
+  line-height: 1.05;
+  color: var(--text-strong);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+.figure .unit {
+  font-size: calc(11.5px * var(--ui-scale));
+  font-weight: 500;
+  color: var(--muted);
+  margin-left: 4px;
+  letter-spacing: 0;
+}
+
+/* Round icon badge (switch cards, group tiles). */
+.ibadge {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--card-2);
+  color: var(--muted);
+  flex: none;
+  transition: background 0.16s ease, color 0.16s ease;
+}
+
+.ibadge.on {
+  background: var(--primary);
+  color: var(--on-primary);
+}
+
+.ibadge.square {
+  border-radius: var(--radius-inner);
+  font-size: calc(13px * var(--ui-scale));
+  font-weight: 600;
+}
+
+/* ---------- Pill tabs ---------- */
+.pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--card-2);
+}
+
+.pills > button {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: calc(11.5px * var(--ui-scale));
+  font-weight: 600;
+  gap: 6px;
+}
+
+.pills > button:hover:not(:disabled) {
+  background: transparent;
+  color: var(--text);
+}
+
+.pills > button.active,
+.pills > button.active:hover:not(:disabled) {
+  background: var(--primary);
+  color: var(--on-primary);
+}
+
+/* Segmented control that fills the row: equal-width segments (出站 card). */
+.pills.grow {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+
+.pills.grow > button {
+  flex: 1 1 0;
+  min-width: 0;
+  justify-content: center;
+  padding: 6px 10px;
+}
+
+/* ---------- Dense table (live connections) ---------- */
+.dtable {
+  width: 100%;
+  /* `separate` + row spacing: every row is its own rounded strip (the global
+     `table { border-collapse: collapse }` would flatten them). */
+  border-collapse: separate;
+  border-spacing: 0 2px;
+  font-size: calc(11.5px * var(--ui-scale));
+  table-layout: fixed;
+}
+
+.dtable th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--card);
+  color: var(--faint);
+  font-weight: 600;
+  font-size: calc(10.5px * var(--ui-scale));
+  padding: var(--row-pad-y) 6px;
+  border: none;
+  white-space: nowrap;
+}
+
+.dtable td {
+  padding: var(--row-pad-y) 6px;
+  border: none;
+  background: var(--card-2);
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dtable td:first-child {
+  border-radius: var(--radius-xs) 0 0 var(--radius-xs);
+}
+
+.dtable td:last-child {
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+}
+
+.dtable td.num,
+.dtable th.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Numeric columns get a fixed share (13% each → ≈ 76px at the default 1240px
+   window, ≈ 72px at the 1200px breakpoint, ≈ 93px at the 960px minimum) so
+   "999 MB" / "23h 59m" are never cut to "4…"; the five text columns share the
+   remaining 61%. Percentages only, so the fixed table layout can never overflow
+   its card. */
+.dtable col.num-col {
+  width: 13%;
+}
+
+.dtable tbody tr:hover td {
+  background: var(--card-hover);
+}
+
+/* ---------- Floating-ball window ----------
+   The ball is its own transparent always-on-top window. Transparent has to be
+   forced on the document itself (with !important) so no scheme background can
+   ever paint a white rectangle behind the sphere. */
+html.floating-view,
+html.floating-view body,
+html.floating-view #app {
+  background: transparent !important;
+  overflow: hidden;
+}
+
+/* Shared spinner (speed tests, refresh actions) + thin horizontal scrollers. */
+.spin {
+  animation: spin 0.9s linear infinite;
+}
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* ---------- Reduced motion ----------
+   `[data-motion='reduced']` is the explicit user choice (外观 → 界面动效);
+   the media query still wins when the OS asks for it. */
+[data-motion='reduced'] *,
+[data-motion='reduced'] *::before,
+[data-motion='reduced'] *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}

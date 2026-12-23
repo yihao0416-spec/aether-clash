@@ -1,0 +1,1075 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import * as api from '../lib/ipc';
+  import { store } from '../lib/store.svelte';
+  import {
+    theme,
+    THEME_PRESETS,
+    type BorderStyle,
+    type CardRadius,
+    type Density,
+    type FontSize,
+    type Motion,
+    type ThemeMode,
+  } from '../lib/theme.svelte';
+  import Icon from '../lib/Icon.svelte';
+  import brandIcon from '../assets/brand-icon.png';
+  import type { CloseAction, KernelUpdateInfo, KernelVersionInfo, TunStatus } from '../lib/ipc';
+
+  const CLOSE_ACTIONS: { id: CloseAction; label: string; hint: string }[] = [
+    { id: 'ask', label: '每次询问', hint: '点击关闭时弹出选择框' },
+    { id: 'tray', label: '最小化到托盘', hint: '关闭窗口后继续在后台运行' },
+    { id: 'exit', label: '直接退出', hint: '还原系统代理并停止内核后退出' },
+  ];
+
+  const THEME_MODES: { id: ThemeMode; label: string }[] = [
+    { id: 'auto', label: '跟随系统' },
+    { id: 'light', label: '浅色' },
+    { id: 'dark', label: '深色' },
+  ];
+  const BORDERS: { id: BorderStyle; label: string }[] = [
+    { id: 'none', label: '无边框' },
+    { id: 'subtle', label: '微边框' },
+    { id: 'outlined', label: '描边' },
+    { id: 'accent', label: '主题色' },
+  ];
+  const RADII: { id: CardRadius; label: string }[] = [
+    { id: 'sharp', label: '利落' },
+    { id: 'standard', label: '标准' },
+    { id: 'rounded', label: '圆润' },
+  ];
+  const DENSITIES: { id: Density; label: string }[] = [
+    { id: 'compact', label: '紧凑' },
+    { id: 'standard', label: '标准' },
+    { id: 'relaxed', label: '舒展' },
+  ];
+  const FONT_SIZES: { id: FontSize; label: string }[] = [
+    { id: 'small', label: '小' },
+    { id: 'standard', label: '标准' },
+    { id: 'large', label: '大' },
+  ];
+  const MOTIONS: { id: Motion; label: string }[] = [
+    { id: 'standard', label: '标准' },
+    { id: 'reduced', label: '减弱' },
+  ];
+
+  let autostart = $state(false);
+  let tun = $state<TunStatus | null>(null);
+  let tunInstalled = $state(false);
+  let diag = $state<string | null>(null);
+  let diagStats = $state<Record<string, number> | null>(null);
+  let copied = $state(false);
+
+  // Kernel management
+  let kernelInfo = $state<KernelVersionInfo | null>(null);
+  let updateInfo = $state<KernelUpdateInfo | null>(null);
+  let checkingUpdate = $state(false);
+  let updating = $state(false);
+  let updateError = $state<string | null>(null);
+
+  let isWindows = $derived((store.info?.platform ?? 'unknown') === 'windows');
+  let prefs = $derived(store.prefs);
+
+  async function loadAutostart(): Promise<void> {
+    try {
+      autostart = await api.autostartGet();
+    } catch {
+      autostart = false;
+    }
+  }
+
+  async function loadTun(): Promise<void> {
+    try {
+      tun = await api.tunStatus();
+    } catch {
+      tun = null;
+    }
+    try {
+      tunInstalled = await api.tunServiceInstalled();
+    } catch {
+      tunInstalled = false;
+    }
+  }
+
+  async function loadKernelInfo(): Promise<void> {
+    try {
+      kernelInfo = await api.kernelVersionInfo();
+    } catch {
+      kernelInfo = null;
+    }
+  }
+
+  async function toggleAutostart(ev: Event): Promise<void> {
+    const next = (ev.currentTarget as HTMLInputElement).checked;
+    autostart = next;
+    const ok = await store.runVoid(next ? '开启开机自启' : '关闭开机自启', () => api.autostartSet(next));
+    if (ok) {
+      store.notify('ok', next ? '已开启开机自启' : '已关闭开机自启');
+    } else {
+      autostart = !next;
+    }
+  }
+
+  async function toggleAutoStartKernel(ev: Event): Promise<void> {
+    const next = (ev.currentTarget as HTMLInputElement).checked;
+    const ok = await store.setPrefs({ autoStartKernel: next });
+    if (!ok) (ev.currentTarget as HTMLInputElement).checked = !next;
+  }
+
+  async function toggleRestoreMode(ev: Event): Promise<void> {
+    const next = (ev.currentTarget as HTMLInputElement).checked;
+    const ok = await store.setPrefs({ restoreLastMode: next });
+    if (!ok) (ev.currentTarget as HTMLInputElement).checked = !next;
+  }
+
+  /** What the ✕ / Alt+F4 do: ask every time, go to the tray, or quit. */
+  async function setCloseAction(action: CloseAction): Promise<void> {
+    if (prefs?.close_action === action) return;
+    await store.setPrefs({ closeAction: action });
+  }
+
+  /** Show / hide the desktop floating ball (persisted by the backend). */
+  async function toggleFloating(ev: Event): Promise<void> {
+    const input = ev.currentTarget as HTMLInputElement;
+    const next = input.checked;
+    const ok = await store.run('切换桌面悬浮球', () => api.floatingToggle(next));
+    if (ok === null || ok !== next) {
+      // Refused or failed: mirror the backend's answer instead of the click.
+      input.checked = ok ?? !next;
+    }
+    await store.refreshPrefs();
+  }
+
+  async function uninstallService(): Promise<void> {
+    // Removing the helper tears the TUN kernel down and rebuilds the session:
+    // it is a kernel / proxy state change, so it goes through the exclusive
+    // gate (no second operation while one is waiting for an administrator
+    // prompt, and none while the backend is switching the mode on its own).
+    const msg = await store.runExclusive('卸载内置 TUN 后台服务', () => api.uninstallTunService());
+    if (msg === null) return; // refused or failed — the store already notified
+    store.notify('ok', msg || '内置 TUN 后台服务已卸载');
+    // The backend converged the mode to 直连 and restarted the normal kernel.
+    await store.refreshStatus();
+    await loadTun();
+  }
+
+  async function resetProxy(): Promise<void> {
+    const res = await store.run('复位系统代理', () => api.resetProxy(false));
+    if (res !== null) store.notify('ok', res);
+    await store.refreshStatus();
+  }
+
+  async function checkKernelUpdate(): Promise<void> {
+    if (checkingUpdate || updating) return;
+    checkingUpdate = true;
+    updateError = null;
+    try {
+      updateInfo = await api.kernelCheckUpdate();
+      await loadKernelInfo();
+      if (!updateInfo.has_update) {
+        store.notify('ok', `已是最新版本（${updateInfo.latest_version}）`);
+      } else {
+        store.notify('info', `发现新版本 ${updateInfo.latest_version}`);
+      }
+    } catch (e) {
+      updateError = e instanceof Error ? e.message : String(e);
+      store.notify('err', `检查更新失败：${updateError}`);
+    } finally {
+      checkingUpdate = false;
+    }
+  }
+
+  async function applyKernelUpdate(): Promise<void> {
+    if (updating || checkingUpdate) return;
+    updating = true;
+    updateError = null;
+    try {
+      updateInfo = await api.kernelUpdate();
+      await loadKernelInfo();
+      store.notify('ok', `内核已更新到 ${updateInfo.latest_version}`);
+      await store.refreshStatus();
+    } catch (e) {
+      updateError = e instanceof Error ? e.message : String(e);
+      store.notify('err', `更新内核失败：${updateError}`);
+      await loadKernelInfo();
+    } finally {
+      updating = false;
+    }
+  }
+
+  async function exportDiagnostic(): Promise<void> {
+    diag = null;
+    diagStats = null;
+    copied = false;
+    const res = await store.run('导出脱敏诊断包', () => api.exportDiagnostic());
+    if (res === null) return;
+    try {
+      const env = JSON.parse(res) as { sanitized: unknown; stats: Record<string, number> };
+      diag = JSON.stringify(env.sanitized, null, 2);
+      diagStats = env.stats;
+      store.notify('ok', '诊断包已生成并通过字段级自检');
+    } catch {
+      diag = res;
+    }
+  }
+
+  async function copyDiag(): Promise<void> {
+    if (!diag) return;
+    try {
+      await navigator.clipboard.writeText(diag);
+      copied = true;
+      store.notify('ok', '诊断包已复制到剪贴板');
+    } catch {
+      store.notify('err', '复制失败，请手动选择文本复制');
+    }
+  }
+
+  function statPills(stats: Record<string, number> | null): { label: string; value: number }[] {
+    if (!stats) return [];
+    const labels: Record<string, string> = {
+      credential_fields: '凭据脱敏',
+      host_fields: '主机脱敏',
+      subscription_fields: '订阅 URL 脱敏',
+      url_redactions: 'URL 脱敏',
+      log_lines_redacted: '日志整行替换',
+      log_fields_redacted: '日志字段脱敏',
+      dropped_fields: '丢弃未知字段',
+      already_placeholders: '已是占位符',
+    };
+    return Object.entries(stats)
+      .filter(([, v]) => v > 0)
+      .map(([k, v]) => ({ label: labels[k] ?? k, value: v }));
+  }
+
+  function sizeText(bytes: number | null): string {
+    if (!bytes) return '';
+    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  // ---- collapsible categories (accordion) --------------------------------
+  // The two everyday groups start open; the long appearance / diagnostics /
+  // about bodies stay folded so all five categories fit on one screen.
+  type SectionId = 'appearance' | 'kernel' | 'startup' | 'diagnostics' | 'about';
+  let openSections = $state<Record<SectionId, boolean>>({
+    appearance: false,
+    kernel: true,
+    startup: true,
+    diagnostics: false,
+    about: false,
+  });
+  let openCount = $derived(
+    (Object.values(openSections) as boolean[]).filter(Boolean).length,
+  );
+  let allOpen = $derived(openCount === 5);
+
+  function toggleSection(id: SectionId): void {
+    openSections = { ...openSections, [id]: !openSections[id] };
+  }
+
+  function toggleAll(): void {
+    const next = !allOpen;
+    openSections = {
+      appearance: next,
+      kernel: next,
+      startup: next,
+      diagnostics: next,
+      about: next,
+    };
+  }
+
+  // One-line summaries shown while a category is folded.
+  let themeName = $derived(THEME_PRESETS.find((p) => p.seed === theme.seed)?.name ?? '自定义');
+  let appearanceSummary = $derived(
+    [
+      THEME_MODES.find((m) => m.id === theme.mode)?.label ?? theme.mode,
+      theme.resolved === 'dark' ? '深色' : '浅色',
+      themeName,
+      BORDERS.find((b) => b.id === theme.borderStyle)?.label ?? theme.borderStyle,
+    ].join(' · '),
+  );
+  let kernelSummary = $derived(
+    kernelInfo?.current_version ? `mihomo ${kernelInfo.current_version}` : '未检测到内核',
+  );
+  let startupSummary = $derived(
+    [
+      (prefs?.auto_start_kernel ?? true) ? '自启内核' : '手动启动',
+      CLOSE_ACTIONS.find((a) => a.id === (prefs?.close_action ?? 'ask'))?.label ?? '每次询问',
+      prefs?.floating_enabled ? '悬浮球开' : '悬浮球关',
+    ].join(' · '),
+  );
+  let diagSummary = $derived(
+    tun?.running
+      ? '脱敏诊断包 · TUN 服务运行中'
+      : tunInstalled
+        ? '脱敏诊断包 · TUN 服务已安装'
+        : '脱敏诊断包 · 字段级自检',
+  );
+  let aboutSummary = $derived(`v${store.info?.version ?? '—'} · GPL-3.0`);
+
+  onMount(() => {
+    void loadAutostart();
+    void loadTun();
+    void loadKernelInfo();
+  });
+</script>
+
+<div class="page">
+  <header class="page-head">
+    <h1>设置</h1>
+    <span class="spacer"></span>
+    <span class="muted small num">{openCount} / 5 已展开</span>
+    <button type="button" class="sm" onclick={toggleAll} aria-label={allOpen ? '全部收起设置分类' : '全部展开设置分类'}>
+      <Icon name={allOpen ? 'minus' : 'plus'} size={13} />{allOpen ? '全部收起' : '全部展开'}
+    </button>
+  </header>
+
+  <!-- 1 · Appearance: folded by default, one-line summary when closed -->
+  <section class="panel acc" class:open={openSections.appearance}>
+    <button
+      type="button"
+      class="acc-head"
+      aria-expanded={openSections.appearance}
+      aria-controls="acc-appearance"
+      onclick={() => toggleSection('appearance')}
+    >
+      <span class="acc-icon"><Icon name="palette" size={15} /></span>
+      <h2>外观与主题</h2>
+      <span class="acc-summary ellipsis">{appearanceSummary}</span>
+      <span class="chev" class:open={openSections.appearance}><Icon name="chevron" size={15} /></span>
+    </button>
+    <div class="acc-body" id="acc-appearance" inert={!openSections.appearance}>
+      <div class="acc-inner">
+        <div class="acc-content">
+          <div class="setting-row">
+            <div>
+              <strong>主题模式</strong>
+              <p class="hint" style="margin:2px 0 0">跟随 Windows 的深浅色设置，或手动固定</p>
+            </div>
+            <div class="seg" role="group" aria-label="主题模式">
+              {#each THEME_MODES as m (m.id)}
+                <button
+                  type="button"
+                  class={theme.mode === m.id ? 'active' : ''}
+                  onclick={() => theme.setMode(m.id)}
+                >
+                  {m.label}
+                </button>
+              {/each}
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <strong>主题配色</strong>
+              <p class="hint" style="margin:2px 0 0">选择预设色板，或用取色器自定义强调色</p>
+            </div>
+            <div class="swatches">
+              {#each THEME_PRESETS as p (p.id)}
+                <button
+                  type="button"
+                  class="swatch {theme.seed === p.seed ? 'active' : ''}"
+                  style={`background:${p.seed}`}
+                  title={p.name}
+                  aria-label={p.name}
+                  aria-pressed={theme.seed === p.seed}
+                  onclick={() => theme.setSeed(p.seed)}
+                ></button>
+              {/each}
+              <label class="swatch custom" title="自定义颜色">
+                <input
+                  type="color"
+                  value={theme.seed}
+                  aria-label="自定义主题色"
+                  oninput={(e) => theme.setSeed((e.currentTarget as HTMLInputElement).value)}
+                />
+                <Icon name="palette" size={14} />
+              </label>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <strong>纯黑模式（AMOLED）</strong>
+              <p class="hint" style="margin:2px 0 0">深色模式下把画布换成纯黑，适合 OLED 屏幕</p>
+            </div>
+            <label class="switch">
+              <input
+                type="checkbox"
+                checked={theme.pureBlack}
+                disabled={theme.resolved !== 'dark'}
+                aria-label="纯黑模式"
+                onchange={(e) => theme.setPureBlack((e.currentTarget as HTMLInputElement).checked)}
+              />
+              <span class="track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <strong>卡片边框</strong>
+              <p class="hint" style="margin:2px 0 0">整站卡片的描边样式</p>
+            </div>
+            <div class="seg" role="group" aria-label="卡片边框">
+              {#each BORDERS as b (b.id)}
+                <button
+                  type="button"
+                  class={theme.borderStyle === b.id ? 'active' : ''}
+                  onclick={() => theme.setBorderStyle(b.id)}
+                >
+                  {b.label}
+                </button>
+              {/each}
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <strong>卡片圆角</strong>
+              <p class="hint" style="margin:2px 0 0">三档圆角实时预览</p>
+            </div>
+            <div class="seg" role="group" aria-label="卡片圆角">
+              {#each RADII as r (r.id)}
+                <button
+                  type="button"
+                  class={theme.cardRadius === r.id ? 'active' : ''}
+                  onclick={() => theme.setCardRadius(r.id)}
+                >
+                  {r.label}
+                </button>
+              {/each}
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <strong>界面密度</strong>
+              <p class="hint" style="margin:2px 0 0">卡片间距与内边距、表格行高</p>
+            </div>
+            <div class="seg" role="group" aria-label="界面密度">
+              {#each DENSITIES as d (d.id)}
+                <button
+                  type="button"
+                  class={theme.density === d.id ? 'active' : ''}
+                  onclick={() => theme.setDensity(d.id)}
+                >
+                  {d.label}
+                </button>
+              {/each}
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <strong>字体大小</strong>
+              <p class="hint" style="margin:2px 0 0">整站文字与图标标签的字号层级</p>
+            </div>
+            <div class="seg" role="group" aria-label="字体大小">
+              {#each FONT_SIZES as f (f.id)}
+                <button
+                  type="button"
+                  class={theme.fontSize === f.id ? 'active' : ''}
+                  onclick={() => theme.setFontSize(f.id)}
+                >
+                  {f.label}
+                </button>
+              {/each}
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <strong>界面动效</strong>
+              <p class="hint" style="margin:2px 0 0">「减弱」关闭过渡与动画，更省电</p>
+            </div>
+            <div class="seg" role="group" aria-label="界面动效">
+              {#each MOTIONS as m (m.id)}
+                <button
+                  type="button"
+                  class={theme.motion === m.id ? 'active' : ''}
+                  onclick={() => theme.setMotion(m.id)}
+                >
+                  {m.label}
+                </button>
+              {/each}
+            </div>
+          </div>
+
+          <!-- tiny live preview so the effect of the controls is visible in place -->
+          <div class="preview-row">
+            <div class="preview-card">
+              <span class="preview-dot"></span>
+              <div>
+                <strong>示例卡片</strong>
+                <span class="muted small">边框 / 圆角 / 强调色实时预览</span>
+              </div>
+              <span class="badge accent">主按钮</span>
+            </div>
+            <button type="button" class="sm" onclick={() => theme.reset()}>
+              <Icon name="reset" size={13} />恢复默认外观
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+  <!-- 2 · Kernel management (open by default) -->
+  <section class="panel acc" class:open={openSections.kernel}>
+    <button
+      type="button"
+      class="acc-head"
+      aria-expanded={openSections.kernel}
+      aria-controls="acc-kernel"
+      onclick={() => toggleSection('kernel')}
+    >
+      <span class="acc-icon"><Icon name="chip" size={15} /></span>
+      <h2>内核管理</h2>
+      <span class="acc-summary ellipsis">{kernelSummary}</span>
+      <span class="chev" class:open={openSections.kernel}><Icon name="chevron" size={15} /></span>
+    </button>
+    <div class="acc-body" id="acc-kernel" inert={!openSections.kernel}>
+      <div class="acc-inner">
+        <div class="acc-content">
+          <div class="kv">
+            <span class="muted">当前版本</span>
+            <span class="mono">{kernelInfo?.current_version ?? '—'}</span>
+            <span class="muted">已安装</span>
+            <span class="mono">{kernelInfo?.installed.length ? kernelInfo.installed.join(' · ') : '—'}</span>
+            <span class="muted">平台</span>
+            <span class="mono">{kernelInfo?.platform ?? '—'}</span>
+          </div>
+
+          <div class="row wrap" style="margin-top:12px">
+            <button type="button" onclick={checkKernelUpdate} disabled={checkingUpdate || updating}>
+              <Icon name="refresh" size={14} />{checkingUpdate ? '检查中…' : '检查更新'}
+            </button>
+            {#if updateInfo?.has_update}
+              <button type="button" class="primary" onclick={applyKernelUpdate} disabled={updating || checkingUpdate}>
+                <Icon name="download" size={14} />{updating ? '正在更新…' : `更新到 ${updateInfo.latest_version}`}
+              </button>
+            {/if}
+          </div>
+
+          {#if updateInfo}
+            <div class="update-box">
+              {#if updateInfo.has_update}
+                <p style="margin:0">
+                  <strong>发现新版本 {updateInfo.latest_version}</strong>
+                  {#if updateInfo.published_at}
+                    <span class="muted small"> · 发布于 {updateInfo.published_at.slice(0, 10)}</span>
+                  {/if}
+                </p>
+                {#if updateInfo.asset_name}
+                  <p class="muted small" style="margin:4px 0 0">
+                    {updateInfo.asset_name} · {sizeText(updateInfo.asset_size)}
+                    {#if updateInfo.sha256} · SHA-256 校验可用{/if}
+                  </p>
+                {:else}
+                  <p class="err small" style="margin:4px 0 0">该版本没有匹配当前平台的安装包</p>
+                {/if}
+                {#if updateInfo.notes}
+                  <pre class="notes mono">{updateInfo.notes}</pre>
+                {/if}
+              {:else}
+                <p class="muted small" style="margin:0">
+                  已是最新版本（{updateInfo.latest_version}）
+                </p>
+              {/if}
+            </div>
+          {/if}
+          {#if updateError}
+            <p class="err small" style="margin:8px 0 0">更新失败：{updateError}</p>
+          {/if}
+          <p class="hint">
+            更新会下载官方 mihomo 发布包并校验 SHA-256，旧版本目录保留以便回退；内核运行中会自动切换并重启。
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3 · Startup behaviour (open by default) -->
+  <section class="panel acc" class:open={openSections.startup}>
+    <button
+      type="button"
+      class="acc-head"
+      aria-expanded={openSections.startup}
+      aria-controls="acc-startup"
+      onclick={() => toggleSection('startup')}
+    >
+      <span class="acc-icon"><Icon name="power" size={15} /></span>
+      <h2>启动与系统代理</h2>
+      <span class="acc-summary ellipsis">{startupSummary}</span>
+      <span class="chev" class:open={openSections.startup}><Icon name="chevron" size={15} /></span>
+    </button>
+    <div class="acc-body" id="acc-startup" inert={!openSections.startup}>
+      <div class="acc-inner">
+        <div class="acc-content">
+          <div class="setting-row">
+            <div>
+              <strong>开机自动启动</strong>
+              <p class="hint" style="margin:2px 0 0">登录 Windows 后自动启动 Aether Clash</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" checked={autostart} onchange={toggleAutostart} disabled={!isWindows} aria-label="开机自动启动" />
+              <span class="track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <strong>启动时自动运行内核</strong>
+              <p class="hint" style="margin:2px 0 0">打开应用后自动拉起已配置好的内核，无需手动点击</p>
+            </div>
+            <label class="switch">
+              <input
+                type="checkbox"
+                checked={prefs?.auto_start_kernel ?? true}
+                onchange={toggleAutoStartKernel}
+                aria-label="启动时自动运行内核"
+              />
+              <span class="track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <strong>恢复上次代理模式</strong>
+              <p class="hint" style="margin:2px 0 0">
+                内核就绪后自动恢复上次使用的系统代理 / TUN（失败时保持直连）
+              </p>
+            </div>
+            <label class="switch">
+              <input
+                type="checkbox"
+                checked={prefs?.restore_last_mode ?? true}
+                onchange={toggleRestoreMode}
+                aria-label="恢复上次代理模式"
+              />
+              <span class="track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <strong>关闭窗口时</strong>
+              <p class="hint" style="margin:2px 0 0">
+                {CLOSE_ACTIONS.find((a) => a.id === (prefs?.close_action ?? 'ask'))?.hint ?? ''}
+              </p>
+            </div>
+            <div class="seg" role="group" aria-label="关闭窗口时的行为">
+              {#each CLOSE_ACTIONS as a (a.id)}
+                <button
+                  type="button"
+                  class={(prefs?.close_action ?? 'ask') === a.id ? 'active' : ''}
+                  aria-pressed={(prefs?.close_action ?? 'ask') === a.id}
+                  onclick={() => setCloseAction(a.id)}
+                >
+                  {a.label}
+                </button>
+              {/each}
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <strong>桌面悬浮球</strong>
+              <p class="hint" style="margin:2px 0 0">
+                桌面上常驻一颗正圆悬浮球，实时显示延迟与下载速度，点击即可换节点（关闭主窗口后依然保留）
+              </p>
+            </div>
+            <label class="switch">
+              <input
+                type="checkbox"
+                checked={prefs?.floating_enabled ?? false}
+                onchange={toggleFloating}
+                aria-label="桌面悬浮球"
+              />
+              <span class="track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <strong>复位系统代理</strong>
+              <p class="hint" style="margin:2px 0 0">
+                还原上次写入的系统代理；若你手动改过代理，不会覆盖你的修改
+              </p>
+            </div>
+            <button type="button" onclick={resetProxy} disabled={!!store.busy}>
+              <Icon name="reset" size={14} />复位
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+  <!-- 4 · Diagnostics (folded by default) -->
+  <section class="panel acc" class:open={openSections.diagnostics}>
+    <button
+      type="button"
+      class="acc-head"
+      aria-expanded={openSections.diagnostics}
+      aria-controls="acc-diagnostics"
+      onclick={() => toggleSection('diagnostics')}
+    >
+      <span class="acc-icon"><Icon name="shield" size={15} /></span>
+      <h2>诊断与排障</h2>
+      <span class="acc-summary ellipsis">{diagSummary}</span>
+      <span class="chev" class:open={openSections.diagnostics}><Icon name="chevron" size={15} /></span>
+    </button>
+    <div class="acc-body" id="acc-diagnostics" inert={!openSections.diagnostics}>
+      <div class="acc-inner">
+        <div class="acc-content">
+          <div class="row wrap">
+            <button type="button" class="primary" onclick={exportDiagnostic} disabled={!!store.busy}>
+              <Icon name="clipboard" size={14} />导出脱敏诊断包
+            </button>
+            <button type="button" onclick={copyDiag} disabled={!diag}>
+              <Icon name={copied ? 'check' : 'copy'} size={14} />{copied ? '已复制' : '复制'}
+            </button>
+          </div>
+
+          <p class="hint">
+            诊断包只含：版本信息、平台、状态机、模式、节点名称与类型（不含地址 / 凭据）、已脱敏内核日志。
+            导出前会做字段级自检，失败则拒绝导出。
+          </p>
+
+          {#if diagStats}
+            <div class="row wrap" style="margin-top:10px">
+              <span class="badge ok"><Icon name="check" size={11} />字段级自检通过</span>
+              {#each statPills(diagStats) as p (p.label)}
+                <span class="badge">{p.label} <strong class="num">{p.value}</strong></span>
+              {/each}
+            </div>
+          {/if}
+
+          {#if diag}
+            <textarea class="diag mono" rows="12" readonly value={diag}></textarea>
+          {/if}
+
+          <!-- The built-in TUN helper is installed on demand by the 虚拟网卡 switch;
+               only its removal needs a control here. -->
+          {#if isWindows && (tunInstalled || tun?.running)}
+            <div class="tun-foot">
+              <span class="muted small">
+                内置 TUN 后台服务：{tun?.running ? '运行中' : '已安装'}（首次开启虚拟网卡时自动就绪）
+              </span>
+              <span class="spacer"></span>
+              <button
+                type="button"
+                class="ghost sm"
+                onclick={uninstallService}
+                disabled={!!store.busy || store.backendSwitching}
+              >
+                卸载内置 TUN 后台服务
+              </button>
+            </div>
+            {#if store.busy}
+              <p class="hint">{store.busy}…（等待管理员授权时窗口可保持打开）</p>
+            {/if}
+          {/if}
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5 · About (folded by default) -->
+  <section class="panel acc" class:open={openSections.about}>
+    <button
+      type="button"
+      class="acc-head"
+      aria-expanded={openSections.about}
+      aria-controls="acc-about"
+      onclick={() => toggleSection('about')}
+    >
+      <span class="acc-icon"><Icon name="info" size={15} /></span>
+      <h2>关于</h2>
+      <span class="acc-summary ellipsis">{aboutSummary}</span>
+      <span class="chev" class:open={openSections.about}><Icon name="chevron" size={15} /></span>
+    </button>
+    <div class="acc-body" id="acc-about" inert={!openSections.about}>
+      <div class="acc-inner">
+        <div class="acc-content">
+          <div class="about">
+            <img class="about-icon" src={brandIcon} alt="" width="52" height="52" />
+            <div class="about-text">
+              <h2>{store.info?.name ?? 'Aether Clash'} <span class="badge">v{store.info?.version ?? '—'}</span></h2>
+              <p class="muted small" style="margin:4px 0 0">
+                轻量的开源代理客户端 · 内核 mihomo {kernelInfo?.current_version ?? store.info?.kernel_version ?? '—'}
+              </p>
+              <p class="muted small mono" style="margin:4px 0 0">{store.info?.data_root ?? '—'}</p>
+              <p class="hint">
+                以 GPL-3.0 发布（<a href="https://www.gnu.org/licenses/gpl-3.0.html" target="_blank" rel="noreferrer">许可证全文</a>），内核为 mihomo（GPL-3.0）。
+                本软件为客户端工具，不内置任何订阅或节点。
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+<style>
+  /* ---- collapsible category cards (accordion) ---- */
+  .acc {
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .acc-head {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 16px;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.14s ease;
+  }
+
+  .acc-head:hover:not(:disabled) {
+    background: var(--card-2);
+  }
+
+  .acc-head:focus-visible {
+    outline-offset: -2px;
+    border-radius: var(--radius-card);
+  }
+
+  .acc-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: 999px;
+    background: var(--primary-soft);
+    color: var(--primary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+
+  .acc-head h2 {
+    font-size: calc(13.5px * var(--ui-scale));
+    color: var(--text-strong);
+    white-space: nowrap;
+  }
+
+  .acc-summary {
+    flex: 1;
+    min-width: 0;
+    text-align: right;
+    color: var(--muted);
+    font-size: calc(11.5px * var(--ui-scale));
+  }
+
+  .chev {
+    display: inline-flex;
+    flex: none;
+    color: var(--muted);
+    transition: transform 0.18s ease;
+  }
+
+  .chev.open {
+    transform: rotate(180deg);
+  }
+
+  /* 0fr → 1fr animates the real height without hard-coding a pixel value. */
+  .acc-body {
+    display: grid;
+    grid-template-rows: 0fr;
+    transition: grid-template-rows 0.22s cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  .acc.open .acc-body {
+    grid-template-rows: 1fr;
+  }
+
+  .acc-inner {
+    overflow: hidden;
+    min-height: 0;
+  }
+
+  .acc-content {
+    padding: 2px 16px 14px;
+    border-top: 1px solid var(--line);
+  }
+
+  .kv {
+    display: grid;
+    grid-template-columns: 88px minmax(0, 1fr);
+    gap: 7px 12px;
+    font-size: calc(12.5px * var(--ui-scale));
+    align-items: baseline;
+    padding-top: 6px;
+  }
+
+  .setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 11px 0;
+    border-top: 1px solid var(--line);
+  }
+
+  .setting-row:first-of-type {
+    border-top: none;
+    padding-top: 8px;
+  }
+
+  .setting-row > div:first-child {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .setting-row strong {
+    font-size: calc(12.5px * var(--ui-scale));
+    color: var(--text-strong);
+  }
+
+  .setting-row .hint {
+    margin: 2px 0 0;
+  }
+
+  /* The segmented control gets a fixed share of the row, so the label column
+     never stretches and the segments stay readable. */
+  .setting-row .seg {
+    flex: 0 0 320px;
+    max-width: 46%;
+  }
+
+  .swatches {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    justify-content: flex-end;
+  }
+
+  .swatch {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    padding: 0;
+    cursor: pointer;
+    position: relative;
+  }
+
+  .swatch.active {
+    border-color: var(--text-strong);
+    box-shadow: 0 0 0 2px var(--card) inset;
+  }
+
+  .swatch.custom {
+    display: grid;
+    place-items: center;
+    background: var(--card-2);
+    color: var(--muted);
+    overflow: hidden;
+  }
+
+  .swatch.custom input {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    cursor: pointer;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+  }
+
+  .preview-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+
+  .preview-card {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 11px 14px;
+    background: var(--card-2);
+    border: var(--border-width) solid var(--border-color);
+    border-radius: var(--radius-card);
+    min-width: 0;
+  }
+
+  .preview-card > div {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .preview-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--primary);
+    flex: none;
+  }
+
+  .update-box {
+    margin-top: 12px;
+    padding: 12px 14px;
+    border-radius: var(--radius-inner);
+    background: var(--card-2);
+  }
+
+  .notes {
+    margin: 8px 0 0;
+    max-height: 160px;
+    overflow-y: auto;
+    font-size: calc(11.5px * var(--ui-scale));
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--muted);
+  }
+
+  .diag {
+    width: 100%;
+    margin-top: 10px;
+  }
+
+  .tun-foot {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+
+  .about {
+    display: flex;
+    gap: 14px;
+    align-items: flex-start;
+    padding-top: 8px;
+  }
+
+  .about-icon {
+    border-radius: 12px;
+    flex: none;
+  }
+
+  .about-text {
+    min-width: 0;
+  }
+
+  @media (max-width: 900px) {
+    .acc-summary {
+      display: none;
+    }
+  }
+</style>

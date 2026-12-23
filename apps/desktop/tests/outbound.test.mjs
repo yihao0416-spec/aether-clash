@@ -1,0 +1,185 @@
+// Regression tests for the outbound resolver (`src/lib/outbound.ts`).
+//
+// No test runner is installed, so this uses Node's built-in `node:test` and
+// compiles the TypeScript module on the fly with the TypeScript compiler that
+// is already a devDependency (`transpileModule` erases the type-only import of
+// `./ipc`, so the emitted module is self-contained and can be imported from a
+// `data:` URL). Run with `npm test`.
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import ts from 'typescript';
+
+const source = readFileSync(new URL('../src/lib/outbound.ts', import.meta.url), 'utf8');
+const { outputText } = ts.transpileModule(source, {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+});
+const { resolveOutbound, MAX_DEPTH } = await import(
+  `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
+);
+
+/**
+ * The shape the app itself generates for a node list (see
+ * `aether-core::profile::render::node_list_skeleton`): `🚀 节点选择` (select) is
+ * the `MATCH` target, `⚡ 自动选择` (url-test) is one of its members. The
+ * backend returns the map sorted by name, so `⚡ 自动选择` comes **first** —
+ * "the first group" is the wrong answer.
+ */
+function builtinProxies(overrides = {}) {
+  return {
+    '⚡ 自动选择': { type: 'URLTest', now: 'A', all: ['A', 'B'] },
+    '🚀 节点选择': {
+      type: 'Selector',
+      now: '⚡ 自动选择',
+      all: ['⚡ 自动选择', 'A', 'B', 'DIRECT'],
+    },
+    A: { type: 'Shadowsocks' },
+    B: { type: 'Shadowsocks' },
+    DIRECT: { type: 'Direct' },
+    GLOBAL: { type: 'Selector', now: 'A', all: ['🚀 节点选择', 'A', 'B', 'DIRECT'] },
+    ...overrides,
+  };
+}
+
+test('rule mode follows the primary select group, not the first group in the map', () => {
+  // The regression: `groups[0].now` is `⚡ 自动选择` → A even after the user
+  // picks B in `🚀 节点选择`.
+  const picked = builtinProxies({
+    '🚀 节点选择': {
+      type: 'Selector',
+      now: 'B',
+      all: ['⚡ 自动选择', 'A', 'B', 'DIRECT'],
+    },
+  });
+  const t = resolveOutbound(picked, 'rule');
+  assert.equal(t.entry, '🚀 节点选择');
+  assert.equal(t.node, 'B');
+  assert.equal(t.probe, 'B');
+  assert.equal(t.isNode, true);
+  assert.equal(t.unresolved, null);
+});
+
+test('rule mode resolves through a nested group down to the real node', () => {
+  // `🚀 节点选择` → `⚡ 自动选择` (url-test picked B) → B
+  const t = resolveOutbound(builtinProxies({ '⚡ 自动选择': { type: 'URLTest', now: 'B', all: ['A', 'B'] } }), 'rule');
+  assert.equal(t.node, 'B');
+  assert.deepEqual(t.chain, ['🚀 节点选择', '⚡ 自动选择']);
+  assert.equal(t.probe, 'B');
+});
+
+test('global mode follows GLOBAL.now', () => {
+  const proxies = builtinProxies({
+    GLOBAL: { type: 'Selector', now: 'B', all: ['🚀 节点选择', 'A', 'B', 'DIRECT'] },
+  });
+  const t = resolveOutbound(proxies, 'global');
+  assert.equal(t.entry, 'GLOBAL');
+  assert.equal(t.node, 'B');
+  assert.equal(t.probe, 'B');
+});
+
+test('direct mode probes DIRECT (the exit that is really in use)', () => {
+  const t = resolveOutbound(builtinProxies(), 'direct');
+  assert.equal(t.node, 'DIRECT');
+  assert.equal(t.probe, 'DIRECT');
+  assert.equal(t.isNode, false, 'a built-in outbound is not a node');
+  assert.equal(t.unresolved, null);
+});
+
+test('a group selected to DIRECT / REJECT resolves to that outbound', () => {
+  const direct = resolveOutbound(
+    builtinProxies({
+      '🚀 节点选择': { type: 'Selector', now: 'DIRECT', all: ['⚡ 自动选择', 'A', 'B', 'DIRECT'] },
+    }),
+    'rule',
+  );
+  assert.equal(direct.node, 'DIRECT');
+  assert.equal(direct.probe, 'DIRECT');
+  assert.equal(direct.isNode, false);
+
+  // A leaf the `/proxies` map does not describe is recognised by its name.
+  const reject = resolveOutbound(
+    builtinProxies({
+      '🚀 节点选择': { type: 'Selector', now: 'REJECT', all: ['⚡ 自动选择', 'REJECT'] },
+    }),
+    'rule',
+  );
+  assert.equal(reject.node, 'REJECT');
+  assert.equal(reject.probe, 'REJECT');
+  assert.equal(reject.isNode, false);
+});
+
+test('a config without the built-in primary group picks the MATCH-like root', () => {
+  const proxies = {
+    Auto: { type: 'URLTest', now: 'US', all: ['HK', 'US'] },
+    Proxy: { type: 'Selector', now: 'HK', all: ['Auto', 'HK', 'US'] },
+    HK: { type: 'Shadowsocks' },
+    US: { type: 'Shadowsocks' },
+  };
+  const t = resolveOutbound(proxies, 'rule');
+  // `Auto` sorts first but is referenced by `Proxy`, which is the outer select.
+  assert.equal(t.entry, 'Proxy');
+  assert.equal(t.node, 'HK');
+});
+
+test('cycles and empty selections resolve to nothing instead of guessing', () => {
+  const loop = resolveOutbound(
+    {
+      G1: { type: 'Selector', now: 'G2', all: ['G2'] },
+      G2: { type: 'Selector', now: 'G1', all: ['G1'] },
+    },
+    'rule',
+  );
+  assert.equal(loop.node, null);
+  assert.equal(loop.probe, null);
+  assert.equal(loop.unresolved, 'cycle');
+
+  const empty = resolveOutbound({ G: { type: 'URLTest', all: ['A'] } }, 'rule');
+  assert.equal(empty.node, null);
+  assert.equal(empty.unresolved, 'empty');
+
+  const noGlobal = resolveOutbound({ G: { type: 'Selector', now: 'A', all: ['A'] }, A: {} }, 'global');
+  assert.equal(noGlobal.node, null);
+  assert.equal(noGlobal.unresolved, 'missing');
+
+  const none = resolveOutbound({}, 'rule');
+  assert.equal(none.node, null);
+  assert.equal(none.unresolved, 'missing');
+});
+
+test('the chain depth is capped', () => {
+  // The primary group pins the entry, so the walk is deterministic.
+  const proxies = { '🚀 节点选择': { type: 'Selector', now: 'G0', all: ['G0'] } };
+  for (let i = 0; i < MAX_DEPTH + 2; i += 1) {
+    proxies[`G${i}`] = { type: 'Selector', now: `G${i + 1}`, all: [`G${i + 1}`] };
+  }
+  const t = resolveOutbound(proxies, 'rule');
+  assert.equal(t.node, null);
+  assert.equal(t.probe, null);
+  assert.equal(t.unresolved, 'depth');
+  assert.equal(t.chain.length, MAX_DEPTH);
+});
+
+test('a provider node missing from the map is still a probeable leaf', () => {
+  const t = resolveOutbound(
+    {
+      '🚀 节点选择': { type: 'Selector', now: 'Provider-Node', all: ['Provider-Node'] },
+    },
+    'rule',
+  );
+  assert.equal(t.node, 'Provider-Node');
+  assert.equal(t.probe, 'Provider-Node');
+  assert.equal(t.isNode, true);
+});
+
+test('an unknown group type is followed instead of being taken for a node', () => {
+  const t = resolveOutbound(
+    {
+      '🚀 节点选择': { type: 'Selector', now: 'Smart', all: ['Smart'] },
+      Smart: { type: 'Smart', now: 'A', all: ['A'] },
+      A: { type: 'Shadowsocks' },
+    },
+    'rule',
+  );
+  assert.equal(t.node, 'A');
+});

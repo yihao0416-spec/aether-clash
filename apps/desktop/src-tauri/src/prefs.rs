@@ -1,0 +1,226 @@
+//! Lightweight app preferences, persisted as `<data_root>/app_prefs.json`.
+//!
+//! Only launch-behaviour settings live here (see [`AppPrefs`]). Subscription
+//! state, kernel state and the traffic ring all keep their own on-disk files.
+//!
+//! Writes are atomic (temp sibling → fsync → rename) through
+//! `aether_core::profile::store::atomic_write`, so a crash mid-write can never
+//! leave a truncated preferences file behind.
+
+use std::path::{Path, PathBuf};
+
+use aether_core::profile::store::atomic_write;
+use aether_core::state::ProxyMode;
+use serde::{Deserialize, Serialize};
+
+pub const PREFS_FILE: &str = "app_prefs.json";
+
+/// Action to take when the main window is closed.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseAction {
+    /// Ask the user every time.
+    Ask,
+    /// Minimize to system tray.
+    Tray,
+    /// Exit the application.
+    Exit,
+}
+
+impl Default for CloseAction {
+    fn default() -> Self {
+        CloseAction::Ask
+    }
+}
+
+/// Persisted launch behaviour.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppPrefs {
+    /// Start the kernel automatically on launch when a usable profile exists.
+    pub auto_start_kernel: bool,
+    /// Re-apply the last successful proxy mode once the kernel is up.
+    pub restore_last_mode: bool,
+    /// Last proxy mode that was applied successfully. Defaults to `Direct`.
+    pub last_mode: ProxyMode,
+    /// What to do when the main window is closed.
+    pub close_action: CloseAction,
+    /// Whether the floating ball is enabled.
+    pub floating_enabled: bool,
+    /// Last known position of the floating ball (x, y).
+    pub floating_pos: Option<(i32, i32)>,
+}
+
+impl Default for AppPrefs {
+    fn default() -> Self {
+        AppPrefs {
+            auto_start_kernel: true,
+            restore_last_mode: true,
+            last_mode: ProxyMode::Direct,
+            close_action: CloseAction::Ask,
+            floating_enabled: false,
+            floating_pos: None,
+        }
+    }
+}
+
+/// Read prefs from `<data_root>`. A missing or unreadable file yields defaults,
+/// and an unparseable file yields defaults plus a logged warning — preferences are
+/// not worth refusing to launch over.
+pub fn load(data_root: &Path) -> AppPrefs {
+    let path = prefs_path(data_root);
+    let raw = match std::fs::read(&path) {
+        Ok(raw) => raw,
+        Err(_) => return AppPrefs::default(),
+    };
+    match serde_json::from_slice::<AppPrefs>(&raw) {
+        Ok(prefs) => prefs,
+        Err(e) => {
+            eprintln!("warning: ignoring malformed {PREFS_FILE}: {e}");
+            AppPrefs::default()
+        }
+    }
+}
+
+/// Atomic write of `prefs`. Best-effort: callers decide whether a failed write
+/// deserves a user-visible error (the UI surfaces it via the return value).
+pub fn save(data_root: &Path, prefs: &AppPrefs) -> Result<(), String> {
+    let path = prefs_path(data_root);
+    let encoded = serde_json::to_vec_pretty(prefs)
+        .map_err(|e| format!("encode prefs: {e}"))?;
+    atomic_write(&path, &encoded).map_err(|e| format!("write prefs: {e}"))
+}
+
+/// The single file path for this data root.
+pub fn prefs_path(data_root: &Path) -> PathBuf {
+    data_root.join(PREFS_FILE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static TEST_SEQ: AtomicU32 = AtomicU32::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "aether-desktop-test-{}-{}-{}",
+                std::process::id(),
+                tag,
+                n
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            TempDir(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn round_trips_prefs() {
+        let dir = TempDir::new("roundtrip");
+        let root = dir.path();
+        assert!(load(root).auto_start_kernel);
+
+        let prefs = AppPrefs {
+            auto_start_kernel: false,
+            restore_last_mode: false,
+            last_mode: ProxyMode::Tun,
+            close_action: CloseAction::Tray,
+            floating_enabled: true,
+            floating_pos: Some((100, 200)),
+        };
+        save(root, &prefs).expect("save");
+        let back = load(root);
+        assert!(!back.auto_start_kernel);
+        assert!(!back.restore_last_mode);
+        assert_eq!(back.last_mode, ProxyMode::Tun);
+        assert_eq!(back.close_action, CloseAction::Tray);
+        assert!(back.floating_enabled);
+        assert_eq!(back.floating_pos, Some((100, 200)));
+    }
+
+    #[test]
+    fn missing_file_returns_defaults() {
+        let dir = TempDir::new("missing");
+        let prefs = load(dir.path());
+        assert!(prefs.auto_start_kernel);
+        assert!(prefs.restore_last_mode);
+        assert_eq!(prefs.last_mode, ProxyMode::Direct);
+    }
+
+    #[test]
+    fn malformed_file_falls_back_to_defaults() {
+        let dir = TempDir::new("malformed");
+        std::fs::write(prefs_path(dir.path()), "{ not json").expect("write junk");
+        let back = load(dir.path());
+        assert!(back.auto_start_kernel);
+        assert_eq!(back.last_mode, ProxyMode::Direct);
+    }
+
+    #[test]
+    fn unknown_mode_field_falls_back() {
+        let dir = TempDir::new("unknown-mode");
+        std::fs::write(
+            prefs_path(dir.path()),
+            br#"{"auto_start_kernel":true,"restore_last_mode":true,"last_mode":"telegram"}"#,
+        )
+        .expect("write");
+        // serde rejects the unknown enum variant, so the whole file is ignored.
+        assert_eq!(load(dir.path()).last_mode, ProxyMode::Direct);
+    }
+
+    #[test]
+    fn save_leaves_no_temp_sibling() {
+        let dir = TempDir::new("atomic");
+        let prefs = AppPrefs {
+            auto_start_kernel: true,
+            restore_last_mode: true,
+            last_mode: ProxyMode::SystemProxy,
+            close_action: CloseAction::Ask,
+            floating_enabled: false,
+            floating_pos: None,
+        };
+        save(dir.path(), &prefs).expect("save");
+        let bytes = std::fs::read(prefs_path(dir.path())).expect("read");
+        assert!(serde_json::from_slice::<AppPrefs>(&bytes).is_ok());
+        let leftover = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp-"));
+        assert!(!leftover, "atomic_write left a temp sibling behind");
+    }
+
+    #[test]
+    fn a_prefs_file_without_the_new_fields_still_loads() {
+        // Older `app_prefs.json` files predate `close_action` / `floating_*`:
+        // `#[serde(default)]` must fill them in instead of discarding the file.
+        let dir = TempDir::new("legacy");
+        std::fs::write(
+            prefs_path(dir.path()),
+            br#"{"auto_start_kernel":false,"restore_last_mode":false,"last_mode":"system_proxy"}"#,
+        )
+        .expect("write");
+        let prefs = load(dir.path());
+        assert!(!prefs.auto_start_kernel);
+        assert!(!prefs.restore_last_mode);
+        assert_eq!(prefs.last_mode, ProxyMode::SystemProxy);
+        assert_eq!(prefs.close_action, CloseAction::Ask);
+        assert!(!prefs.floating_enabled);
+        assert_eq!(prefs.floating_pos, None);
+    }
+}

@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "kernel": "mihomo",
+  "version": "v1.19.35",
+  "release_base_url": "https://github.com/MetaCubeX/mihomo/releases/download",
+  "notes": [
+    "sha256 must be filled with the value published in the official release before any download is allowed.",
+    "scripts/fetch-core.ps1 is fail-closed: it refuses to download when asset or sha256 is empty or malformed.",
+    "Desktop kernels live under <data_root>/cores/<version>/ and are never committed (see .gitignore).",
+    "Android/iOS kernels are built from the same pinned tag and linked at build time (Phase 3/4)."
+  ],
+  "assets": [
+    {
+      "platform": "windows-x86_64",
+      "asset": "mihomo-windows-amd64-compatible-v1.19.35.zip",
+      "binaries": ["mihomo.exe"],
+      "sha256": "ef7dd4dfd66a3c0f89325b6a69a946ca0962f5419c2e35df70d64647cde5dc6a",
+      "note": "Windows x64 compatible build (official asset mihomo-windows-amd64-compatible-v1.19.35.zip)"
+    },
+    {
+      "platform": "windows-aarch64",
+      "asset": "mihomo-windows-arm64-v1.19.35.zip",
+      "binaries": ["mihomo.exe"],
+      "sha256": "1c97ca17a867bad9a5052cb3a3e2773c7ae6da814acb662c6047549ed7c243d2",
+      "note": "Windows ARM64 build (official asset mihomo-windows-arm64-v1.19.35.zip)"
+    },
+    {
+      "platform": "macos-universal",
+      "asset": "",
+      "binaries": ["mihomo"],
+      "sha256": ""
+    },
+    {
+      "platform": "linux-x86_64",
+      "asset": "",
+      "binaries": ["mihomo"],
+      "sha256": ""
+    },
+    {
+      "platform": "android-arm64-v8a",
+      "asset": null,
+      "binaries": ["libmihomo.so"],
+      "sha256": "",
+      "build": "upstream source tag built by scripts/build-core-android.sh (Phase 3)"
+    },
+    {
+      "platform": "ios-xcframework",
+      "asset": null,
+      "binaries": ["Mihomo.xcframework"],
+      "sha256": "",
+      "build": "upstream source tag built by scripts/build-core-ios.sh (Phase 4)"
+    }
+  ]
+}

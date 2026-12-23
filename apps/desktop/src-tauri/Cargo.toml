@@ -1,0 +1,30 @@
+[package]
+name = "aether-clash-desktop"
+description = "Aether Clash desktop shell (Tauri 2): tray-resident host that destroys the WebView on window close."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "aether_clash_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# Embed `apps/desktop/dist` into the binary by default so `cargo build --release`
+# produces a standalone executable instead of loading `http://localhost:5173`.
+# For Vite HMR development, run with `--no-default-features`.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+flate2 = { workspace = true }
+aether-core = { path = "../../../crates/aether-core" }
+aether-sys = { path = "../../../crates/aether-sys" }

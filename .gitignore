@@ -1,0 +1,28 @@
+# Rust build output
+/target/
+**/target/
+
+# Node / frontend
+node_modules/
+dist/
+.vite/
+*.local
+
+# Tauri generated schemas
+/apps/desktop/src-tauri/gen/
+
+# Downloaded kernel binaries & runtime data (fetched by scripts/fetch-core.ps1; never committed)
+/data/
+/cores/
+/resources/cores/
+
+# Portable publish output (contains compiled binaries and local runtime/profile data)
+/publish/
+
+# Local runtime scratch
+.runtime/
+*.log
+*.tmp
+*.tmp-*
+.DS_Store
+Thumbs.db

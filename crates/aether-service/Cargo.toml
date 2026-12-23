@@ -1,0 +1,13 @@
+[package]
+name = "aether-service"
+description = "Aether Clash privileged TUN helper (Windows service): starts/stops a TUN-enabled mihomo kernel behind a Named Pipe."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "aether-service"
+path = "src/main.rs"
+
+[dependencies]

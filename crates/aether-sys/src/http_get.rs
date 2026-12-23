@@ -1,0 +1,448 @@
+//! HTTPS subscription download via WinHTTP (Windows built-in, no TLS crate).
+//!
+//! All FFI for WinHTTP lives here. `aether-core::profile::fetch::HttpGetter` is
+//! implemented by [`WinHttpGet`]; on non-Windows targets a stub returns an error.
+
+#[cfg(not(windows))]
+use crate::SysError;
+
+#[cfg(windows)]
+mod imp {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    type HINTERNET = *mut core::ffi::c_void;
+    type DWORD = u32;
+    type BOOL = i32;
+    type LPCWSTR = *const u16;
+
+    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: DWORD = 4;
+    const WINHTTP_ACCESS_TYPE_NO_PROXY: DWORD = 1;
+    const WINHTTP_ACCESS_TYPE_NAMED_PROXY: DWORD = 3;
+    const WINHTTP_FLAG_SECURE: DWORD = 0x0080_0000;
+    const WINHTTP_QUERY_STATUS_CODE: DWORD = 19;
+    const WINHTTP_QUERY_FLAG_NUMBER: DWORD = 0x2000_0000;
+    const WINHTTP_QUERY_RAW_HEADERS_CRLF: DWORD = 22;
+    const WINHTTP_OPTION_CONNECT_TIMEOUT: DWORD = 3;
+    const WINHTTP_OPTION_RECEIVE_TIMEOUT: DWORD = 6;
+    const WINHTTP_OPTION_SEND_TIMEOUT: DWORD = 5;
+
+    #[link(name = "winhttp")]
+    extern "system" {
+        fn WinHttpOpen(
+            agent: LPCWSTR,
+            access_type: DWORD,
+            proxy_name: LPCWSTR,
+            proxy_bypass: LPCWSTR,
+            flags: DWORD,
+        ) -> HINTERNET;
+        fn WinHttpConnect(
+            session: HINTERNET,
+            server_name: LPCWSTR,
+            server_port: u16,
+            reserved: DWORD,
+        ) -> HINTERNET;
+        fn WinHttpOpenRequest(
+            connect: HINTERNET,
+            verb: LPCWSTR,
+            object_name: LPCWSTR,
+            version: LPCWSTR,
+            referrer: LPCWSTR,
+            accept_types: *const LPCWSTR,
+            flags: DWORD,
+        ) -> HINTERNET;
+        fn WinHttpSetOption(
+            handle: HINTERNET,
+            option: DWORD,
+            buffer: *mut core::ffi::c_void,
+            buffer_length: DWORD,
+        ) -> BOOL;
+        fn WinHttpAddRequestHeaders(
+            request: HINTERNET,
+            headers: LPCWSTR,
+            headers_length: DWORD,
+            modifiers: DWORD,
+        ) -> BOOL;
+        fn WinHttpSendRequest(
+            request: HINTERNET,
+            headers: LPCWSTR,
+            headers_length: DWORD,
+            optional: *mut core::ffi::c_void,
+            optional_length: DWORD,
+            total_length: DWORD,
+            context: usize,
+        ) -> BOOL;
+        fn WinHttpReceiveResponse(request: HINTERNET, reserved: *mut core::ffi::c_void) -> BOOL;
+        fn WinHttpQueryHeaders(
+            request: HINTERNET,
+            info_level: DWORD,
+            name: LPCWSTR,
+            buffer: *mut core::ffi::c_void,
+            buffer_length: *mut DWORD,
+            index: *mut DWORD,
+        ) -> BOOL;
+        fn WinHttpReadData(
+            request: HINTERNET,
+            buffer: *mut core::ffi::c_void,
+            to_read: DWORD,
+            read: *mut DWORD,
+        ) -> BOOL;
+        fn WinHttpCloseHandle(handle: HINTERNET) -> BOOL;
+        fn GetLastError() -> DWORD;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// Split `https://host[:port]/path?query` into (scheme_secure, host, port, object).
+    fn split_url(url: &str) -> Result<(bool, String, u16, String), String> {
+        let (secure, rest) = if let Some(r) = url.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = url.strip_prefix("http://") {
+            (false, r)
+        } else {
+            return Err(format!("unsupported url scheme: {url}"));
+        };
+        let (authority, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        };
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() => {
+                let port: u16 = p.parse().map_err(|_| format!("bad port in {url}"))?;
+                (h.to_string(), port)
+            }
+            _ => (authority.to_string(), if secure { 443 } else { 80 }),
+        };
+        if host.is_empty() {
+            return Err(format!("missing host in {url}"));
+        }
+        Ok((secure, host, port, path.to_string()))
+    }
+
+    pub fn http_get(
+        url: &str,
+        headers: &[(String, String)],
+        timeout_ms: u32,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        http_get_capped(url, headers, timeout_ms, MAX_SUBSCRIPTION_BODY)
+    }
+
+    /// Default body cap for subscription-style responses.
+    pub const MAX_SUBSCRIPTION_BODY: usize = 32 * 1024 * 1024;
+
+    /// Same as [`http_get`] but with an explicit body cap. Kernel release
+    /// archives are tens of megabytes, so the updater passes a larger one.
+    pub fn http_get_capped(
+        url: &str,
+        headers: &[(String, String)],
+        timeout_ms: u32,
+        max_body: usize,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        http_get_capped_via(url, headers, timeout_ms, max_body, None)
+    }
+
+    /// Like [`http_get_capped`], but routed through an explicit HTTP proxy
+    /// (`host:port`, e.g. the local mihomo mixed port) instead of the system
+    /// configuration. Used by the egress-IP probe so the answer is the address
+    /// the internet sees *through the tunnel*, not the local one.
+    pub fn http_get_capped_via(
+        url: &str,
+        headers: &[(String, String)],
+        timeout_ms: u32,
+        max_body: usize,
+        proxy: Option<&str>,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        let (secure, host, port, path) = split_url(url)?;
+        let agent = wide("AetherClash/0.1");
+        let session = match proxy {
+            Some(p) => {
+                let proxy_w = wide(p);
+                unsafe {
+                    WinHttpOpen(
+                        agent.as_ptr(),
+                        WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                        proxy_w.as_ptr(),
+                        ptr::null(),
+                        0,
+                    )
+                }
+            }
+            None => unsafe {
+                WinHttpOpen(
+                    agent.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                )
+            },
+        };
+        let session = if session.is_null() && proxy.is_none() {
+            // Fall back to direct connection when automatic proxy is unavailable.
+            unsafe {
+                WinHttpOpen(
+                    agent.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_NO_PROXY,
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                )
+            }
+        } else {
+            session
+        };
+        if session.is_null() {
+            return Err(format!("WinHttpOpen failed ({})", unsafe { GetLastError() }));
+        }
+
+        let result = (|| -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+            let t = timeout_ms;
+            unsafe {
+                WinHttpSetOption(session, WINHTTP_OPTION_CONNECT_TIMEOUT, (&t as *const u32) as *mut _, 4);
+                WinHttpSetOption(session, WINHTTP_OPTION_SEND_TIMEOUT, (&t as *const u32) as *mut _, 4);
+                WinHttpSetOption(session, WINHTTP_OPTION_RECEIVE_TIMEOUT, (&t as *const u32) as *mut _, 4);
+            }
+            let host_w = wide(&host);
+            let connect = unsafe { WinHttpConnect(session, host_w.as_ptr(), port, 0) };
+            if connect.is_null() {
+                return Err(format!("WinHttpConnect failed ({})", unsafe { GetLastError() }));
+            }
+            let verb = wide("GET");
+            let object = wide(&path);
+            let flags = if secure { WINHTTP_FLAG_SECURE } else { 0 };
+            let request = unsafe {
+                WinHttpOpenRequest(
+                    connect,
+                    verb.as_ptr(),
+                    object.as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    flags,
+                )
+            };
+            if request.is_null() {
+                unsafe { WinHttpCloseHandle(connect) };
+                return Err(format!("WinHttpOpenRequest failed ({})", unsafe { GetLastError() }));
+            }
+            // Build the header block.
+            let mut header_block = String::new();
+            for (k, v) in headers {
+                header_block.push_str(&format!("{k}: {v}\r\n"));
+            }
+            if !header_block.is_empty() {
+                let hw = wide(&header_block);
+                unsafe {
+                    WinHttpAddRequestHeaders(
+                        request,
+                        hw.as_ptr(),
+                        (hw.len() - 1) as DWORD,
+                        0x2000_0000, // WINHTTP_ADDREQ_FLAG_ADD | REPLACE
+                    );
+                }
+            }
+            let sent = unsafe {
+                WinHttpSendRequest(
+                    request,
+                    ptr::null(),
+                    0,
+                    ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                )
+            };
+            if sent == 0 {
+                let err = unsafe { GetLastError() };
+                unsafe {
+                    WinHttpCloseHandle(request);
+                    WinHttpCloseHandle(connect);
+                }
+                return Err(format!("WinHttpSendRequest failed ({err})"));
+            }
+            let received = unsafe { WinHttpReceiveResponse(request, ptr::null_mut()) };
+            if received == 0 {
+                let err = unsafe { GetLastError() };
+                unsafe {
+                    WinHttpCloseHandle(request);
+                    WinHttpCloseHandle(connect);
+                }
+                return Err(format!("WinHttpReceiveResponse failed ({err})"));
+            }
+            // Status code.
+            let mut status: DWORD = 0;
+            let mut status_len: DWORD = 4;
+            unsafe {
+                WinHttpQueryHeaders(
+                    request,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    ptr::null(),
+                    (&mut status as *mut DWORD).cast(),
+                    &mut status_len,
+                    ptr::null_mut(),
+                );
+            }
+            // Raw headers (UTF-16 or UTF-8 depending on the response; WinHTTP
+            // returns them as a NUL-terminated wide string).
+            let mut headers_out: Vec<(String, String)> = Vec::new();
+            let mut raw_len: DWORD = 0;
+            unsafe {
+                WinHttpQueryHeaders(
+                    request,
+                    WINHTTP_QUERY_RAW_HEADERS_CRLF,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    &mut raw_len,
+                    ptr::null_mut(),
+                );
+            }
+            if raw_len > 0 {
+                let mut raw_buf = vec![0u8; raw_len as usize];
+                let mut raw_len2 = raw_len;
+                let ok = unsafe {
+                    WinHttpQueryHeaders(
+                        request,
+                        WINHTTP_QUERY_RAW_HEADERS_CRLF,
+                        ptr::null(),
+                        raw_buf.as_mut_ptr().cast(),
+                        &mut raw_len2,
+                        ptr::null_mut(),
+                    )
+                };
+                if ok != 0 {
+                    let u16s: Vec<u16> = raw_buf
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    let text = String::from_utf16_lossy(&u16s);
+                    for line in text.split("\r\n").skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            headers_out.push((k.trim().to_string(), v.trim().to_string()));
+                        }
+                    }
+                }
+            }
+            // Body. Read errors and the size cap are hard errors: a truncated
+            // subscription must never be reported as a successful download.
+            let body_cap = max_body;
+            let mut body = Vec::new();
+            loop {
+                let mut chunk = [0u8; 8192];
+                let mut read: DWORD = 0;
+                let ok = unsafe {
+                    WinHttpReadData(
+                        request,
+                        chunk.as_mut_ptr().cast(),
+                        chunk.len() as DWORD,
+                        &mut read,
+                    )
+                };
+                if ok == 0 {
+                    let err = unsafe { GetLastError() };
+                    unsafe {
+                        WinHttpCloseHandle(request);
+                        WinHttpCloseHandle(connect);
+                    }
+                    return Err(format!("WinHttpReadData failed ({err})"));
+                }
+                if read == 0 {
+                    break; // clean end of body
+                }
+                if body.len() + read as usize > body_cap {
+                    unsafe {
+                        WinHttpCloseHandle(request);
+                        WinHttpCloseHandle(connect);
+                    }
+                    return Err(format!(
+                        "response body exceeds the {body_cap} byte limit (download aborted)"
+                    ));
+                }
+                body.extend_from_slice(&chunk[..read as usize]);
+            }
+            unsafe {
+                WinHttpCloseHandle(request);
+                WinHttpCloseHandle(connect);
+            }
+            Ok((status as u16, headers_out, body))
+        })();
+
+        unsafe { WinHttpCloseHandle(session) };
+        result
+    }
+}
+
+/// WinHTTP-backed `HttpGetter` (see `aether-core::profile::fetch`).
+pub struct WinHttpGet;
+
+#[cfg(windows)]
+impl WinHttpGet {
+    pub fn get_raw(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout_ms: u32,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        imp::http_get(url, headers, timeout_ms)
+    }
+
+    /// Like [`Self::get_raw`] with an explicit response-body cap (kernel
+    /// release archives are larger than the 32 MiB subscription limit).
+    pub fn get_raw_capped(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout_ms: u32,
+        max_body: usize,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        imp::http_get_capped(url, headers, timeout_ms, max_body)
+    }
+
+    /// Like [`Self::get_raw_capped`], but through an explicit HTTP proxy
+    /// (`host:port`). `None` behaves exactly like [`Self::get_raw_capped`].
+    pub fn get_raw_capped_via(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout_ms: u32,
+        max_body: usize,
+        proxy: Option<&str>,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        imp::http_get_capped_via(url, headers, timeout_ms, max_body, proxy)
+    }
+}
+
+#[cfg(not(windows))]
+impl WinHttpGet {
+    pub fn get_raw(
+        &self,
+        _url: &str,
+        _headers: &[(String, String)],
+        _timeout_ms: u32,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        Err(SysError::Unsupported("HTTP getter (WinHTTP)").to_string())
+    }
+
+    pub fn get_raw_capped(
+        &self,
+        _url: &str,
+        _headers: &[(String, String)],
+        _timeout_ms: u32,
+        _max_body: usize,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        Err(SysError::Unsupported("HTTP getter (WinHTTP)").to_string())
+    }
+
+    pub fn get_raw_capped_via(
+        &self,
+        _url: &str,
+        _headers: &[(String, String)],
+        _timeout_ms: u32,
+        _max_body: usize,
+        _proxy: Option<&str>,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        Err(SysError::Unsupported("HTTP getter (WinHTTP)").to_string())
+    }
+}
