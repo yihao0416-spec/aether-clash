@@ -5,6 +5,7 @@
 //! from the UI via `invoke` which Tauri runs on a worker thread pool by default.
 
 use aether_core::profile::manager::ProfileMeta;
+use aether_core::profile::local_import::LocalSourceLink;
 use aether_core::redact;
 use aether_core::state::CoreStatus;
 #[cfg(windows)]
@@ -12,7 +13,7 @@ use aether_sys::autostart;
 use serde::Serialize;
 use tauri::Manager;
 
-use crate::workflow::UpdateReport;
+use crate::workflow::{LocalImportReport, UpdateReport, VpnScanReport};
 use crate::AppState;
 
 #[derive(Serialize)]
@@ -30,6 +31,8 @@ pub struct ProfileSummary {
     pub versions: Vec<String>,
     pub active_version: Option<String>,
     pub last_good: Option<String>,
+    /// Local-file link when the profile was imported from a file the user chose.
+    pub local_source: Option<LocalSourceLink>,
 }
 
 #[derive(Serialize)]
@@ -151,6 +154,7 @@ pub fn list_profiles(state: tauri::State<'_, AppState>) -> Result<Vec<ProfileSum
     let list = wf.list_profiles().map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for meta in list {
+        let local_source = wf.local_source_for(&meta.id);
         let store = wf.store_for(&meta.id);
         let versions: Vec<String> = store
             .list_versions()
@@ -165,6 +169,7 @@ pub fn list_profiles(state: tauri::State<'_, AppState>) -> Result<Vec<ProfileSum
             versions,
             active_version,
             last_good,
+            local_source,
         });
     }
     Ok(out)
@@ -250,6 +255,18 @@ pub fn refresh_profile(state: tauri::State<'_, AppState>, id: String) -> UpdateR
     report
 }
 
+#[tauri::command]
+pub fn scan_vpn_profiles(state: tauri::State<'_, AppState>) -> VpnScanReport {
+    state.workflow.scan_vpn_profiles()
+}
+
+/// Re-read the local file linked to `id`; changed content becomes a pending
+/// version (still not applied).
+#[tauri::command]
+pub fn sync_local_file(state: tauri::State<'_, AppState>, id: String) -> LocalImportReport {
+    state.workflow.sync_local_file(&id)
+}
+
 /// After an apply attempt: on success (re)attach the traffic/log collectors; on
 /// a **failed rollback** run the unified cleanup (restore system proxy,
 /// converge mode to Direct) so the user is not left offline.
@@ -325,6 +342,15 @@ pub fn list_proxies(
 }
 
 #[tauri::command]
+pub async fn preview_proxies(app: tauri::AppHandle, id: String) -> Result<crate::proxy_preview::ProxyPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::proxy_preview::load(&app.state::<AppState>().workflow, &id)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 pub fn select_proxy(
     state: tauri::State<'_, AppState>,
     group: String,
@@ -367,6 +393,13 @@ pub async fn group_delay(
 #[tauri::command]
 pub fn connections(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
     state.workflow.kernel.connections()
+}
+
+#[tauri::command]
+pub async fn system_connections() -> Result<Vec<aether_sys::SystemConnection>, String> {
+    tauri::async_runtime::spawn_blocking(aether_sys::system_connections)
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 /// Recent traffic samples from the background `/traffic` collector.

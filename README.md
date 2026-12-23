@@ -248,6 +248,14 @@ cargo build --release -p aether-service
 - **切换页面回到顶部**：`App.svelte` 在 `store.tab` 变化时把共享内容容器 `scrollTop` 归零；代理页的策略组跳转定位在其后自行滚动。
 - **回归用例**：`modes`（`helper_bootstrap` 覆盖已运行 / 过渡中 / 已停止 / 未注册 / 管道瞬时失败，以及 `finish_transition` 正常 / 被取消 / 收敛到 Direct 三种提交结果）。
 
+### 已安装 VPN 自动扫描导入（v2.4）
+
+- **启动自动发现、运行中定时同步**：桌面端首帧后立即在后台扫描，本机已安装的 Clash 兼容 VPN 配置会自动出现在配置列表；之后每 60 秒检测一次变化，并通过 `aether://vpn-sync` 事件刷新界面。配置页提供「重新扫描」按钮，不再要求用户查找或填写本地路径。
+- **多客户端、递归发现**：识别 FlClash（`%APPDATA%\com.follow\clash\profiles`）、Clash Verge / Verge Rev、Mihomo Party、Clash Nyanpasu、Clash for Windows，以及 `%APPDATA%` / `%LOCALAPPDATA%` 下动态发现的其他 Clash 兼容客户端 `profiles` 根目录。每个根目录递归扫描（最大深度 8、单批 256 个文件、单文件 32 MiB），跳过隐藏目录、`providers` / `rules` / `cache` / `logs` / `runtime` 与 `profiles.yaml` 索引；运行时合并的 `config.yaml` 位于扫描根之外，不会被导入。
+- **只导入真正的 Clash 配置**：`.yaml` / `.yml` 必须能解析为 YAML 映射且包含 `proxies`、`proxy-providers` 或 `proxy-groups` 之一，避免把索引文件、缓存或无关 YAML 当作订阅。不读取 VPN 的数据库、偏好设置或日志，也不单独解析配置文件中的订阅 URL 或主动发起订阅请求；配置文件原文仅保存在本机 Aether 版本目录中。
+- **稳定去重与待应用版本**：profile id 由规范化后的来源路径稳定派生，并用规范路径跨目录去重；同一路径重复扫描时复用已有 profile 与自定义名称，内容 SHA-256 未变不新增版本，变化时写入新的不可变 `pending` 版本。导入不会启动内核、切换当前配置或改动系统代理 / TUN，需点击「应用待定版本」/「设为当前」后才走完整校验与应用流程。
+- **模块与测试**：`aether-core::profile::vpn_scan`（动态客户端根目录、递归发现与跳过规则、内容结构校验、稳定 id 与路径去重）；`Workflow::scan_vpn_profiles` 及导入 / 嵌套发现 / 变更 / 复用 / 去重 / 不启动内核用例；Tauri 命令 `scan_vpn_profiles`、`sync_local_file`；配置页显示识别到的客户端、发现 / 导入 / 更新 / 未变化 / 失败统计，并提供单配置「同步此配置」。
+
 ## 新增依赖（轻量化取舍）
 
 - `aether-core`：新增 `serde_yaml 0.9`、`base64 0.21`（纯 Rust，体积小）。

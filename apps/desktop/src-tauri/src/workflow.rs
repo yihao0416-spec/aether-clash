@@ -4,14 +4,24 @@
 //! All mutable entry points run under a single commit lock so manual refresh,
 //! scheduled refresh, override edits and profile switches are serialised.
 
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use aether_core::hash::sha256_hex;
 use aether_core::profile::fetch::{fetch_subscription, HttpGetter, DEFAULT_USER_AGENT};
+use aether_core::profile::local_import::{
+    read_local_config, read_local_source_link, source_path_key, write_local_source_link,
+    LocalSourceLink,
+};
 use aether_core::profile::manager::{now_epoch_secs, ProfileManager, ProfileMeta};
 use aether_core::profile::render::{detect_kind, render, RenderInput, RuntimeSettings, SourceKind};
 use aether_core::profile::staging::StagingPorts;
 use aether_core::profile::store::{VersionId, VersionStore};
+use aether_core::profile::vpn_scan::{
+    discover_vpn_profiles, discover_vpn_profiles_in, is_clash_profile_yaml, VpnDiscovery,
+    VpnProfileRoot,
+};
 use serde::Serialize;
 
 use crate::kernel::{cleanup_runtime, local_files_of, pick_mixed_port, ApplyOutcome, KernelManager};
@@ -24,6 +34,70 @@ pub struct UpdateReport {
     pub kind: Option<SourceKind>,
     pub outcome: ApplyOutcome,
     pub error: Option<String>,
+}
+
+/// Outcome of importing / re-reading a locally chosen config file.
+///
+/// Importing only writes a **pending** immutable version; the returned report
+/// never claims the config was applied. `pending` stays `true` until the user
+/// applies it through the regular reapply / switch path.
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalImportReport {
+    pub profile_id: String,
+    /// Pending (or last applied) version produced for this content.
+    pub version: Option<String>,
+    pub kind: Option<SourceKind>,
+    /// SHA-256 of the raw file bytes.
+    pub digest: String,
+    /// `false` when the file content is identical to the last import.
+    pub changed: bool,
+    /// `true` while a pending version waits to be applied.
+    pub pending: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VpnScanStatus {
+    Imported,
+    Updated,
+    Unchanged,
+    Failed,
+}
+
+/// Per-file outcome of an automatic installed-VPN scan.
+#[derive(Debug, Clone, Serialize)]
+pub struct VpnScanItem {
+    pub profile_id: String,
+    pub name: String,
+    pub source_path: String,
+    pub client: String,
+    pub version: Option<String>,
+    pub status: VpnScanStatus,
+    pub pending: bool,
+    pub error: Option<String>,
+}
+
+/// Outcome of an installed-VPN profile scan + pending-version import pass.
+#[derive(Debug, Clone, Serialize)]
+pub struct VpnScanReport {
+    pub searched_roots: Vec<String>,
+    pub detected_clients: Vec<String>,
+    pub found: usize,
+    pub imported: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub metadata_updated: usize,
+    pub items: Vec<VpnScanItem>,
+    pub errors: Vec<String>,
+}
+
+impl VpnScanReport {
+    pub fn has_changes(&self) -> bool {
+        self.imported > 0 || self.updated > 0 || self.metadata_updated > 0
+    }
 }
 
 /// Coordinates profile storage, rendering and kernel application.
@@ -118,6 +192,11 @@ impl Workflow {
             }
         };
         let report = self.write_and_apply(profile_id, &fetched.body, runtime_override, false);
+        if let Ok(Some(mut updated)) = self.profiles.get(profile_id) {
+            updated.update_suggested_name(fetched.suggested_name.as_deref());
+            updated.userinfo = fetched.userinfo.clone();
+            let _ = self.profiles.upsert(updated);
+        }
         if report.error.is_none() {
             let _ = self.profiles.record_success(profile_id, fetched.userinfo, now_epoch_secs());
         } else if let Some(err) = &report.error {
@@ -144,6 +223,31 @@ impl Workflow {
     fn reapply_impl(&self, profile_id: &str, force_restart: bool) -> UpdateReport {
         let _guard = self.lock();
         let store = self.store_for(profile_id);
+        let profile_dir = self.profiles.profile_dir(profile_id);
+        // A locally imported file leaves a pending version behind. Applying the
+        // profile promotes that pending content through the regular pipeline;
+        // only after the apply succeeds is the link marked as applied.
+        if let Ok(Some(mut link)) = read_local_source_link(&profile_dir) {
+            if let Some(pending) = link.pending_version {
+                if store.version_is_usable(pending) {
+                    if let Ok(bytes) = store.read_version_file(pending, "source.yaml") {
+                        let report = self.write_and_apply(profile_id, &bytes, None, force_restart);
+                        if report.error.is_none() {
+                            let applied = report
+                                .version
+                                .as_deref()
+                                .and_then(|v| VersionId::parse(v).ok())
+                                .unwrap_or(pending);
+                            link.mark_applied(applied);
+                            if let Err(e) = write_local_source_link(&profile_dir, &link) {
+                                eprintln!("local source link update failed: {e}");
+                            }
+                        }
+                        return report;
+                    }
+                }
+            }
+        }
         let state = match store.recover_on_startup() {
             Ok(out) => out.state,
             Err(e) => return fail(profile_id, format!("state recovery: {e}")),
@@ -156,6 +260,291 @@ impl Workflow {
             Err(e) => return fail(profile_id, format!("read source.yaml: {e}")),
         };
         self.write_and_apply(profile_id, &source, None, force_restart)
+    }
+
+    /// Local-source link of a profile, if it was imported from a local file.
+    pub fn local_source_for(&self, profile_id: &str) -> Option<LocalSourceLink> {
+        read_local_source_link(&self.profiles.profile_dir(profile_id))
+            .ok()
+            .flatten()
+    }
+
+    /// Scan the supported installed VPN profile directories and import every
+    /// discovered Clash-compatible YAML config as a pending version. Nothing is
+    /// applied or fetched.
+    pub fn scan_vpn_profiles(&self) -> VpnScanReport {
+        self.scan_vpn_discovery(discover_vpn_profiles())
+    }
+
+    /// Like [`Self::scan_vpn_profiles`] with explicit roots (tests).
+    pub fn scan_vpn_profiles_in(&self, roots: &[VpnProfileRoot]) -> VpnScanReport {
+        self.scan_vpn_discovery(discover_vpn_profiles_in(roots))
+    }
+
+    fn scan_vpn_discovery(&self, discovery: VpnDiscovery) -> VpnScanReport {
+        let _guard = self.lock();
+        let mut source_metadata = HashMap::new();
+        for candidate in &discovery.candidates {
+            if candidate.client == "FlClash" {
+                let root = Path::new(&candidate.source_root);
+                if let Some(database) = root.parent().map(|parent| parent.join("database.sqlite")) {
+                    source_metadata.entry(database).or_insert_with(|| None);
+                }
+            }
+        }
+        for (path, rows) in &mut source_metadata {
+            *rows = aether_sys::flclash_profile_metadata(path).ok();
+        }
+        let existing = self.profiles.list().unwrap_or_default();
+        let existing_ids: HashSet<String> = existing.iter().map(|meta| meta.id.clone()).collect();
+        let mut linked_by_path: HashMap<String, (String, String)> = HashMap::new();
+        for meta in &existing {
+            if let Ok(Some(link)) =
+                read_local_source_link(&self.profiles.profile_dir(&meta.id))
+            {
+                linked_by_path
+                    .entry(source_path_key(&link.source_path))
+                    .or_insert_with(|| (meta.id.clone(), meta.name.clone()));
+            }
+        }
+        let existing_names: HashMap<&str, &str> = existing
+            .iter()
+            .map(|meta| (meta.id.as_str(), meta.name.as_str()))
+            .collect();
+
+        let mut report = VpnScanReport {
+            searched_roots: discovery.searched_roots,
+            detected_clients: discovery.detected_clients,
+            found: 0,
+            imported: 0,
+            updated: 0,
+            unchanged: 0,
+            failed: discovery.errors.len(),
+            skipped: discovery.skipped,
+            metadata_updated: 0,
+            items: Vec::new(),
+            errors: discovery.errors,
+        };
+
+        for candidate in discovery.candidates {
+            report.found += 1;
+            let mapped = linked_by_path.get(&source_path_key(&candidate.source_path));
+            let (profile_id, previous_name) = match mapped {
+                Some((id, name)) => (id.clone(), Some(name.clone())),
+                None => (candidate.profile_id.clone(), None),
+            };
+            let existed = existing_ids.contains(&profile_id);
+            let name = previous_name
+                .or_else(|| existing_names.get(profile_id.as_str()).map(|s| (*s).to_string()))
+                .unwrap_or_else(|| candidate.name.clone());
+
+            let (source_path, bytes) = match read_local_config(Path::new(&candidate.source_path)) {
+                Ok(value) => value,
+                Err(e) => {
+                    report.failed += 1;
+                    report.items.push(VpnScanItem {
+                        profile_id,
+                        name,
+                        source_path: candidate.source_path,
+                        client: candidate.client,
+                        version: None,
+                        status: VpnScanStatus::Failed,
+                        pending: false,
+                        error: Some(e.to_string()),
+                    });
+                    continue;
+                }
+            };
+            if !is_clash_profile_yaml(&bytes) {
+                report.failed += 1;
+                report.items.push(VpnScanItem {
+                    profile_id,
+                    name,
+                    source_path,
+                    client: candidate.client,
+                    version: None,
+                    status: VpnScanStatus::Failed,
+                    pending: false,
+                    error: Some("not a valid Clash YAML profile".to_string()),
+                });
+                continue;
+            }
+
+            let imported = self.import_local_bytes(&profile_id, &name, &source_path, &bytes);
+            if let Some(error) = imported.error {
+                report.failed += 1;
+                report.items.push(VpnScanItem {
+                    profile_id,
+                    name,
+                    source_path,
+                    client: candidate.client,
+                    version: imported.version,
+                    status: VpnScanStatus::Failed,
+                    pending: false,
+                    error: Some(error),
+                });
+                continue;
+            }
+
+            let mut name = name;
+            if let Some(source) = Path::new(&candidate.source_root).parent()
+                .and_then(|parent| source_metadata.get(&parent.join("database.sqlite")))
+                .and_then(Option::as_ref)
+                .and_then(|rows| rows.iter().find(|row| Path::new(&source_path).file_stem().and_then(|stem| stem.to_str()) == Some(row.id.as_str())))
+            {
+                if let Ok(Some(mut meta)) = self.profiles.get(&profile_id) {
+                    let previous = meta.clone();
+                    meta.update_suggested_name(Some(&source.name));
+                    if source.userinfo.is_some() { meta.userinfo = source.userinfo.clone(); }
+                    if let Some(updated_at) = source.updated_at { meta.updated_at = updated_at; }
+                    name = meta.name.clone();
+                    if previous != meta && self.profiles.upsert(meta).is_ok() {
+                        report.metadata_updated += 1;
+                    }
+                }
+            }
+
+            let status = if !imported.changed {
+                report.unchanged += 1;
+                VpnScanStatus::Unchanged
+            } else if existed {
+                report.updated += 1;
+                VpnScanStatus::Updated
+            } else {
+                report.imported += 1;
+                VpnScanStatus::Imported
+            };
+            report.items.push(VpnScanItem {
+                profile_id,
+                name,
+                source_path,
+                client: candidate.client,
+                version: imported.version,
+                status,
+                pending: imported.pending,
+                error: None,
+            });
+        }
+
+        report
+    }
+
+    /// Import a user-chosen local YAML/config file into `profile_id` as a
+    /// **pending** version. Does not touch the kernel, active profile, URL or
+    /// system proxy.
+    pub fn import_local_file(&self, profile_id: &str, name: &str, path: &str) -> LocalImportReport {
+        let _guard = self.lock();
+        if let Err(e) = ProfileManager::validate_id(profile_id) {
+            return local_fail(profile_id, format!("{e}"));
+        }
+        let (source_path, bytes) = match read_local_config(std::path::Path::new(path)) {
+            Ok(v) => v,
+            Err(e) => return local_fail(profile_id, format!("{e}")),
+        };
+        self.import_local_bytes(profile_id, name, &source_path, &bytes)
+    }
+
+    /// Re-read the remembered local file of `profile_id` and, when its content
+    /// changed, write a new pending version. Does not touch the kernel.
+    pub fn sync_local_file(&self, profile_id: &str) -> LocalImportReport {
+        let _guard = self.lock();
+        if let Err(e) = ProfileManager::validate_id(profile_id) {
+            return local_fail(profile_id, format!("{e}"));
+        }
+        let profile_dir = self.profiles.profile_dir(profile_id);
+        let link = match read_local_source_link(&profile_dir) {
+            Ok(Some(l)) => l,
+            Ok(None) => {
+                return local_fail(
+                    profile_id,
+                    "profile is not linked to a local file".to_string(),
+                )
+            }
+            Err(e) => return local_fail(profile_id, format!("read local source: {e}")),
+        };
+        let (source_path, bytes) = match read_local_config(std::path::Path::new(&link.source_path))
+        {
+            Ok(v) => v,
+            Err(e) => return local_fail(profile_id, format!("{e}")),
+        };
+        let name = self
+            .profiles
+            .get(profile_id)
+            .ok()
+            .flatten()
+            .map(|m| m.name)
+            .unwrap_or_default();
+        self.import_local_bytes(profile_id, &name, &source_path, &bytes)
+    }
+
+    fn import_local_bytes(
+        &self,
+        profile_id: &str,
+        name: &str,
+        source_path: &str,
+        bytes: &[u8],
+    ) -> LocalImportReport {
+        let now = now_epoch_secs();
+        let digest = sha256_hex(bytes);
+        let profile_dir = self.profiles.profile_dir(profile_id);
+        let existing = read_local_source_link(&profile_dir).ok().flatten();
+        if let Some(link) = &existing {
+            if link.is_unchanged(&digest) {
+                self.ensure_profile(profile_id, name);
+                return LocalImportReport {
+                    profile_id: profile_id.to_string(),
+                    version: link.pending_version.or(link.applied_version).map(|v| v.to_string()),
+                    kind: None,
+                    digest,
+                    changed: false,
+                    pending: link.is_pending(),
+                    error: None,
+                };
+            }
+        }
+        let store = self.store_for(profile_id);
+        let version_id = match store.next_version_id() {
+            Ok(v) => v,
+            Err(e) => return local_fail(profile_id, format!("next version id: {e}")),
+        };
+        let override_yaml = self.profiles.read_override(profile_id).ok().flatten();
+        let rendered = match render(&RenderInput {
+            profile_id,
+            version_dir: &version_id.dir_name(),
+            source: bytes,
+            override_yaml: override_yaml.as_deref(),
+            runtime: &RuntimeSettings::default(),
+        }) {
+            Ok(r) => r,
+            Err(e) => return local_fail(profile_id, format!("render failed: {e}")),
+        };
+        let (written_id, _) =
+            match store.write_new_version(&[("source.yaml", rendered.source_yaml.as_slice())]) {
+                Ok(v) => v,
+                Err(e) => return local_fail(profile_id, format!("write version: {e}")),
+            };
+        debug_assert_eq!(written_id, version_id);
+
+        self.ensure_profile(profile_id, name);
+        if let Ok(Some(mut meta)) = self.profiles.get(profile_id) {
+            meta.updated_at = now;
+            meta.last_error = None;
+            let _ = self.profiles.upsert(meta);
+        }
+        let mut link = existing.unwrap_or_default();
+        link.mark_synced(source_path.to_string(), digest.clone(), Some(written_id), now);
+        if let Err(e) = write_local_source_link(&profile_dir, &link) {
+            return local_fail(profile_id, format!("write local source link: {e}"));
+        }
+        LocalImportReport {
+            profile_id: profile_id.to_string(),
+            version: Some(written_id.to_string()),
+            kind: Some(rendered.kind),
+            digest,
+            changed: true,
+            pending: true,
+            error: None,
+        }
     }
 
     fn ensure_profile(&self, profile_id: &str, name: &str) {
@@ -319,6 +708,28 @@ impl Workflow {
         self.profiles.list()
     }
 
+    pub fn refresh_subscription_metadata(&self, only_placeholders: bool) -> usize {
+        let mut updated = 0;
+        for meta in self.profiles.list().unwrap_or_default() {
+            let Some(url) = meta.url.as_deref() else { continue };
+            if only_placeholders {
+                let mut probe = meta.clone();
+                probe.update_suggested_name(Some("订阅名称"));
+                if probe.name == meta.name { continue; }
+            }
+            let getter = aether_sys::SysHttpGetter;
+            let Ok(fetched) = fetch_subscription(&getter, url, meta.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT)) else { continue };
+            let _guard = self.lock();
+            let Ok(Some(mut current)) = self.profiles.get(&meta.id) else { continue };
+            if current.url != meta.url { continue; }
+            let previous = current.clone();
+            current.update_suggested_name(fetched.suggested_name.as_deref());
+            if fetched.userinfo.is_some() { current.userinfo = fetched.userinfo; }
+            if previous != current && self.profiles.upsert(current).is_ok() { updated += 1; }
+        }
+        updated
+    }
+
     /// Ensure the sidecar kernel is running: if not, re-apply the active
     /// profile's `last_good` (full staging + G1–G5). Used when switching back
     /// from TUN (whose kernel is owned by the privileged helper) to SystemProxy.
@@ -444,6 +855,18 @@ fn fail(profile_id: &str, error: String) -> UpdateReport {
     }
 }
 
+fn local_fail(profile_id: &str, error: String) -> LocalImportReport {
+    LocalImportReport {
+        profile_id: profile_id.to_string(),
+        version: None,
+        kind: None,
+        digest: String::new(),
+        changed: false,
+        pending: false,
+        error: Some(error),
+    }
+}
+
 /// Decide whether `write_and_apply` may short-circuit with "same content"
 /// (skipping the kernel restart).
 ///
@@ -479,6 +902,263 @@ pub type SharedWorkflow = Arc<Workflow>;
 mod tests {
     use super::*;
     use crate::kernel::ActiveKernel;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static TEST_SEQ: AtomicU32 = AtomicU32::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "aether-workflow-test-{}-{}-{}",
+                std::process::id(),
+                tag,
+                n
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn local_workflow(tag: &str) -> (TempDir, Workflow) {
+        let tmp = TempDir::new(tag);
+        let data = tmp.path().join("data");
+        let km = KernelManager::new(data.clone(), tmp.path().join("mihomo.exe"));
+        (tmp, Workflow::new(data, km))
+    }
+
+    #[test]
+    fn local_import_creates_pending_version_without_applying() {
+        let (tmp, wf) = local_workflow("local-pending");
+        let src = tmp.path().join("config.yaml");
+        fs::write(&src, b"proxies:\n  - name: a\n    type: direct\n").unwrap();
+        let report = wf.import_local_file("local-a", "A", src.to_str().unwrap());
+        assert!(report.error.is_none(), "{:?}", report.error);
+        assert!(report.changed);
+        assert!(report.pending);
+        assert_eq!(report.version.as_deref(), Some("v0001"));
+        assert_eq!(report.kind, Some(SourceKind::ClashYaml));
+
+        let meta = wf.profiles.get("local-a").unwrap().unwrap();
+        assert!(!meta.active);
+        assert!(meta.url.is_none());
+        assert_eq!(meta.name, "A");
+
+        let link = wf.local_source_for("local-a").unwrap();
+        assert!(link.source_path.ends_with("config.yaml"));
+        assert_eq!(link.pending_version, Some(VersionId(1)));
+        assert!(link.applied_version.is_none());
+
+        // Importing must not create a state pointer, mark the profile active or
+        // start a kernel.
+        let store = wf.store_for("local-a");
+        assert!(store.read_state().is_err());
+        assert_eq!(store.list_versions().unwrap(), vec![VersionId(1)]);
+        assert_eq!(wf.kernel.active_kernel(), ActiveKernel::None);
+        assert!(wf.profiles.list().unwrap().iter().all(|p| !p.active));
+    }
+
+    #[test]
+    fn local_import_same_digest_does_not_add_a_version() {
+        let (tmp, wf) = local_workflow("local-same");
+        let src = tmp.path().join("config.yaml");
+        fs::write(&src, b"proxies: []\n").unwrap();
+        let first = wf.import_local_file("local-a", "A", src.to_str().unwrap());
+        assert!(first.changed);
+
+        let second = wf.import_local_file("local-a", "A", src.to_str().unwrap());
+        assert!(second.error.is_none());
+        assert!(!second.changed);
+        assert!(second.pending);
+        assert_eq!(second.version.as_deref(), Some("v0001"));
+        assert_eq!(wf.store_for("local-a").list_versions().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn local_import_changed_file_creates_new_pending_version_after_apply() {
+        let (tmp, wf) = local_workflow("local-changed");
+        let src = tmp.path().join("config.yaml");
+        fs::write(&src, b"proxies: []\n").unwrap();
+        let first = wf.import_local_file("local-a", "A", src.to_str().unwrap());
+        assert!(first.changed);
+        assert_eq!(first.version.as_deref(), Some("v0001"));
+        let first_digest = first.digest.clone();
+
+        // Simulate a successful apply of the pending version (the kernel is not
+        // available in unit tests, so only the link bookkeeping is updated).
+        let profile_dir = wf.profiles.profile_dir("local-a");
+        let mut link = wf.local_source_for("local-a").unwrap();
+        link.mark_applied(VersionId(1));
+        write_local_source_link(&profile_dir, &link).unwrap();
+        let applied = wf.local_source_for("local-a").unwrap();
+        assert!(!applied.is_pending());
+        assert_eq!(applied.applied_digest.as_deref(), Some(first_digest.as_str()));
+
+        fs::write(&src, b"proxies:\n  - name: b\n    type: direct\n").unwrap();
+        let second = wf.import_local_file("local-a", "A", src.to_str().unwrap());
+        assert!(second.error.is_none());
+        assert!(second.changed);
+        assert!(second.pending);
+        assert_eq!(second.version.as_deref(), Some("v0002"));
+        assert_ne!(second.digest, first_digest);
+
+        let link = wf.local_source_for("local-a").unwrap();
+        assert_eq!(link.pending_version, Some(VersionId(2)));
+        assert_eq!(link.applied_version, Some(VersionId(1)));
+        assert_eq!(link.applied_digest.as_deref(), Some(first_digest.as_str()));
+        assert_eq!(wf.store_for("local-a").list_versions().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn local_import_rejects_invalid_input_without_creating_profile() {
+        let (tmp, wf) = local_workflow("local-bad");
+        let missing = wf.import_local_file("local-a", "A", tmp.path().join("nope.yaml").to_str().unwrap());
+        assert!(missing.error.is_some());
+        assert!(!missing.changed);
+        assert!(wf.profiles.get("local-a").unwrap().is_none());
+
+        let bad_id = wf.import_local_file("../evil", "A", "C:\\x.yaml");
+        assert!(bad_id.error.is_some());
+    }
+
+    #[test]
+    fn vpn_scan_imports_nested_valid_profiles_as_pending() {
+        let (tmp, wf) = local_workflow("flclash-scan");
+        let root = tmp.path().join("flclash-profiles");
+        fs::create_dir_all(root.join("providers").join("nested")).unwrap();
+        fs::create_dir_all(root.join("backup").join("airport")).unwrap();
+        fs::write(
+            root.join("369917993569751040.yaml"),
+            b"proxies:\n  - name: n1\n    type: direct\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("374894468664397824.yml"),
+            b"proxies:\n  - name: n2\n    type: direct\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("backup").join("airport").join("nested.yaml"),
+            b"proxies:\n  - name: nested\n    type: direct\n",
+        )
+        .unwrap();
+        fs::write(root.join("broken.yaml"), b"proxies: [").unwrap();
+        fs::write(root.join("readme.txt"), b"not yaml").unwrap();
+        fs::write(
+            root.join("providers").join("nested").join("nested.yaml"),
+            b"proxies: []\n",
+        )
+        .unwrap();
+
+        let roots = [VpnProfileRoot {
+            client: "FlClash".to_string(),
+            path: root.clone(),
+        }];
+        let report = wf.scan_vpn_profiles_in(&roots);
+        assert_eq!(report.detected_clients, vec!["FlClash"]);
+        assert_eq!(report.found, 4);
+        assert_eq!(report.imported, 3);
+        assert_eq!(report.updated, 0);
+        assert_eq!(report.unchanged, 0);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.items.len(), 4);
+        assert!(report.items.iter().all(|item| item.status != VpnScanStatus::Imported
+            || item.pending));
+        assert!(report.items.iter().any(|item| item.source_path.contains("backup")));
+        assert!(wf.profiles.list().unwrap().iter().all(|meta| !meta.active));
+        assert_eq!(wf.kernel.active_kernel(), ActiveKernel::None);
+
+        // A second identical scan must be idempotent and must not add versions.
+        let before: Vec<usize> = wf
+            .profiles
+            .list()
+            .unwrap()
+            .iter()
+            .map(|meta| wf.store_for(&meta.id).list_versions().unwrap().len())
+            .collect();
+        let again = wf.scan_vpn_profiles_in(&roots);
+        assert_eq!(again.imported, 0);
+        assert_eq!(again.updated, 0);
+        assert_eq!(again.unchanged, 3);
+        assert_eq!(again.failed, 1);
+        let after: Vec<usize> = wf
+            .profiles
+            .list()
+            .unwrap()
+            .iter()
+            .map(|meta| wf.store_for(&meta.id).list_versions().unwrap().len())
+            .collect();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn vpn_scan_changed_file_creates_new_pending_version() {
+        let (tmp, wf) = local_workflow("flclash-changed");
+        let root = tmp.path().join("flclash-profiles");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("391433658428297216.yaml");
+        fs::write(&file, b"proxies:\n  - name: one\n    type: direct\n").unwrap();
+        let roots = [VpnProfileRoot {
+            client: "FlClash".to_string(),
+            path: root,
+        }];
+
+        let first = wf.scan_vpn_profiles_in(&roots);
+        assert_eq!(first.imported, 1);
+        let id = first.items[0].profile_id.clone();
+        assert_eq!(first.items[0].version.as_deref(), Some("v0001"));
+
+        fs::write(&file, b"proxies:\n  - name: two\n    type: direct\n").unwrap();
+        let second = wf.scan_vpn_profiles_in(&roots);
+        assert_eq!(second.imported, 0);
+        assert_eq!(second.updated, 1);
+        assert_eq!(second.unchanged, 0);
+        assert_eq!(second.items[0].profile_id, id);
+        assert_eq!(second.items[0].version.as_deref(), Some("v0002"));
+        assert!(second.items[0].pending);
+        assert_eq!(wf.store_for(&id).list_versions().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn vpn_scan_reuses_existing_profile_linked_to_same_path() {
+        let (tmp, wf) = local_workflow("flclash-reuse");
+        let root = tmp.path().join("flclash-profiles");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("393993697148014592.yaml");
+        fs::write(&file, b"proxies:\n  - name: one\n    type: direct\n").unwrap();
+        let manual = wf.import_local_file("my-flclash", "我的 FlClash 配置", file.to_str().unwrap());
+        assert!(manual.error.is_none());
+        let roots = [VpnProfileRoot {
+            client: "FlClash".to_string(),
+            path: root,
+        }];
+
+        let report = wf.scan_vpn_profiles_in(&roots);
+        assert_eq!(report.imported, 0);
+        assert_eq!(report.updated, 0);
+        assert_eq!(report.unchanged, 1);
+        assert_eq!(report.items[0].profile_id, "my-flclash");
+        assert_eq!(report.items[0].name, "我的 FlClash 配置");
+        assert_eq!(wf.profiles.list().unwrap().len(), 1);
+        assert_eq!(
+            wf.profiles.get("my-flclash").unwrap().unwrap().name,
+            "我的 FlClash 配置"
+        );
+    }
 
     #[test]
     fn fail_report_carries_error_and_is_not_ok() {

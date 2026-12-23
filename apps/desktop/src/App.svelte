@@ -98,11 +98,15 @@
       closeBusy = false;
       closeAsk = true;
     });
+    const unlistenVpnSync = listen('aether://vpn-sync', () => void store.refreshProfiles());
+    const unlistenMetadata = listen('aether://profiles-updated', () => void store.refreshProfiles());
     return () => {
       disposed = true;
       store.stopPolling();
       store.disposeTheme();
       void unlisten.then((off) => off());
+      void unlistenVpnSync.then((off) => off());
+      void unlistenMetadata.then((off) => off());
     };
   });
 

@@ -90,7 +90,7 @@ pub struct Rendered {
     pub local_files: Vec<String>,
 }
 
-fn try_base64_decode(input: &str) -> Option<Vec<u8>> {
+pub fn try_base64_decode(input: &str) -> Option<Vec<u8>> {
     let cleaned: String = input.chars().filter(|c| !c.is_whitespace()).collect();
     if cleaned.is_empty() {
         return None;

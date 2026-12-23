@@ -536,6 +536,45 @@ mod win_ffi;
 #[cfg(windows)]
 pub mod windows;
 
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemConnection {
+    pub local_ip: std::net::IpAddr,
+    pub local_port: u16,
+    pub remote_ip: std::net::IpAddr,
+    pub remote_port: u16,
+    pub process_id: u32,
+    pub process_name: Option<String>,
+    pub protocol: String,
+    pub source: String,
+}
+
+#[derive(Debug)]
+pub struct VpnProfileMetadata {
+    pub id: String,
+    pub name: String,
+    pub updated_at: Option<u64>,
+    pub userinfo: Option<aether_core::profile::SubscriptionUserinfo>,
+}
+
+pub fn flclash_profile_metadata(path: &std::path::Path) -> Result<Vec<VpnProfileMetadata>, String> {
+    #[cfg(windows)]
+    { win_ffi::flclash_profile_metadata(path) }
+    #[cfg(not(windows))]
+    { let _ = path; Ok(Vec::new()) }
+}
+
+pub fn system_connections() -> Result<Vec<SystemConnection>, String> {
+    #[cfg(windows)]
+    {
+        win_ffi::system_connections()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("系统连接视图目前支持 Windows".into())
+    }
+}
+
 /// WinHTTP-backed getter implementing `aether-core`'s `HttpGetter`.
 pub struct SysHttpGetter;
 

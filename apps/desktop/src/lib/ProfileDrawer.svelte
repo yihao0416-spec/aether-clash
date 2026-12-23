@@ -59,11 +59,28 @@
     else store.notify('err', `${failText}：${r.error ?? '未知错误'}`);
   }
 
+  /**
+   * Local-file profiles have no subscription URL: re-read the linked file
+   * (changed content becomes a pending version) and then apply it.
+   */
+  async function reloadProfile(id: string): Promise<Awaited<ReturnType<typeof api.refreshProfile>> | null> {
+    const p = store.profiles.find((x) => x.meta.id === id);
+    if (p?.local_source) {
+      const sync = await api.syncLocalFile(id);
+      if (sync.error) {
+        store.notify('err', `读取本地文件失败：${sync.error}`);
+        return null;
+      }
+      return await api.reapplyProfile(id);
+    }
+    return await api.refreshProfile(id);
+  }
+
   async function refreshActive(): Promise<void> {
     if (!active || refreshingActive || !!store.busy) return;
     refreshingActive = true;
     try {
-      const r = await store.runExclusive('刷新订阅', () => api.refreshProfile(active!.meta.id));
+      const r = await store.runExclusive('刷新订阅', () => reloadProfile(active!.meta.id));
       if (r) {
         reportResult(r, '订阅已刷新', '刷新失败');
         await store.refreshProfiles();
@@ -78,7 +95,7 @@
     if (busyId || !!store.busy) return;
     busyId = id;
     try {
-      const r = await store.runExclusive('刷新订阅', () => api.refreshProfile(id));
+      const r = await store.runExclusive('刷新订阅', () => reloadProfile(id));
       if (r) {
         reportResult(r, '订阅已刷新', '刷新失败');
         await store.refreshProfiles();
@@ -115,7 +132,7 @@
     submitting = true;
     try {
       const id = slugifyId(name || 'sub');
-      await api.saveProfile(id, name || id, url, null);
+      await api.saveProfile(id, name, url, null);
       // Applying a profile restarts the kernel: serialise it against the other
       // kernel / proxy state changes.
       const r = await store.runExclusive('订阅导入', () => api.refreshProfile(id));
@@ -257,8 +274,9 @@
           <div class="p-top">
             <span class="p-name ellipsis" title={p.meta.name}>{p.meta.name}</span>
             {#if p.meta.active}<span class="badge accent">当前</span>{/if}
-            {#if p.last_good}
-              <span class="badge mono" title="当前生效版本">{p.last_good}</span>
+            {#if p.local_source?.pending_version}<span class="badge warn">待应用</span>{/if}
+            {#if p.meta.userinfo?.expire}
+              <span class="badge accent">{new Date(p.meta.userinfo.expire * 1000).toLocaleDateString('sv-SE')}</span>
             {/if}
             <span class="spacer"></span>
             <button

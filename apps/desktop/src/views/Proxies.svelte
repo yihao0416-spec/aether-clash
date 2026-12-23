@@ -4,13 +4,13 @@
   import { DELAY_TIMEOUT_MS } from '../lib/ipc';
   import { store } from '../lib/store.svelte';
   import { delayClass } from '../lib/format';
-  import { GLOBAL_GROUP, SPECIAL_TYPES, isGroupEntry } from '../lib/outbound';
+  import { GLOBAL_GROUP, SPECIAL_TYPES, isGroupEntry, orderedProxyGroups, resolveOutbound, selectedProxyMember, sortProxyMembers } from '../lib/outbound';
   import Icon from '../lib/Icon.svelte';
-  import type { ProxyEntry, ProxyMap } from '../lib/ipc';
+  import type { ProxyEntry } from '../lib/ipc';
 
   const TEST_URL = 'https://www.gstatic.com/generate_204';
 
-  let proxies = $state<ProxyMap>({});
+  let proxies = $derived(store.proxyCatalog);
   let loading = $state(false);
   let filter = $state('');
   let delays = $state<Record<string, number>>({});
@@ -18,7 +18,6 @@
   let testingNodes = $state<Record<string, boolean>>({});
   let testingGroup = $state<string | null>(null);
   let testingAll = $state(false);
-  let lastError = $state<string | null>(null);
   /**
    * Groups the user opened. Everything starts **collapsed** — the page opens
    * as a tidy index of strategy groups; a jump target (or typing in the
@@ -30,9 +29,6 @@
   /** Node flashed for a moment after "定位当前节点". */
   let flash = $state<string | null>(null);
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Independent sequence for the refresh button spinner so a `pick()` bumping
-   *  `mapSeq` cannot leave `loading` stuck on `true`. */
-  let reloadSeq = 0;
 
   let kernelUp = $derived(
     store.status?.kernel_state === 'running' || store.status?.kernel_state === 'verifying',
@@ -48,33 +44,16 @@
     entry: ProxyEntry;
   }
 
-  let groups = $derived.by((): GroupView[] => {
-    const out: GroupView[] = [];
-    for (const [name, entry] of Object.entries(proxies)) {
-      // Same predicate as the dashboard's resolver, so a group can never be
-      // listed there but missing here (the jump target would not exist).
-      // `GLOBAL` is kept: in global mode it decides the exit (and a config
-      // with only GLOBAL must still show a usable group).
-      if (!isGroupEntry(entry)) continue;
-      out.push({ name, entry });
-    }
-    const globalMode = store.ruleMode === 'global';
-    out.sort((a, b) => {
-      const aGlobal = a.name === GLOBAL_GROUP;
-      const bGlobal = b.name === GLOBAL_GROUP;
-      if (aGlobal !== bGlobal) return globalMode ? (aGlobal ? -1 : 1) : aGlobal ? 1 : -1;
-      if (a.name === '🚀 节点选择') return -1;
-      if (b.name === '🚀 节点选择') return 1;
-      return 0;
-    });
-    return out;
-  });
+  let groups = $derived(orderedProxyGroups(proxies));
+  let currentOutbound = $derived(resolveOutbound(proxies, store.ruleMode).node);
 
   let standaloneNodes = $derived.by((): { name: string; entry: ProxyEntry }[] => {
-    return Object.entries(proxies)
+    const nodes = Object.entries(proxies)
       .filter(([, e]) => e.type && !isGroupEntry(e) && !SPECIAL_TYPES.has(e.type))
       .filter(([n]) => !query || n.toLowerCase().includes(query))
       .map(([name, entry]) => ({ name, entry }));
+    return sortProxyMembers(nodes.map((node) => node.name), store.nodeSortMode, delays, kernelUp ? currentOutbound : null)
+      .map((name) => nodes.find((node) => node.name === name)!);
   });
 
   /** While a filter is typed only groups with hits are listed (and shown open). */
@@ -86,32 +65,24 @@
   });
 
   function groupMembers(g: GroupView): string[] {
-    return (g.entry.all ?? []).filter((m) => !query || m.toLowerCase().includes(query));
+    const members = (g.entry.all ?? []).filter((m) => {
+      if (g.name === GLOBAL_GROUP && isGroupEntry(proxies[m])) return false;
+      return !query || m.toLowerCase().includes(query);
+    });
+    const selected = kernelUp && (g.name !== GLOBAL_GROUP || store.ruleMode === 'global')
+      ? selectedProxyMember(proxies, g.name)
+      : null;
+    return sortProxyMembers(members, store.nodeSortMode, delays, selected);
   }
 
   async function reload(): Promise<void> {
-    if (!kernelUp) {
-      reloadSeq += 1;
-      store.proxySwitch.beginMapRead(); // invalidate reads belonging to the old session
-      proxies = {};
-      loading = false;
-      lastError = null;
-      return;
-    }
-    const rid = ++reloadSeq;
-    const read = store.proxySwitch.beginMapRead();
+    if (loading) return;
     loading = true;
-    lastError = null;
     try {
-      const map = await api.listProxies();
-      if (!read.isCurrent()) return;
-      proxies = map;
-    } catch (e) {
-      if (!read.isCurrent()) return;
-      lastError = e instanceof Error ? e.message : String(e);
-      proxies = {};
+      await store.refreshProxies();
+      if (!kernelUp) await store.refreshProxyPreview(store.proxyPreviewId, true);
     } finally {
-      if (rid === reloadSeq) loading = false;
+      loading = false;
     }
   }
 
@@ -120,10 +91,7 @@
     // and dashboard drawer, retries failed readbacks and drops late answers.
     const result = await store.proxySwitch.pick(group, name);
     if (result.status === 'stale' || result.status === 'failed') return;
-    if (result.map) {
-      proxies = result.map;
-      store.applyProxies(result.map);
-    }
+    if (result.map) store.applyProxies(result.map);
     if (result.status === 'confirmed') {
       if (result.matches) store.notify('ok', `${group} → ${name}`);
       else store.notify('err', `切换未生效：${group} 当前为「${result.actual}」`);
@@ -132,10 +100,7 @@
     }
     void store.refreshEgress();
     if (!result.map) {
-      // Unconfirmed: ask both this page and the shared store to catch up
-      // (guarded by their own sequence numbers, so a newer click still wins).
       void reload();
-      void store.refreshProxies();
     }
   }
 
@@ -232,7 +197,6 @@
   let globalAutoOpened = false;
   $effect(() => {
     if (globalAutoOpened) return;
-    if (store.ruleMode !== 'global') return;
     if (!isGroupEntry(proxies[GLOBAL_GROUP])) return;
     globalAutoOpened = true;
     openGroups = { ...openGroups, [GLOBAL_GROUP]: true };
@@ -298,41 +262,29 @@
           return;
         }
         await new Promise((resolve) => setTimeout(resolve, 400));
-        if (!disposed && kernelUp && !loading) await reload();
       }
     })();
-    const timer = setInterval(() => {
-      if (kernelUp && !loading && !allTesting && !store.proxySwitch.busy) void reload();
-    }, 4000);
     return () => {
       disposed = true;
-      clearInterval(timer);
       if (flashTimer) clearTimeout(flashTimer);
     };
   });
 </script>
 
-{#if !kernelUp}
-  <div class="page">
-    <header class="page-head"><h1>代理</h1></header>
-    <div class="panel">
-      <div class="blank">
-        <span class="blank-icon"><Icon name="globe" size={22} /></span>
-        <strong>内核未运行</strong>
-        <span class="muted small">启动内核后即可查看并切换策略组与节点。</span>
-        <button type="button" class="primary" onclick={() => store.go('dashboard')}>
-          <Icon name="dashboard" size={14} />前往仪表盘启动内核
-        </button>
-      </div>
-    </div>
-  </div>
-{:else}
   <div class="page">
     <header class="page-head">
       <h1>代理</h1>
       <span class="badge num">{groups.length} 组 · {standaloneNodes.length} 节点</span>
       <span class="spacer"></span>
-      <span class="muted small">点击分组标题展开 / 收起</span>
+      <label class="sort-control">
+        <span>排序</span>
+        <select aria-label="节点排序" value={store.nodeSortMode} onchange={(event) => store.setNodeSortMode(event.currentTarget.value as typeof store.nodeSortMode)}>
+          <option value="default">默认</option>
+          <option value="delay">延迟</option>
+          <option value="region">地区 A-Z</option>
+        </select>
+      </label>
+      {#if !kernelUp && groups.length}<span class="badge">订阅预览</span>{/if}
     </header>
     <div class="panel toolbar">
       <div class="search">
@@ -345,16 +297,25 @@
         {/if}
       </div>
       <span class="spacer"></span>
+      {#if !kernelUp && store.profiles.some((profile) => profile.versions.length > 0)}
+        <select aria-label="预览订阅" value={store.proxyPreviewId ?? ''} onchange={(event) => store.refreshProxyPreview(event.currentTarget.value)}>
+          {#each store.profiles.filter((profile) => profile.versions.length > 0) as profile (profile.meta.id)}
+            <option value={profile.meta.id}>{profile.meta.name}</option>
+          {/each}
+        </select>
+      {/if}
       <button type="button" onclick={() => reload()} disabled={loading}>
         <Icon name="refresh" size={14} class={loading ? 'spin' : ''} />{loading ? '刷新中…' : '刷新'}
       </button>
-      <button type="button" class="primary" onclick={testAll} disabled={allTesting || !standaloneNodes.length}>
+      <button type="button" class="primary" onclick={testAll} disabled={!kernelUp || allTesting || !standaloneNodes.length}>
         <Icon name="zap" size={14} />{testingAll ? '测速中…' : '测速全部'}
       </button>
     </div>
 
-    {#if lastError}
-      <div class="panel err">读取节点失败：{lastError}</div>
+    {#if !kernelUp && store.proxyPreviewError}
+      <div class="panel err">{store.proxyPreviewError}</div>
+    {:else if !kernelUp && store.proxyPreview?.missing_providers}
+      <p class="hint">部分节点由远程提供者下发，本地暂无对应缓存。</p>
     {/if}
 
     {#if !groups.length && !loading}
@@ -362,7 +323,7 @@
         <div class="blank">
           <span class="blank-icon"><Icon name="layers" size={22} /></span>
           <strong>暂无策略组</strong>
-          <span class="muted small">当前配置没有可展示的策略组；导入一份包含策略组的订阅后会自动出现。</span>
+          <span class="muted small">导入订阅后可查看策略组和节点。</span>
         </div>
       </div>
     {/if}
@@ -386,7 +347,7 @@
             <span class="badge g-type">{g.entry.type ?? 'Group'}</span>
             <span class="badge accent g-now" title={`当前节点：${g.entry.now ?? '—'}`}>
               <Icon name="check" size={11} />
-              <span class="g-now-text">{g.entry.now ?? '—'}</span>
+              <span class="g-now-text">{g.entry.now || (g.entry.all?.length ?? 0) + ' 个成员'}</span>
             </span>
           </button>
           <div class="group-actions">
@@ -405,7 +366,7 @@
               class="round-btn sm"
               title={testingGroup === g.name ? '测速中…' : '整组测速'}
               aria-label={`整组测速 ${g.name}`}
-              disabled={testingGroup !== null || testingAll}
+              disabled={!kernelUp || testingGroup !== null || testingAll}
               onclick={() => testGroup(g.name)}
             >
               <Icon name="zap" size={13} class={testingGroup === g.name ? 'spin' : ''} />
@@ -422,10 +383,11 @@
               {@const selected = g.entry.now === member}
               {@const ms = delays[member]}
               {@const testingThis = testingNodes[member] === true}
-              <div class="node" class:selected class:flash={flash === member} data-member={member}>
+              <div class="node" class:selected class:selected-glow={kernelUp && selected && (g.name !== GLOBAL_GROUP || store.ruleMode === 'global')} class:flash={flash === member} data-member={member}>
                 <button
                   type="button"
                   class="node-pick"
+                  disabled={!kernelUp}
                   onclick={() => pick(g.name, member)}
                   title={`${member}${selected ? '（当前）' : ''}`}
                 >
@@ -443,7 +405,7 @@
                     class="node-test {delayCls(member)}"
                     title={ms === undefined ? '单节点测速' : `${delayText(member)} · 点击重新测速`}
                     aria-label={ms === undefined ? `测速 ${member}` : `${member} 延迟 ${delayText(member)}，点击重新测速`}
-                    disabled={testingThis || testingAll}
+                    disabled={!kernelUp || testingThis || testingAll}
                     onclick={() => testOne(member)}
                   >
                     {#if testingThis}
@@ -478,7 +440,7 @@
           {#each standaloneNodes as n, idx (idx)}
             {@const ms = delays[n.name]}
             {@const testingThis = testingNodes[n.name] === true}
-            <div class="node static">
+            <div class="node static" class:selected={kernelUp && currentOutbound === n.name} class:selected-glow={kernelUp && currentOutbound === n.name}>
               <div class="node-pick static">
                 <span class="node-top">
                   <span class="node-name">{n.name}</span>
@@ -492,7 +454,7 @@
                 class="node-test {delayCls(n.name)}"
                 title={ms === undefined ? '单节点测速' : `${delayText(n.name)} · 点击重新测速`}
                 aria-label={ms === undefined ? `测速 ${n.name}` : `${n.name} 延迟 ${delayText(n.name)}，点击重新测速`}
-                disabled={testingThis || testingAll}
+                disabled={!kernelUp || testingThis || testingAll}
                 onclick={() => testOne(n.name)}
               >
                 {#if testingThis}
@@ -509,13 +471,20 @@
       {/if}
     </section>
   </div>
-{/if}
 <style>
   .toolbar {
     display: flex;
     align-items: center;
     gap: 8px;
     padding: 9px 12px;
+  }
+
+  .sort-control {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+    font-size: calc(11px * var(--ui-scale));
   }
 
   .search {
@@ -739,6 +708,12 @@
     border-radius: 0 3px 3px 0;
     background: var(--primary);
     z-index: 1;
+  }
+
+  .node.selected-glow {
+    border-color: var(--success, #2eaa72);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--success, #2eaa72) 65%, transparent),
+      0 0 12px color-mix(in srgb, var(--success, #2eaa72) 38%, transparent);
   }
 
   .node.flash {

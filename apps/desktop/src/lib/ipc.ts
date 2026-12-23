@@ -77,6 +77,7 @@ export interface SubscriptionUserinfo {
 export interface ProfileMeta {
   id: string;
   name: string;
+  automatic_name?: string | null;
   url: string | null;
   user_agent: string | null;
   updated_at: number;
@@ -90,6 +91,57 @@ export interface ProfileSummary {
   versions: string[];
   active_version: string | null;
   last_good: string | null;
+  /** Link to the VPN/local config file this profile was detected from. */
+  local_source: LocalSourceLink | null;
+}
+
+export interface LocalSourceLink {
+  source_path: string;
+  digest: string;
+  pending_version: string | null;
+  applied_version: string | null;
+  applied_digest: string | null;
+  imported_at: number;
+  synced_at: number;
+}
+
+export interface LocalImportReport {
+  profile_id: string;
+  version: string | null;
+  kind: 'clash_yaml' | 'clash_yaml_base64' | 'node_list' | null;
+  digest: string;
+  /** `false` when the file content matches the last import (no new version). */
+  changed: boolean;
+  /** `true` while the imported version is waiting for explicit apply. */
+  pending: boolean;
+  error: string | null;
+}
+
+export type VpnScanStatus = 'imported' | 'updated' | 'unchanged' | 'failed';
+
+export interface VpnScanItem {
+  profile_id: string;
+  name: string;
+  source_path: string;
+  client: string;
+  version: string | null;
+  status: VpnScanStatus;
+  pending: boolean;
+  error: string | null;
+}
+
+export interface VpnScanReport {
+  metadata_updated: number;
+  searched_roots: string[];
+  detected_clients: string[];
+  found: number;
+  imported: number;
+  updated: number;
+  unchanged: number;
+  failed: number;
+  skipped: number;
+  items: VpnScanItem[];
+  errors: string[];
 }
 
 export interface GateReport {
@@ -149,6 +201,30 @@ export interface ProxyEntry {
 }
 
 export type ProxyMap = Record<string, ProxyEntry>;
+
+export interface ProxyPreview {
+  proxies: ProxyMap;
+  missing_providers: boolean;
+}
+
+export function previewProxies(id: string): Promise<ProxyPreview> {
+  return invoke<ProxyPreview>('preview_proxies', { id });
+}
+
+export interface SystemConnection {
+  localIp: string;
+  localPort: number;
+  remoteIp: string;
+  remotePort: number;
+  processId: number;
+  processName?: string | null;
+  protocol?: string;
+  source?: string;
+}
+
+export function systemConnections(): Promise<SystemConnection[]> {
+  return invoke<SystemConnection[]>('system_connections');
+}
 
 /** One connection from mihomo `/connections`. */
 export interface ConnectionEntry {
@@ -408,6 +484,16 @@ export function importPasted(id: string, name: string, content: string): Promise
 
 export function refreshProfile(id: string): Promise<UpdateReport> {
   return invoke<UpdateReport>('refresh_profile', { id });
+}
+
+/** Scan installed VPN clients and import every detected profile as pending. */
+export function scanVpnProfiles(): Promise<VpnScanReport> {
+  return invoke<VpnScanReport>('scan_vpn_profiles');
+}
+
+/** Re-read a profile's linked VPN config file; changed content becomes pending. */
+export function syncLocalFile(id: string): Promise<LocalImportReport> {
+  return invoke<LocalImportReport>('sync_local_file', { id });
 }
 
 export function readOverride(id: string): Promise<string | null> {

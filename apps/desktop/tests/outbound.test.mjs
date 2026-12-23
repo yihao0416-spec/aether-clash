@@ -15,9 +15,30 @@ const source = readFileSync(new URL('../src/lib/outbound.ts', import.meta.url), 
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 });
-const { resolveOutbound, MAX_DEPTH } = await import(
+const { resolveOutbound, MAX_DEPTH, orderedProxyGroups, selectedProxyMember, sortProxyMembers } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 );
+
+test('GLOBAL remains first in the strategy-group picker', () => {
+  const groups = orderedProxyGroups({
+    Airport: { type: 'Selector', all: ['A'] },
+    Nested: { type: 'URLTest', all: ['A'] },
+    A: { type: 'Shadowsocks' },
+    GLOBAL: { type: 'Selector', all: ['A', 'Airport', 'Nested'] },
+  });
+  assert.deepEqual(groups.map((group) => group.name), ['GLOBAL', 'Airport', 'Nested']);
+  assert.deepEqual(groups[0].entry.all.filter((name) => groups.some((group) => group.name === name)), ['Airport', 'Nested']);
+});
+
+test('node sorting preserves order, applies delays and promotes the selected member', () => {
+  const nodes = ['HK beta', 'SG alpha', 'JP gamma', 'HK alpha'];
+  const delays = { 'SG alpha': 45, 'JP gamma': 18, 'HK alpha': -1 };
+  assert.deepEqual(sortProxyMembers(nodes, 'default', delays), nodes);
+  assert.deepEqual(sortProxyMembers(nodes, 'delay', delays), ['JP gamma', 'SG alpha', 'HK beta', 'HK alpha']);
+  assert.deepEqual(sortProxyMembers(nodes, 'region', delays), ['HK beta', 'HK alpha', 'JP gamma', 'SG alpha']);
+  assert.equal(sortProxyMembers(nodes, 'delay', delays, 'HK alpha')[0], 'HK alpha');
+  assert.equal(selectedProxyMember({ group: { type: 'Selector', now: 'nested' }, nested: { type: 'Selector', now: 'node' } }, 'group'), 'node');
+});
 
 /**
  * The shape the app itself generates for a node list (see

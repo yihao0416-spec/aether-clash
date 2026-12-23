@@ -25,6 +25,7 @@ pub mod modes;
 pub mod obs;
 pub mod paths;
 pub mod prefs;
+mod proxy_preview;
 pub mod traffic_stats;
 pub mod tun_config;
 pub mod workflow;
@@ -69,6 +70,8 @@ const FLOATING_VISIBILITY_EVENT: &str = "aether://floating-visibility";
 /// Emitted to the main window when the user closes it while `close_action` is
 /// `ask` (payload: none).
 const CLOSE_REQUESTED_EVENT: &str = "aether://close-requested";
+/// Emitted after a background VPN profile scan imports or updates configs.
+const VPN_SYNC_EVENT: &str = "aether://vpn-sync";
 
 /// Application state shared across Tauri commands.
 pub struct AppState {
@@ -1099,6 +1102,51 @@ fn spawn_autostart(app: AppHandle) {
     });
 }
 
+/// Automatic profile sync from installed Clash-compatible VPN clients.
+///
+/// Runs immediately after the first frame and then once a minute. The scanner
+/// only reads known VPN profile roots and writes pending immutable versions:
+/// it never applies a profile, starts a kernel or changes system networking.
+fn spawn_vpn_auto_sync(app: AppHandle) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        loop {
+            let report = {
+                let Some(state) = app.try_state::<AppState>() else {
+                    break;
+                };
+                if state.is_shutting_down() {
+                    break;
+                }
+                state.workflow.scan_vpn_profiles()
+            };
+            if report.has_changes() || report.failed > 0 {
+                if let Err(e) = app.emit(VPN_SYNC_EVENT, &report) {
+                    eprintln!("vpn auto sync: emit report failed: {e}");
+                }
+            }
+            for _ in 0..60 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if app
+                    .try_state::<AppState>()
+                    .is_some_and(|state| state.is_shutting_down())
+                {
+                    return;
+                }
+            }
+        }
+    });
+}
+
+fn spawn_subscription_metadata_refresh(app: AppHandle) {
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        if state.workflow.refresh_subscription_metadata(true) > 0 {
+            let _ = app.emit("aether://profiles-updated", ());
+        }
+    });
+}
+
 /// `true` when the active (or first) profile has a verified `last_good` that
 /// the kernel could actually start from.
 fn has_usable_profile(state: &AppState) -> bool {
@@ -1160,6 +1208,8 @@ pub fn run() {
             commands::switch_profile,
             commands::import_pasted,
             commands::refresh_profile,
+            commands::scan_vpn_profiles,
+            commands::sync_local_file,
             commands::read_override,
             commands::save_override,
             commands::reapply_profile,
@@ -1167,10 +1217,12 @@ pub fn run() {
             commands::kernel_stop,
             commands::kernel_running,
             commands::list_proxies,
+            commands::preview_proxies,
             commands::select_proxy,
             commands::proxy_delay,
             commands::group_delay,
             commands::connections,
+            commands::system_connections,
             commands::close_connections,
             commands::patch_mode,
             commands::get_rule_mode,
@@ -1227,6 +1279,10 @@ pub fn run() {
             // Launch-time auto start (kernel + last mode) on a background thread
             // so the first window frame is never delayed.
             spawn_autostart(app.handle().clone());
+            // Discover and import profiles from installed VPN clients without
+            // requiring the user to locate any config files.
+            spawn_vpn_auto_sync(app.handle().clone());
+            spawn_subscription_metadata_refresh(app.handle().clone());
             // Traffic statistics sampler + periodic flush.
             spawn_stats_sampler(app.handle().clone());
             // Bring the floating ball back when the user left it enabled. It is

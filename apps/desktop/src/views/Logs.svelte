@@ -4,10 +4,14 @@
   import { store } from '../lib/store.svelte';
   import { formatBytes, formatDuration } from '../lib/format';
   import Icon from '../lib/Icon.svelte';
-  import type { ConnectionEntry } from '../lib/ipc';
+  import type { ConnectionEntry, SystemConnection } from '../lib/ipc';
 
   let sub = $state<'conns' | 'logs'>('conns');
   let connFilter = $state('');
+  let source = $state<'system' | 'kernel'>('system');
+  let systemConnections = $state<SystemConnection[]>([]);
+  let systemConnectionError = $state<string | null>(null);
+  let systemConnectionsLoading = $state(false);
   let logPaused = $state(false);
   let logLevel = $state<'all' | 'error' | 'warning' | 'info'>('all');
   let logBox = $state<HTMLDivElement | undefined>(undefined);
@@ -34,6 +38,23 @@
     if (logLevel === 'all') return store.logs;
     return store.logs.filter((l) => l.level.toLowerCase().includes(logLevel));
   });
+
+  let filteredSystemConnections = $derived.by(() => {
+    const q = connFilter.trim().toLowerCase();
+    if (!q) return systemConnections;
+    return systemConnections.filter((c) =>
+      [c.localIp, c.localPort, c.remoteIp, c.remotePort, c.processId]
+        .some((value) => String(value).toLowerCase().includes(q)),
+    );
+  });
+
+  function kernelMatch(connection: SystemConnection): ConnectionEntry | undefined {
+    return store.connections.find((candidate) => {
+      const metadata = candidate.metadata ?? {};
+      return String(metadata.sourcePort ?? '') === String(connection.localPort)
+        && String(metadata.destinationPort ?? '') === String(connection.remotePort);
+    });
+  }
 
   let totalUp = $derived(store.connections.reduce((a, c) => a + (c.upload ?? 0), 0));
   let totalDown = $derived(store.connections.reduce((a, c) => a + (c.download ?? 0), 0));
@@ -63,6 +84,20 @@
   }
 
   async function refreshConnections(): Promise<void> {
+    if (source === 'system') {
+      if (systemConnectionsLoading) return;
+      systemConnectionsLoading = true;
+      try {
+        systemConnections = await api.systemConnections();
+        systemConnectionError = null;
+      } catch (e) {
+        systemConnectionError = e instanceof Error ? e.message : String(e);
+        systemConnections = [];
+      } finally {
+        systemConnectionsLoading = false;
+      }
+      return;
+    }
     if (!kernelUp) {
       store.connections = [];
       return;
@@ -93,7 +128,7 @@
     void refreshConnections();
     void refreshLogs();
     const connTimer = setInterval(() => {
-      if (kernelUp) void refreshConnections();
+      void refreshConnections();
     }, 2000);
     const logTimer = setInterval(() => {
       if (kernelUp && !logPaused) void refreshLogs();
@@ -109,9 +144,9 @@
   <header class="page-head">
     <h1>请求</h1>
     <div class="pills" role="tablist" aria-label="连接与日志">
-      <button type="button" role="tab" aria-selected={sub === 'conns'} class={sub === 'conns' ? 'active' : ''} onclick={() => (sub = 'conns')}>
-        活跃连接
-        <span class="badge small">{store.connections.length}</span>
+      <button type="button" role="tab" aria-selected={sub === 'conns'} class={sub === 'conns' ? 'active' : ''} onclick={() => { sub = 'conns'; void refreshConnections(); }}>
+        TCP 连接
+        <span class="badge small">{source === 'system' ? systemConnections.length : store.connections.length}</span>
       </button>
       <button type="button" role="tab" aria-selected={sub === 'logs'} class={sub === 'logs' ? 'active' : ''} onclick={() => (sub = 'logs')}>
         内核日志
@@ -120,7 +155,7 @@
       </button>
     </div>
     <span class="spacer"></span>
-    {#if !kernelUp}
+    {#if sub === 'logs' && !kernelUp}
       <span class="badge warn"><Icon name="alert" size={11} />内核未运行</span>
     {/if}
   </header>
@@ -128,25 +163,66 @@
   {#if sub === 'conns'}
     <section class="panel">
       <div class="row wrap">
+        <div class="pills" role="group" aria-label="连接来源">
+          <button type="button" class:active={source === 'system'} onclick={() => { source = 'system'; void refreshConnections(); }}>
+            本机 TCP <span class="badge small">{systemConnections.length}</span>
+          </button>
+          <button type="button" class:active={source === 'kernel'} onclick={() => { source = 'kernel'; void refreshConnections(); }} disabled={!kernelUp}>
+            内核连接 <span class="badge small">{store.connections.length}</span>
+          </button>
+        </div>
         <div class="stats">
-          <span class="badge"><Icon name="plug" size={11} />{store.connections.length} 条</span>
-          <span class="badge accent"><Icon name="upload" size={11} />{formatBytes(totalUp)}</span>
-          <span class="badge ok"><Icon name="download" size={11} />{formatBytes(totalDown)}</span>
+          <span class="badge"><Icon name="plug" size={11} />{source === 'system' ? systemConnections.length : store.connections.length} 条</span>
+          {#if source === 'kernel'}
+            <span class="badge accent"><Icon name="upload" size={11} />{formatBytes(totalUp)}</span>
+            <span class="badge ok"><Icon name="download" size={11} />{formatBytes(totalDown)}</span>
+          {/if}
         </div>
         <span class="spacer"></span>
         <div class="search">
           <Icon name="search" size={14} />
-          <input placeholder="搜索主机 / IP / 规则…" bind:value={connFilter} aria-label="搜索连接" />
+          <input placeholder={source === 'system' ? '搜索本地 / 远程 IP / PID…' : '搜索主机 / IP / 规则…'} bind:value={connFilter} aria-label="搜索连接" />
         </div>
-        <button type="button" onclick={refreshConnections} disabled={!kernelUp}>
-          <Icon name="refresh" size={14} />刷新
+        <button type="button" onclick={refreshConnections} disabled={systemConnectionsLoading || (source === 'kernel' && !kernelUp)}>
+          <Icon name="refresh" size={14} class={systemConnectionsLoading ? 'spin' : ''} />刷新
         </button>
-        <button type="button" class="danger" onclick={disconnectAll} disabled={!kernelUp || !store.connections.length}>
-          <Icon name="x" size={14} />断开全部
-        </button>
+        {#if source === 'kernel'}
+          <button type="button" class="danger" onclick={disconnectAll} disabled={!kernelUp || !store.connections.length}>
+            <Icon name="x" size={14} />断开全部
+          </button>
+        {/if}
       </div>
 
-      {#if !kernelUp}
+      {#if source === 'system' && systemConnectionError}
+        <p class="empty err">读取本机 TCP 连接失败：{systemConnectionError}</p>
+      {:else if source === 'system' && !filteredSystemConnections.length}
+        <p class="empty">{systemConnectionsLoading ? '正在读取本机 TCP 连接…' : systemConnections.length ? '没有匹配的 TCP 连接。' : '当前没有已建立的 TCP 连接。'}</p>
+      {:else if source === 'system'}
+        <div class="scroll table-wrap">
+          <table>
+            <thead>
+              <tr><th>进程</th><th>目标</th><th>协议</th><th>本机端点</th><th>规则 / 出口</th><th>流量</th><th>来源</th></tr>
+            </thead>
+            <tbody>
+              {#each filteredSystemConnections as connection (`${connection.processId}-${connection.localIp}-${connection.localPort}-${connection.remoteIp}-${connection.remotePort}`)}
+                {@const matched = kernelMatch(connection)}
+                <tr>
+                  <td><strong>{connection.processName ?? 'PID ' + connection.processId}</strong><span class="muted small">PID {connection.processId}</span></td>
+                  <td class="host mono">{connection.remoteIp.includes(':') ? '[' + connection.remoteIp + ']' : connection.remoteIp}:{connection.remotePort}</td>
+                  <td><span class="badge small">{connection.protocol ?? 'TCP'}</span></td>
+                  <td class="host mono">{connection.localIp.includes(':') ? '[' + connection.localIp + ']' : connection.localIp}:{connection.localPort}</td>
+                  <td>
+                    {#if matched?.rule}<span class="badge small">{matched.rule}</span>{/if}
+                    <span class="muted small">{(matched?.chains ?? []).join(' ← ') || (matched ? '内核连接' : '未进入内核')}</span>
+                  </td>
+                  <td class="num">{matched ? formatBytes((matched.upload ?? 0) + (matched.download ?? 0)) : '—'}</td>
+                  <td class="muted small">{matched ? 'mihomo / Windows TCP' : (connection.source ?? 'Windows TCP')}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {:else if !kernelUp}
         <p class="empty">内核未运行。</p>
       {:else if !filteredConns.length}
         <p class="empty">{store.connections.length ? '没有匹配的连接。' : '当前没有活动连接。'}</p>

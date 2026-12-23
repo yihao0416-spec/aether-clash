@@ -2,6 +2,7 @@
 
 import * as api from './ipc';
 import { resolveOutbound } from './outbound';
+import type { NodeSortMode } from './outbound';
 import { ProxySwitchCoordinator } from './proxy-switch';
 import { theme } from './theme.svelte';
 import type {
@@ -13,6 +14,7 @@ import type {
   LogLine,
   ProfileSummary,
   ProxyMap,
+  ProxyPreview,
   RuleMode,
   RuntimeMetrics,
   TrafficPoint,
@@ -87,6 +89,7 @@ export const DASH_SPAN_MIN = 3;
 export const DASH_SPAN_MAX = 12;
 
 const DASH_KEY = 'aether-clash-dash-layout';
+const NODE_SORT_KEY = 'aether-clash-node-sort';
 /**
  * Current layout schema.
  * 4 → 5: the DIY cards arrived. A stored v4 layout never had them, so they are
@@ -176,6 +179,16 @@ class AppStore {
   lastReport = $state<UpdateReport | null>(null);
   metrics = $state<RuntimeMetrics | null>(null);
   proxies = $state<ProxyMap>({});
+  nodeSortMode = $state<NodeSortMode>('default');
+  proxyPreview = $state<ProxyPreview | null>(null);
+  proxyPreviewId = $state<string | null>(null);
+  proxyPreviewError = $state<string | null>(null);
+  private previewKey: string | null = null;
+  private previewSequence = 0;
+  private profilesSequence = 0;
+  proxyCatalog = $derived(this.kernelIsRunning() && Object.keys(this.proxies).length
+    ? this.proxies
+    : this.proxyPreview?.proxies ?? {});
   tab = $state<Tab>('dashboard');
   /** Cumulative session totals (derived from the traffic ring, not fake). */
   totalUp = $state(0);
@@ -229,6 +242,23 @@ class AppStore {
 
   initTheme(): void {
     theme.init();
+    try {
+      const saved = localStorage.getItem(NODE_SORT_KEY);
+      if (saved === 'default' || saved === 'delay' || saved === 'region') {
+        this.nodeSortMode = saved;
+      }
+    } catch {
+      this.nodeSortMode = 'default';
+    }
+  }
+
+  setNodeSortMode(mode: NodeSortMode): void {
+    this.nodeSortMode = mode;
+    try {
+      localStorage.setItem(NODE_SORT_KEY, mode);
+    } catch {
+      /* keep the current-session selection */
+    }
   }
 
   disposeTheme(): void {
@@ -595,6 +625,7 @@ class AppStore {
       running ? this.refreshProxies() : Promise.resolve(),
       running ? this.refreshRuleMode() : Promise.resolve(),
       this.refreshBackendSwitching(),
+      wasRunning && !running ? this.refreshProfiles() : Promise.resolve(),
     ]);
 
     // Never awaited: the probe is a network round-trip that may take seconds,
@@ -631,10 +662,46 @@ class AppStore {
   }
 
   async refreshProfiles(): Promise<void> {
+    const sequence = ++this.profilesSequence;
     try {
-      this.profiles = await api.listProfiles();
+      const profiles = await api.listProfiles();
+      if (sequence !== this.profilesSequence) return;
+      this.profiles = profiles;
+      await this.refreshProxyPreview();
     } catch {
       /* handled by caller when needed */
+    }
+  }
+
+  async refreshProxyPreview(id = this.proxyPreviewId, force = false): Promise<void> {
+    const available = this.profiles.filter((profile) => profile.versions.length > 0);
+    const profile = (this.kernelIsRunning() ? available.find((profile) => profile.meta.active) : null)
+      ?? available.find((profile) => profile.meta.id === id)
+      ?? available.find((profile) => profile.meta.active) ?? available[0];
+    if (!profile) {
+      this.previewSequence += 1;
+      this.previewKey = null;
+      this.proxyPreviewId = null;
+      this.proxyPreview = null;
+      this.proxyPreviewError = null;
+      return;
+    }
+    const key = JSON.stringify([profile.meta.id, profile.versions, profile.last_good,
+      profile.local_source?.pending_version, profile.meta.updated_at]);
+    if (!force && key === this.previewKey) return;
+    const sequence = ++this.previewSequence;
+    if (profile.meta.id !== this.proxyPreviewId) this.proxyPreview = null;
+    this.proxyPreviewId = profile.meta.id;
+    this.previewKey = key;
+    this.proxyPreviewError = null;
+    try {
+      const preview = await api.previewProxies(profile.meta.id);
+      if (sequence === this.previewSequence) this.proxyPreview = preview;
+    } catch (error) {
+      if (sequence !== this.previewSequence) return;
+      this.previewKey = null;
+      this.proxyPreview = null;
+      this.proxyPreviewError = String(error);
     }
   }
 
@@ -685,7 +752,7 @@ class AppStore {
   /** Refresh the proxy map (dashboard speed test + group shortcuts). */
   async refreshProxies(): Promise<void> {
     if (!this.kernelIsRunning()) {
-      this.dropSessionData();
+      await this.refreshProfiles();
       return;
     }
     const seq = ++this.seq.proxies;

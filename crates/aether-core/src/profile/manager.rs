@@ -163,6 +163,8 @@ fn hex_val(b: u8) -> Option<u8> {
 pub struct ProfileMeta {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub automatic_name: Option<String>,
     /// Subscription URL (`None` for pasted/local content).
     #[serde(default)]
     pub url: Option<String>,
@@ -188,6 +190,7 @@ impl ProfileMeta {
         ProfileMeta {
             id: id.into(),
             name: name.into(),
+            automatic_name: None,
             url: None,
             user_agent: None,
             updated_at: 0,
@@ -196,6 +199,36 @@ impl ProfileMeta {
             last_error: None,
         }
     }
+
+    pub fn update_suggested_name(&mut self, suggested: Option<&str>) {
+        let Some(suggested) = suggested.and_then(clean_profile_name) else { return };
+        if self.automatic_name.as_deref() == Some(self.name.as_str())
+            || self.name == self.id || is_placeholder_name(&self.name)
+        {
+            self.name = suggested.clone();
+            self.automatic_name = Some(suggested);
+        }
+    }
+}
+
+pub fn clean_profile_name(name: &str) -> Option<String> {
+    let name = name.trim().trim_matches('"');
+    let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let name = [".yaml", ".yml"].iter().find_map(|suffix| {
+        name.to_ascii_lowercase().ends_with(suffix).then(|| &name[..name.len() - suffix.len()])
+    }).unwrap_or(name);
+    let cleaned: String = name.chars().filter(|character| !character.is_control()).take(160).collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn is_placeholder_name(name: &str) -> bool {
+    let name = name.trim();
+    name.is_empty()
+        || ["sub", "本地配置", "VPN 配置", "FlClash 配置"].contains(&name)
+        || ["sub-", "VPN 配置 ", "FlClash 配置 "].iter().any(|prefix| {
+            name.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric()))
+        })
 }
 
 /// Whole-file document `profiles.json`.
@@ -443,6 +476,24 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn suggested_names_replace_legacy_placeholders_and_preserve_custom_names() {
+        let mut link = ProfileMeta::new("sub-4azf", "sub-4azf");
+        link.update_suggested_name(Some("示例节点™"));
+        assert_eq!(link.name, "示例节点™");
+        assert_eq!(link.automatic_name.as_deref(), Some("示例节点™"));
+        link.update_suggested_name(Some("新机场名"));
+        assert_eq!(link.name, "新机场名");
+        link.name = "我的备用订阅".into();
+        link.update_suggested_name(Some("服务端名称"));
+        assert_eq!(link.name, "我的备用订阅");
+
+        let mut local = ProfileMeta::new("vpn-123", "VPN 配置 48014592");
+        local.update_suggested_name(Some("🐶"));
+        assert_eq!(local.name, "🐶");
+        assert_eq!(clean_profile_name("C:/file/机场.yaml").as_deref(), Some("机场"));
     }
 
     #[test]

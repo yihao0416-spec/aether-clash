@@ -137,6 +137,7 @@ extern "system" {
     pub fn TerminateProcess(h_process: HANDLE, exit_code: u32) -> BOOL;
     pub fn WaitForSingleObject(h_handle: HANDLE, milliseconds: DWORD) -> DWORD;
     pub fn GetCurrentProcessId() -> DWORD;
+    pub fn QueryFullProcessImageNameW(process: HANDLE, flags: DWORD, name: *mut u16, size: *mut DWORD) -> BOOL;
     pub fn GetCurrentProcess() -> HANDLE;
     pub fn GetExitCodeProcess(h_process: HANDLE, exit_code: *mut DWORD) -> BOOL;
     pub fn LocalFree(ptr: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
@@ -397,6 +398,202 @@ pub struct IP_ADAPTER_INFO {
 #[link(name = "iphlpapi")]
 extern "system" {
     pub fn GetAdaptersInfo(adapter_info: *mut IP_ADAPTER_INFO, size_pointer: *mut DWORD) -> DWORD;
+    fn GetExtendedTcpTable(
+        table: *mut core::ffi::c_void,
+        size: *mut DWORD,
+        order: BOOL,
+        address_family: DWORD,
+        table_class: i32,
+        reserved: DWORD,
+    ) -> DWORD;
+}
+
+pub fn system_connections() -> Result<Vec<crate::SystemConnection>, String> {
+    let ipv4 = established_tcp_connections(2, 6);
+    let ipv6 = established_tcp_connections(23, 14);
+    match (ipv4, ipv6) {
+        (Ok(mut ipv4), Ok(ipv6)) => {
+            ipv4.extend(ipv6);
+            Ok(ipv4)
+        }
+        (Ok(rows), Err(_)) | (Err(_), Ok(rows)) => Ok(rows),
+        (Err(ipv4), Err(ipv6)) => Err(format!("读取 Windows TCP 连接失败（IPv4 {ipv4}，IPv6 {ipv6}）")),
+    }
+}
+
+fn established_tcp_connections(family: u32, row_words: usize) -> Result<Vec<crate::SystemConnection>, u32> {
+    const TCP_TABLE_OWNER_PID_CONNECTIONS: i32 = 4;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    let mut buffer: Vec<u32> = Vec::new();
+    let mut size = 0;
+    for _ in 0..4 {
+        let pointer = if buffer.is_empty() { std::ptr::null_mut() } else { buffer.as_mut_ptr().cast() };
+        let status = unsafe {
+            GetExtendedTcpTable(pointer, &mut size, 1, family, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+        };
+        match status {
+            0 => {
+                let Some((&count, rows)) = buffer.split_first() else { return Ok(Vec::new()) };
+                return Ok(rows.chunks_exact(row_words).take(count as usize).filter_map(tcp_connection).collect());
+            }
+            ERROR_INSUFFICIENT_BUFFER if size <= 32 * 1024 * 1024 => {
+                buffer.resize((size as usize).div_ceil(4), 0);
+                size = (buffer.len() * 4) as u32;
+            }
+            error => return Err(error),
+        }
+    }
+    Err(ERROR_INSUFFICIENT_BUFFER)
+}
+
+fn tcp_connection(row: &[u32]) -> Option<crate::SystemConnection> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    const ESTABLISHED: u32 = 5;
+    let port = |word| u16::from_be(word as u16);
+    let ipv6 = |words: &[u32]| {
+        let mut bytes = [0; 16];
+        for (octets, word) in bytes.chunks_exact_mut(4).zip(words) {
+            octets.copy_from_slice(&word.to_ne_bytes());
+        }
+        IpAddr::V6(Ipv6Addr::from(bytes))
+    };
+    let (local_ip, local_port, remote_ip, remote_port, process_id) = match row {
+        [ESTABLISHED, local, local_port, remote, remote_port, pid] => (
+            IpAddr::V4(Ipv4Addr::from(local.to_ne_bytes())), *local_port,
+            IpAddr::V4(Ipv4Addr::from(remote.to_ne_bytes())), *remote_port, *pid,
+        ),
+        [local @ .., _remote_scope, remote_port, ESTABLISHED, pid] if row.len() == 14 => (
+            ipv6(&local[..4]), local[5], ipv6(&local[6..10]), *remote_port, *pid,
+        ),
+        _ => return None,
+    };
+    Some(crate::SystemConnection {
+        local_ip, local_port: port(local_port), remote_ip, remote_port: port(remote_port), process_id,
+        process_name: process_name(process_id), protocol: "TCP".into(), source: "Windows TCP".into(),
+    })
+}
+
+fn process_name(process_id: u32) -> Option<String> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
+    if handle.is_null() { return None; }
+    let mut buffer = [0u16; 1024];
+    let mut length = buffer.len() as DWORD;
+    let success = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length) };
+    unsafe { CloseHandle(handle) };
+    if success == 0 { return None; }
+    Some(String::from_utf16_lossy(&buffer[..length as usize]).rsplit(['\\', '/']).next().unwrap_or_default().to_owned())
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+
+    #[test]
+    fn parses_tcp4_and_tcp6_byte_order_and_skips_closed_rows() {
+        let local = u32::from_ne_bytes([127, 0, 0, 1]);
+        let row = [5, local, u16::to_be(5000) as u32, local, u16::to_be(443) as u32, 123];
+        let connection = tcp_connection(&row).unwrap();
+        assert_eq!(connection.local_ip.to_string(), "127.0.0.1");
+        assert_eq!(connection.local_port, 5000);
+        assert_eq!(connection.remote_port, 443);
+        let mut ipv6 = [0u32; 14];
+        ipv6[3] = u32::from_ne_bytes([0, 0, 0, 1]);
+        ipv6[5] = u16::to_be(6000) as u32;
+        ipv6[9] = u32::from_ne_bytes([0, 0, 0, 1]);
+        ipv6[11] = u16::to_be(8443) as u32;
+        ipv6[12] = 5;
+        ipv6[13] = 321;
+        let connection = tcp_connection(&ipv6).unwrap();
+        assert_eq!(connection.local_ip.to_string(), "::1");
+        assert_eq!(connection.remote_ip.to_string(), "::1");
+        assert_eq!(connection.local_port, 6000);
+        assert_eq!(connection.remote_port, 8443);
+        assert!(tcp_connection(&[2, 0, 0, 0, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn windows_snapshot_detects_a_real_established_loopback_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        let connections = system_connections().unwrap();
+        assert!(connections.iter().any(|connection| connection.process_id == std::process::id()
+            && connection.local_port == client.local_addr().unwrap().port()
+            && connection.remote_port == listener.local_addr().unwrap().port()));
+    }
+}
+
+pub fn flclash_profile_metadata(path: &std::path::Path) -> Result<Vec<crate::VpnProfileMetadata>, String> {
+    type Open = unsafe extern "C" fn(*const u8, *mut *mut core::ffi::c_void, i32, *const u8) -> i32;
+    type Prepare = unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, i32, *mut *mut core::ffi::c_void, *mut *const u8) -> i32;
+    type Step = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
+    type Text = unsafe extern "C" fn(*mut core::ffi::c_void, i32) -> *const std::ffi::c_char;
+    type Release = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExW(path: *const u16, file: HANDLE, flags: u32) -> HANDLE;
+        fn GetProcAddress(module: HANDLE, name: *const u8) -> *mut core::ffi::c_void;
+        fn FreeLibrary(module: HANDLE) -> i32;
+    }
+    unsafe fn procedure(module: HANDLE, name: &[u8]) -> Result<*mut core::ffi::c_void, String> {
+        let address = unsafe { GetProcAddress(module, name.as_ptr()) };
+        if address.is_null() { Err("Windows SQLite 接口不可用".into()) } else { Ok(address) }
+    }
+    unsafe {
+        let module = LoadLibraryExW(wide("winsqlite3.dll").as_ptr(), std::ptr::null_mut(), 0x800);
+        if module.is_null() { return Err("无法加载 Windows SQLite 组件".into()); }
+        let result = (|| {
+            let open: Open = std::mem::transmute(procedure(module, b"sqlite3_open_v2\0")?);
+            let prepare: Prepare = std::mem::transmute(procedure(module, b"sqlite3_prepare_v2\0")?);
+            let step: Step = std::mem::transmute(procedure(module, b"sqlite3_step\0")?);
+            let text: Text = std::mem::transmute(procedure(module, b"sqlite3_column_text\0")?);
+            let finalize: Release = std::mem::transmute(procedure(module, b"sqlite3_finalize\0")?);
+            let close: Release = std::mem::transmute(procedure(module, b"sqlite3_close\0")?);
+            let path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).map_err(|_| "无效数据库路径")?;
+            let mut database = std::ptr::null_mut();
+            let status = open(path.as_ptr().cast(), &mut database, 1, std::ptr::null());
+            if status != 0 {
+                if !database.is_null() { close(database); }
+                return Err("无法只读打开 FlClash 配置资料".into());
+            }
+            let result = (|| {
+                let query = b"SELECT CAST(id AS TEXT), label, CAST(last_update_date AS TEXT), subscription_info FROM profiles LIMIT 1024\0";
+                let mut statement = std::ptr::null_mut();
+                if prepare(database, query.as_ptr(), -1, &mut statement, std::ptr::null_mut()) != 0 {
+                    return Err("无法读取 FlClash 配置资料".into());
+                }
+                let mut rows = Vec::new();
+                let result = loop {
+                    match step(statement) {
+                        100 => {
+                            let column = |index| {
+                                let value = text(statement, index);
+                                if value.is_null() { None } else { Some(std::ffi::CStr::from_ptr(value).to_string_lossy().into_owned()) }
+                            };
+                            let mut userinfo: Option<aether_core::profile::SubscriptionUserinfo> = column(3)
+                                .and_then(|json| serde_json::from_str(&json).ok());
+                            if let Some(info) = &mut userinfo {
+                                if info.expire == Some(0) { info.expire = None; }
+                            }
+                            rows.push(crate::VpnProfileMetadata {
+                                id: column(0).unwrap_or_default(), name: column(1).unwrap_or_default(),
+                                updated_at: column(2).and_then(|number| number.parse().ok()), userinfo,
+                            });
+                        }
+                        101 => break Ok(rows),
+                        _ => break Err("读取 FlClash 配置资料时数据库忙或不可用".into()),
+                    }
+                };
+                finalize(statement);
+                result
+            })();
+            close(database);
+            result
+        })();
+        FreeLibrary(module);
+        result
+    }
 }
 
 /// Parse a NUL-terminated ASCII dotted-quad (`char[16]`).

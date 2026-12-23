@@ -1,10 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { listen } from '@tauri-apps/api/event';
   import * as api from '../lib/ipc';
   import { store } from '../lib/store.svelte';
   import {
   formatBytes,
   formatUnixTime,
+  formatAgo,
   daysUntil,
   slugifyId,
   quotaPercent,
@@ -12,7 +14,7 @@
   formatQuotaPercent,
 } from '../lib/format';
   import Icon from '../lib/Icon.svelte';
-  import type { UpdateReport } from '../lib/ipc';
+  import type { UpdateReport, VpnScanReport } from '../lib/ipc';
 
   let mode = $state<'url' | 'paste'>('url');
   /** The import form can be folded away once the subscriptions are set up. */
@@ -24,6 +26,9 @@
   let pasteName = $state('');
   let pasteContent = $state('');
   let submitting = $state(false);
+  let vpnReport = $state<VpnScanReport | null>(null);
+  let vpnScanning = $state(false);
+  let vpnScanError = $state<string | null>(null);
 
   let overrideFor = $state<string | null>(null);
   let overrideText = $state('');
@@ -35,6 +40,25 @@
 
   onMount(() => {
     void store.refreshProfiles();
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    void listen<VpnScanReport>('aether://vpn-sync', (event) => {
+      vpnReport = event.payload;
+      vpnScanError = null;
+      void store.refreshProfiles();
+      const changed = event.payload.imported + event.payload.updated;
+      if (changed > 0) {
+        store.notify('ok', `已自动同步 ${changed} 个 VPN 配置为待应用版本`);
+      }
+    }).then((stop) => {
+      if (disposed) stop();
+      else unlisten = stop;
+    });
+    void scanVpn(true);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   });
 
   function describeReport(r: UpdateReport): string {
@@ -66,8 +90,7 @@
     submitting = true;
     try {
       const id = slugifyId(name || 'sub');
-      const display = name || id;
-      await api.saveProfile(id, display, url, urlAgent.trim() || null);
+      await api.saveProfile(id, name, url, urlAgent.trim() || null);
       // Applying a profile restarts the kernel: serialise it against the other
       // kernel / proxy state changes (a TUN switch may be waiting for UAC).
       const r = await store.runExclusive('订阅导入', () => api.refreshProfile(id));
@@ -108,6 +131,62 @@
     } finally {
       submitting = false;
     }
+  }
+
+  function afterLocalReport(r: api.LocalImportReport, label: string): boolean {
+    if (r.error) {
+      store.notify('err', `${label}失败：${r.error}`);
+      return false;
+    }
+    if (!r.changed) {
+      store.notify(
+        'info',
+        r.pending ? `配置未变化，待应用版本 ${r.version ?? '—'} 仍保留` : '配置内容未变化',
+      );
+    } else {
+      store.notify('ok', `${label}成功：已生成待应用版本 ${r.version ?? '—'}`);
+    }
+    void store.refreshProfiles();
+    void store.refreshStatus();
+    return true;
+  }
+
+  async function syncLocal(id: string): Promise<void> {
+    if (!!store.busy) return;
+    try {
+      const r = await api.syncLocalFile(id);
+      afterLocalReport(r, 'VPN 配置同步');
+    } catch (e) {
+      store.notify('err', `VPN 配置同步失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  async function scanVpn(initial = false): Promise<void> {
+    if (vpnScanning) return;
+    vpnScanning = true;
+    vpnScanError = null;
+    try {
+      const r = await api.scanVpnProfiles();
+      vpnReport = r;
+      await store.refreshProfiles();
+      const changed = r.imported + r.updated;
+      if (changed > 0) {
+        store.notify('ok', `已自动同步 ${changed} 个 VPN 配置为待应用版本`);
+      } else if (!initial && r.failed > 0) {
+        store.notify('err', `扫描完成，但 ${r.failed} 个配置导入失败`);
+      } else if (!initial) {
+        store.notify('info', `扫描完成：发现 ${r.found} 个配置，无新增或变化`);
+      }
+    } catch (e) {
+      vpnScanError = e instanceof Error ? e.message : String(e);
+      if (!initial) store.notify('err', `VPN 自动扫描失败：${vpnScanError}`);
+    } finally {
+      vpnScanning = false;
+    }
+  }
+
+  function firstScanError(r: VpnScanReport): string | null {
+    return r.errors[0] ?? r.items.find((item) => item.error)?.error ?? null;
   }
 
   async function activate(id: string): Promise<void> {
@@ -193,6 +272,50 @@
     <h1>配置</h1>
     <span class="badge num">{store.profiles.length}</span>
   </header>
+
+  <section class="panel">
+    <div class="panel-title">
+      <h2><Icon name="refresh" size={15} />已安装 VPN 自动同步</h2>
+      {#if vpnScanning}
+        <span class="badge">扫描中…</span>
+      {:else if vpnReport}
+        <span class="badge {vpnReport.failed ? 'warn' : 'ok'}">发现 {vpnReport.found}</span>
+      {/if}
+      <span class="spacer"></span>
+      <button type="button" class="sm" onclick={() => scanVpn()} disabled={vpnScanning}>
+        <Icon name="refresh" size={14} class={vpnScanning ? 'spin' : ''} />{vpnScanning ? '扫描中…' : '重新扫描'}
+      </button>
+    </div>
+    <p class="hint" style="margin-top:0">
+      启动时自动检测本机已安装的 Clash 兼容 VPN，递归读取其配置目录并同步为待应用版本；之后每分钟检测更新，不需要手动寻找文件。
+    </p>
+    {#if vpnScanError}
+      <p class="err small">{vpnScanError}</p>
+    {:else if vpnScanning && !vpnReport}
+      <p class="muted small">正在扫描已安装 VPN 的配置目录…</p>
+    {:else if vpnReport}
+      <div class="row wrap" style="margin-top:8px">
+        {#if vpnReport.detected_clients.length}
+          <span class="badge ok"><Icon name="check" size={11} />已识别 {vpnReport.detected_clients.join('、')}</span>
+        {/if}
+        <span class="badge">发现 {vpnReport.found}</span>
+        {#if vpnReport.imported}<span class="badge ok">自动导入 {vpnReport.imported}</span>{/if}
+        {#if vpnReport.updated}<span class="badge ok">自动更新 {vpnReport.updated}</span>{/if}
+        {#if vpnReport.unchanged}<span class="badge">未变化 {vpnReport.unchanged}</span>{/if}
+        {#if vpnReport.failed}<span class="badge bad">失败 {vpnReport.failed}</span>{/if}
+      </div>
+      {#if vpnReport.found === 0}
+        <p class="muted small" style="margin:8px 0 0">未发现可导入的 Clash 兼容配置。保存过订阅后会自动出现。</p>
+      {:else}
+        <p class="muted small" style="margin:8px 0 0">
+          已递归扫描本机 VPN 数据目录；仅导入为待应用版本，不会自动启动内核或修改系统代理。
+        </p>
+      {/if}
+      {#if vpnReport.failed > 0 && firstScanError(vpnReport)}
+        <p class="err small" style="margin:6px 0 0">{firstScanError(vpnReport)}</p>
+      {/if}
+    {/if}
+  </section>
 
   <section class="panel import-panel">
     <div class="row wrap import-head">
@@ -299,26 +422,28 @@
     </div>
 
     {#if !store.profiles.length}
-      <p class="empty">还没有订阅。用上面的「订阅链接」或「粘贴」导入一个。</p>
+      <p class="empty">还没有订阅。已安装 VPN 的配置会在启动时自动同步，也可用上面的「订阅链接」或「粘贴」导入。</p>
     {:else}
       <div class="profiles">
         {#each store.profiles as p (p.meta.id)}
           {@const q = quota(p.meta.userinfo)}
+          {@const link = p.local_source}
           <article class="profile {p.meta.active ? 'active' : ''}">
             <div class="row wrap">
               <strong class="name">{p.meta.name}</strong>
+              {#if p.meta.userinfo?.expire}
+                <span class="badge {q?.days === 0 ? 'bad' : 'accent'}" title="到期日">{new Date(p.meta.userinfo.expire * 1000).toLocaleDateString('sv-SE')}</span>
+              {/if}
               {#if p.meta.active}<span class="badge accent"><span class="dot ok"></span>当前</span>{/if}
-              {#if p.last_good}
-                <span class="badge mono" title="当前生效版本">{p.last_good}</span>
-              {:else}
+              {#if link?.pending_version}
+                <span class="badge warn" title="已读取但尚未应用到内核">待应用 {link.pending_version}</span>
+              {/if}
+              {#if !p.last_good && !link?.pending_version}
                 <span class="badge warn">未应用</span>
               {/if}
               <span class="spacer"></span>
-              <span class="muted small num" title={`已保存 ${p.versions.length} 个版本`}>{p.versions.length} 个版本</span>
+              <span class="muted small num" title={formatUnixTime(p.meta.updated_at)}>{formatAgo(p.meta.updated_at)}</span>
             </div>
-            {#if p.meta.url}
-              <div class="muted mono url">{p.meta.url}</div>
-            {/if}
 
             {#if q && q.total > 0}
               <div class="quota">
@@ -337,9 +462,12 @@
               <p class="muted small" style="margin:8px 0 0">无流量 / 到期信息</p>
             {/if}
 
-            <div class="row small muted" style="margin-top:8px">
-              <Icon name="refresh" size={12} />更新于 {formatUnixTime(p.meta.updated_at)}
-            </div>
+            <details class="source-details">
+              <summary class="muted small">{link ? '本地 VPN 同步' : '订阅链接'} · 配置详情</summary>
+              {#if link}<div class="muted mono url" title={link.source_path}>{link.source_path}</div>{/if}
+              {#if p.meta.url}<div class="muted mono url">{p.meta.url}</div>{/if}
+              <span class="muted small">{p.versions.length} 个版本{p.last_good ? ' · 生效版本 ' + p.last_good : ''}</span>
+            </details>
             {#if p.meta.last_error}
               <div class="err small" style="margin-top:6px">最近错误：{p.meta.last_error}</div>
             {/if}
@@ -350,11 +478,17 @@
                   <Icon name="check" size={13} />设为当前
                 </button>
               {/if}
-              <button type="button" class="sm" onclick={() => refresh(p.meta.id)} disabled={!!store.busy}>
-                <Icon name="refresh" size={13} />刷新
-              </button>
+              {#if link}
+                <button type="button" class="sm" onclick={() => syncLocal(p.meta.id)} disabled={!!store.busy}>
+                  <Icon name="refresh" size={13} />同步此配置
+                </button>
+              {:else}
+                <button type="button" class="sm" onclick={() => refresh(p.meta.id)} disabled={!!store.busy}>
+                  <Icon name="refresh" size={13} />刷新
+                </button>
+              {/if}
               <button type="button" class="sm" onclick={() => reapply(p.meta.id)} disabled={!!store.busy}>
-                <Icon name="play" size={13} />重新应用
+                <Icon name="play" size={13} />{link?.pending_version ? '应用待定版本' : '重新应用'}
               </button>
               <button type="button" class="sm" onclick={() => openOverride(p.meta.id)}>
                 <Icon name="settings" size={13} />覆写
@@ -512,6 +646,9 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+
+  .source-details { margin-top: 8px; }
+  .source-details summary { cursor: pointer; }
 
   .quota {
     margin-top: 10px;

@@ -80,6 +80,8 @@ export interface OutboundTarget {
   unresolved: UnresolvedReason | null;
 }
 
+export type NodeSortMode = 'default' | 'delay' | 'region';
+
 function unresolvedTarget(
   mode: RuleMode,
   entry: string | null,
@@ -96,6 +98,58 @@ export function isGroupEntry(entry: ProxyEntry | undefined): boolean {
   // types this build does not know yet (e.g. mihomo's `Smart`), which must
   // still be followed instead of being mistaken for a node.
   return (!!entry.type && GROUP_TYPES.has(entry.type)) || Array.isArray(entry.all);
+}
+
+export function orderedProxyGroups(map: ProxyMap) {
+  const groups = Object.entries(map)
+    .filter(([, entry]) => isGroupEntry(entry))
+    .map(([name, entry]) => ({ name, entry }));
+  const priority = (name: string) => name === GLOBAL_GROUP ? 0 : name === PRIMARY_GROUP ? 1 : 2;
+  return groups.sort((left, right) => priority(left.name) - priority(right.name));
+}
+
+export function selectedProxyMember(map: ProxyMap, group: string): string | null {
+  let current = map[group]?.now;
+  const visited = new Set<string>();
+  for (let depth = 0; current && depth < MAX_DEPTH; depth += 1) {
+    if (visited.has(current)) return null;
+    visited.add(current);
+    const next = map[current]?.now;
+    if (!next) return current;
+    current = next;
+  }
+  return current ?? null;
+}
+
+export function sortProxyMembers(
+  members: string[],
+  mode: NodeSortMode,
+  delays: Record<string, number>,
+  selected: string | null = null,
+): string[] {
+  return members
+    .map((name, index) => ({ name, index }))
+    .sort((left, right) => {
+      const leftSelected = left.name === selected;
+      const rightSelected = right.name === selected;
+      if (leftSelected !== rightSelected) return leftSelected ? -1 : 1;
+
+      if (mode === 'delay') {
+        const leftDelay = delays[left.name];
+        const rightDelay = delays[right.name];
+        const leftKnown = leftDelay !== undefined && leftDelay >= 0;
+        const rightKnown = rightDelay !== undefined && rightDelay >= 0;
+        if (leftKnown !== rightKnown) return leftKnown ? -1 : 1;
+        if (leftKnown && rightKnown && leftDelay !== rightDelay) return leftDelay - rightDelay;
+      } else if (mode === 'region') {
+        const region = (name: string) => name.match(/^([A-Za-z]{2,3})\b\s+/)?.[1].toUpperCase() ?? 'ZZZ';
+        const regionOrder = region(left.name).localeCompare(region(right.name));
+        if (regionOrder !== 0) return regionOrder;
+      }
+
+      return left.index - right.index;
+    })
+    .map(({ name }) => name);
 }
 
 function isBuiltin(entry: ProxyEntry | undefined, name: string): boolean {

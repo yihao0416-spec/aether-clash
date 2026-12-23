@@ -1,21 +1,10 @@
 <script lang="ts">
-  // The dashboard's 代理 drawer: the same group / node interaction as the full
-  // 代理 page, packed into a 460 px slide-over so the user never has to leave
-  // the dashboard just to switch a node or re-test a group.
-  //
-  // Behaviour mirrors the page:
-  //  • every group starts collapsed — only the group the user came for (or the
-  //    one traffic currently routes through) is opened;
-  //  • the whole group header toggles it, the round buttons on the right are
-  //    independent actions (locate current node / test whole group);
-  //  • node cards: two-line name, quiet protocol label, coloured latency that
-  //    doubles as the single-node speed-test button (⚡ before it is tested).
   import { onMount, tick } from 'svelte';
   import * as api from './ipc';
   import { DELAY_TIMEOUT_MS } from './ipc';
   import { store } from './store.svelte';
   import { delayClass, initialOf } from './format';
-  import { GLOBAL_GROUP, SPECIAL_TYPES, isGroupEntry, resolveOutbound } from './outbound';
+  import { GLOBAL_GROUP, SPECIAL_TYPES, isGroupEntry, orderedProxyGroups, selectedProxyMember, sortProxyMembers } from './outbound';
   import Icon from './Icon.svelte';
   import Drawer from './Drawer.svelte';
   import type { ProxyEntry } from './ipc';
@@ -28,7 +17,7 @@
 
   const TEST_URL = 'https://www.gstatic.com/generate_204';
 
-  let proxies = $derived(store.proxies);
+  let proxies = $derived(store.proxyCatalog);
   let kernelUp = $derived(
     store.status?.kernel_state === 'running' || store.status?.kernel_state === 'verifying',
   );
@@ -36,7 +25,7 @@
   let delays = $state<Record<string, number>>({});
   let testingNodes = $state<Record<string, boolean>>({});
   let testingGroup = $state<string | null>(null);
-  let openGroups = $state<Record<string, boolean>>({});
+  let chosenGroup = $state<string | null>(null);
   let flash = $state<string | null>(null);
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
   let searchOpen = $state(false);
@@ -51,30 +40,9 @@
     entry: ProxyEntry;
   }
 
-  let groups = $derived.by((): GroupView[] => {
-    const out: GroupView[] = [];
-    for (const [name, entry] of Object.entries(proxies)) {
-      // `GLOBAL` is a real group: in global mode it decides the exit, so it
-      // must stay listed — even when it is the only group in the config.
-      if (!isGroupEntry(entry)) continue;
-      out.push({ name, entry });
-    }
-    const globalMode = store.ruleMode === 'global';
-    out.sort((a, b) => {
-      const aGlobal = a.name === GLOBAL_GROUP;
-      const bGlobal = b.name === GLOBAL_GROUP;
-      if (aGlobal !== bGlobal) return globalMode ? (aGlobal ? -1 : 1) : aGlobal ? 1 : -1;
-      if (a.name === '🚀 节点选择') return -1;
-      if (b.name === '🚀 节点选择') return 1;
-      return 0;
-    });
-    return out;
-  });
-
-  let visibleGroups = $derived.by((): GroupView[] => {
-    if (!hasFilter) return groups;
-    return groups.filter((g) => (g.entry.all ?? []).some((m) => m.toLowerCase().includes(query)));
-  });
+  let groups = $derived(orderedProxyGroups(proxies));
+  let activeGroup = $derived(groups.find((group) => group.name === (chosenGroup ?? focusGroup))
+    ?? groups[0]);
 
   let nodeCount = $derived(
     Object.values(proxies).filter((e) => e.type && !isGroupEntry(e) && !SPECIAL_TYPES.has(e.type))
@@ -82,7 +50,14 @@
   );
 
   function groupMembers(g: GroupView): string[] {
-    return (g.entry.all ?? []).filter((m) => !query || m.toLowerCase().includes(query));
+    const members = (g.entry.all ?? []).filter((m) => {
+      if (g.name === GLOBAL_GROUP && isGroupEntry(proxies[m])) return false;
+      return !query || m.toLowerCase().includes(query);
+    });
+    const selected = kernelUp && (g.name !== GLOBAL_GROUP || store.ruleMode === 'global')
+      ? selectedProxyMember(proxies, g.name)
+      : null;
+    return sortProxyMembers(members, store.nodeSortMode, delays, selected);
   }
 
   function protoText(type: string | undefined): string {
@@ -104,40 +79,6 @@
     return delayClass(d);
   }
 
-  // Open exactly the group the user came for — once, when the map first lands.
-  let seeded = false;
-  $effect(() => {
-    const names = groups.map((g) => g.name);
-    if (seeded || !names.length) return;
-    seeded = true;
-    const auto = resolveOutbound(proxies, store.ruleMode).entry;
-    const target =
-      focusGroup && names.includes(focusGroup)
-        ? focusGroup
-        : auto && names.includes(auto)
-          ? auto
-          : names[0];
-    openGroups = { [target]: true };
-    // A long group list puts the requested group far below the fold: scroll
-    // the drawer's own scroll container to it instead of leaving it at y=0.
-    if (focusGroup && names.includes(focusGroup)) void scrollGroupIntoView(target);
-  });
-
-  /** Scroll the drawer body so `name` sits at its top (instant, deterministic). */
-  async function scrollGroupIntoView(name: string): Promise<void> {
-    await tick();
-    const el = document.querySelector<HTMLElement>(`[data-group="${CSS.escape(name)}"]`);
-    if (!el) return;
-    const scroller = el.closest<HTMLElement>('.drawer-body');
-    if (!scroller) {
-      el.scrollIntoView({ block: 'start' });
-      return;
-    }
-    const top =
-      el.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop - 2;
-    scroller.scrollTo({ top: Math.max(0, top), behavior: 'auto' });
-  }
-
   async function toggleSearch(): Promise<void> {
     searchOpen = !searchOpen;
     if (!searchOpen) {
@@ -146,19 +87,6 @@
     }
     await tick();
     searchEl?.focus();
-  }
-
-  /**
-   * `openGroups[name]`: `true` = explicitly opened, `false` = explicitly
-   * closed, `undefined` = default. While filtering, untouched groups open
-   * automatically — but a click on a header still collapses / re-opens it.
-   */
-  function isGroupOpen(name: string): boolean {
-    return openGroups[name] === true || (hasFilter && openGroups[name] !== false);
-  }
-
-  function toggle(name: string): void {
-    openGroups = { ...openGroups, [name]: !isGroupOpen(name) };
   }
 
   function setNodeTesting(name: string, on: boolean): void {
@@ -175,7 +103,9 @@
     if (result.status === 'stale' || result.status === 'failed') return;
     if (result.map) store.applyProxies(result.map);
     if (result.status === 'confirmed') {
-      if (result.matches) store.notify('ok', `${group} → ${name}`);
+      if (result.matches && group === GLOBAL_GROUP && store.ruleMode !== 'global') {
+        await store.setRuleMode('global');
+      } else if (result.matches) store.notify('ok', `${group} → ${name}`);
       else store.notify('err', `切换未生效：${group} 当前为「${result.actual}」`);
     } else {
       store.notify('info', '切换请求已提交，暂时无法确认结果');
@@ -218,7 +148,6 @@
     // A filter that hides the current node must not make 定位 silently do
     // nothing: drop the conflicting query, then reveal and flash the node.
     if (hasFilter && !current.toLowerCase().includes(query)) filter = '';
-    openGroups = { ...openGroups, [g.name]: true };
     if (flashTimer) clearTimeout(flashTimer);
     flash = current;
     await tick();
@@ -287,31 +216,39 @@
     </div>
   {/if}
 
-  {#if !kernelUp}
-    <div class="empty-card">
-      <span class="empty-icon"><Icon name="globe" size={22} /></span>
-      <strong>内核未运行</strong>
-      <span class="muted small">启动内核后即可在这里直接切换节点。</span>
-    </div>
-  {:else if !groups.length}
+  {#if !activeGroup}
     <div class="empty-card">
       <span class="empty-icon"><Icon name="layers" size={22} /></span>
       <strong>暂无策略组</strong>
-      <span class="muted small">当前配置没有可展示的策略组，导入订阅后会自动出现。</span>
+      <span class="muted small">{store.proxyPreviewError ?? '导入订阅后可查看策略组和节点。'}</span>
     </div>
   {:else}
-    {#each visibleGroups as g (g.name)}
+    <label class="group-choice">
+      <span>策略组</span>
+      <select value={activeGroup.name} onchange={(event) => { chosenGroup = event.currentTarget.value; filter = ''; }}>
+        {#each groups as group (group.name)}
+          <option value={group.name}>{group.name === GLOBAL_GROUP ? 'GLOBAL · 通用' : group.name}</option>
+        {/each}
+      </select>
+    </label>
+    <label class="group-choice">
+      <span>节点排序</span>
+      <select aria-label="节点排序" value={store.nodeSortMode} onchange={(event) => store.setNodeSortMode(event.currentTarget.value as typeof store.nodeSortMode)}>
+        <option value="default">默认排序</option>
+        <option value="delay">延迟从低到高</option>
+        <option value="region">地区 A-Z</option>
+      </select>
+    </label>
+    {#if !kernelUp}
+      <p class="hint">{store.proxyPreview?.missing_providers ? '订阅预览 · 部分远程节点暂无本地缓存' : '订阅预览'}</p>
+    {:else if activeGroup.name === GLOBAL_GROUP && store.ruleMode !== 'global'}
+      <p class="hint">选择节点后切换为全局模式。</p>
+    {/if}
+    {#each [activeGroup] as g (g.name)}
       {@const members = groupMembers(g)}
-      {@const isOpen = isGroupOpen(g.name)}
       <section class="grp" class:focused={focusGroup === g.name} data-group={g.name}>
         <div class="grp-head">
-          <button
-            type="button"
-            class="grp-toggle"
-            aria-expanded={isOpen}
-            aria-label={`${isOpen ? '收起' : '展开'}策略组 ${g.name}`}
-            onclick={() => toggle(g.name)}
-          >
+          <div class="grp-toggle">
             <span class="g-badge" aria-hidden="true">{initialOf(g.name)}</span>
             <span class="g-text">
               <span class="g-line">
@@ -319,10 +256,10 @@
                 <span class="badge g-type">{g.entry.type ?? 'Group'}</span>
               </span>
               <span class="muted small g-now ellipsis" title={`当前：${g.entry.now ?? '—'}`}>
-                <Icon name="check" size={10} />当前：{g.entry.now ?? '—'}
+                {g.entry.now ? '当前：' + g.entry.now : (g.entry.all?.length ?? 0) + ' 个成员'}
               </span>
             </span>
-          </button>
+          </div>
           <div class="g-actions">
             <button
               type="button"
@@ -339,7 +276,7 @@
               class="round-btn"
               title={testingGroup === g.name ? '测速中…' : '整组测速'}
               aria-label={`整组测速 ${g.name}`}
-              disabled={testingGroup !== null}
+              disabled={!kernelUp || testingGroup !== null}
               onclick={() => testGroup(g.name)}
             >
               <Icon name="zap" size={14} class={testingGroup === g.name ? 'spin' : ''} />
@@ -347,7 +284,6 @@
           </div>
         </div>
 
-        {#if isOpen}
           <div class="nodes">
             {#each members as member, idx (idx)}
               {@const entry = proxies[member]}
@@ -356,10 +292,11 @@
               {@const selected = g.entry.now === member}
               {@const ms = delays[member]}
               {@const testingThis = testingNodes[member] === true}
-              <div class="node" class:selected class:flash={flash === member} data-member={member}>
+              <div class="node" class:selected class:selected-glow={kernelUp && selected && (g.name !== GLOBAL_GROUP || store.ruleMode === 'global')} class:flash={flash === member} data-member={member}>
                 <button
                   type="button"
                   class="node-pick"
+                  disabled={!kernelUp}
                   onclick={() => void pick(g.name, member)}
                   title={`${member}${selected ? '（当前）' : ''}`}
                 >
@@ -377,7 +314,7 @@
                     class="node-test {delayCls(member)}"
                     title={ms === undefined ? '单节点测速' : `${delayText(member)} · 点击重新测速`}
                     aria-label={ms === undefined ? `测速 ${member}` : `${member} 延迟 ${delayText(member)}，点击重新测速`}
-                    disabled={testingThis}
+                    disabled={!kernelUp || testingThis}
                     onclick={() => testOne(member)}
                   >
                     {#if testingThis}
@@ -396,18 +333,18 @@
               <p class="hint" style="margin:4px 0 0; grid-column: 1 / -1">该策略组没有匹配的节点。</p>
             {/each}
           </div>
-        {/if}
       </section>
-    {:else}
-      <div class="empty-card">
-        <span class="empty-icon"><Icon name="search" size={22} /></span>
-        <strong>没有匹配「{filter.trim()}」的节点</strong>
-        <span class="muted small">换个关键词，或清空筛选查看全部节点。</span>
-      </div>
     {/each}
   {/if}
 </Drawer>
 <style>
+  .group-choice {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 12px;
+  }
+
   .search-row {
     display: flex;
     align-items: center;
@@ -637,6 +574,12 @@
     border-radius: 0 3px 3px 0;
     background: var(--primary);
     z-index: 1;
+  }
+
+  .node.selected-glow {
+    border-color: var(--success, #2eaa72);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--success, #2eaa72) 65%, transparent),
+      0 0 12px color-mix(in srgb, var(--success, #2eaa72) 38%, transparent);
   }
 
   .node.flash {

@@ -21,13 +21,13 @@
     formatQuotaPercent,
     smoothTraffic,
   } from '../lib/format';
-  import { GLOBAL_GROUP, isGroupEntry, resolveOutbound } from '../lib/outbound';
+  import { orderedProxyGroups, resolveOutbound } from '../lib/outbound';
   import Icon from '../lib/Icon.svelte';
   import ProxyDrawer from '../lib/ProxyDrawer.svelte';
   import ProfileDrawer from '../lib/ProfileDrawer.svelte';
   import * as api from '../lib/ipc';
   import { DELAY_TIMEOUT_MS } from '../lib/ipc';
-  import type { RuleMode, ProxyEntry, ConnectionEntry } from '../lib/ipc';
+  import type { RuleMode, ConnectionEntry } from '../lib/ipc';
 
   const RULE_MODES: RuleMode[] = ['rule', 'global', 'direct'];
 
@@ -96,28 +96,7 @@
 
   // ---- Hero command card -----------------------------------------------
   let egress = $derived(store.egress);
-  let groups = $derived.by((): { name: string; now: string }[] => {
-    const out: { name: string; now: string }[] = [];
-    for (const [name, entry] of Object.entries(store.proxies) as [string, ProxyEntry][]) {
-      if (!isGroupEntry(entry) || name === GLOBAL_GROUP) continue;
-      out.push({ name, now: entry.now ?? '—' });
-    }
-    // GLOBAL is the exit in global mode; surface it first there (and when it
-    // is the only group in the config, so the card never reads 暂无策略组).
-    const globalEntry = store.proxies[GLOBAL_GROUP];
-    const globalMode = store.ruleMode === 'global';
-    if (isGroupEntry(globalEntry) && (globalMode || !out.length)) {
-      out.unshift({ name: GLOBAL_GROUP, now: globalEntry.now ?? '—' });
-    }
-    out.sort((a, b) => {
-      if (a.name === GLOBAL_GROUP) return -1;
-      if (b.name === GLOBAL_GROUP) return 1;
-      if (a.name === '🚀 节点选择') return -1;
-      if (b.name === '🚀 节点选择') return 1;
-      return 0;
-    });
-    return out;
-  });
+  let groups = $derived(orderedProxyGroups(store.proxyCatalog));
   /**
    * The outbound traffic actually leaves through, resolved from the proxy map
    * for the current outbound mode — never "the first group in the map": the
@@ -1172,8 +1151,8 @@
           {#if !groups.length}
             <div class="blank">
               <span class="blank-icon"><Icon name="layers" size={22} /></span>
-              <strong>{kernelRunning ? '暂无策略组数据' : '内核未运行'}</strong>
-              <span class="muted small">导入订阅并启动内核后，这里会列出可切换的策略组。</span>
+              <strong>暂无策略组</strong>
+              <span class="muted small">{store.proxyPreviewError ?? '导入订阅后可在这里查看策略组和节点。'}</span>
             </div>
           {:else}
             <div class="groups scroll">
@@ -1182,12 +1161,12 @@
                   type="button"
                   class="subcard group"
                   onclick={() => store.openDrawer({ kind: 'proxies', group: g.name })}
-                  title={`${g.name} → ${g.now}（在抽屉中切换节点）`}
+                  title={g.name}
                 >
                   <span class="ibadge square">{initialOf(g.name)}</span>
                   <span class="group-text">
                     <strong class="ellipsis">{g.name}</strong>
-                    <span class="muted small ellipsis">{g.now}</span>
+                    <span class="muted small ellipsis">{g.entry.now || (g.entry.all?.length ?? 0) + ' 个成员'}</span>
                   </span>
                 </button>
               {/each}

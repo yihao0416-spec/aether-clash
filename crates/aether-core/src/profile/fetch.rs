@@ -4,7 +4,7 @@
 
 use crate::error::{CoreError, CoreResult};
 use crate::profile::manager::{
-    parse_content_disposition_name, SubscriptionUserinfo,
+    clean_profile_name, parse_content_disposition_name, SubscriptionUserinfo,
 };
 
 /// Plain HTTP response returned by a [`HttpGetter`].
@@ -85,9 +85,18 @@ pub fn fetch_subscription(
     let userinfo = resp
         .header("subscription-userinfo")
         .and_then(SubscriptionUserinfo::parse);
-    let suggested_name = resp
-        .header("content-disposition")
-        .and_then(parse_content_disposition_name);
+    let suggested_name = resp.header("profile-title").and_then(|title| {
+        if let Some(encoded) = title.strip_prefix("base64:") {
+            String::from_utf8(crate::profile::render::try_base64_decode(encoded)?).ok()
+        } else {
+            Some(title.to_owned())
+        }
+    }).and_then(|name| clean_profile_name(&name))
+        .or_else(|| resp.header("content-disposition").and_then(parse_content_disposition_name)
+            .and_then(|name| clean_profile_name(&name)))
+        .or_else(|| url.split_once("://").and_then(|(_, rest)| rest.split('/').next())
+            .and_then(|authority| authority.rsplit('@').next())
+            .filter(|host| !host.is_empty()).map(str::to_owned));
     let etag = resp.header("etag").map(|s| s.to_string());
     Ok(FetchOutcome {
         body: resp.body,
@@ -120,6 +129,22 @@ mod tests {
                 body: self.body.clone(),
             })
         }
+    }
+
+    #[test]
+    fn subscription_title_decodes_base64_and_preserves_unicode() {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode("示例节点™");
+        let getter = MockGetter {
+            status: 200,
+            headers: vec![("profile-title".into(), format!("base64:{encoded}"))],
+            body: b"proxies: []".to_vec(),
+        };
+        let result = fetch_subscription(&getter, "https://example.com/private-token", DEFAULT_USER_AGENT).unwrap();
+        assert_eq!(result.suggested_name.as_deref(), Some("示例节点™"));
+        let getter = MockGetter { headers: vec![], ..getter };
+        let result = fetch_subscription(&getter, "https://example.com/private-token", DEFAULT_USER_AGENT).unwrap();
+        assert_eq!(result.suggested_name.as_deref(), Some("example.com"));
     }
 
     #[test]
