@@ -1,0 +1,130 @@
+name: Release Aether Clash Desktop
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version and tag
+        shell: pwsh
+        run: |
+          $rawTag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag }}".Trim()
+          } else {
+            "${{ github.ref_name }}".Trim()
+          }
+          if (-not $rawTag.StartsWith('v')) { $rawTag = "v$rawTag" }
+          $ver = $rawTag.TrimStart('v', 'V')
+          "RELEASE_TAG=$rawTag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Tag: $rawTag, Version: $ver"
+
+      - name: Sync version into manifests
+        shell: pwsh
+        run: |
+          $ver = $env:RELEASE_VERSION
+          (Get-Content 'Cargo.toml' -Raw) -replace '(?m)^version = "[^"]+"', "version = `"$ver`"" |
+            Set-Content 'Cargo.toml' -Encoding utf8 -NoNewline
+          $tauri = Get-Content 'apps/desktop/src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json
+          $tauri.version = $ver
+          $tauri | ConvertTo-Json -Depth 10 | Set-Content 'apps/desktop/src-tauri/tauri.conf.json' -Encoding utf8
+          $pkg = Get-Content 'apps/desktop/package.json' -Raw | ConvertFrom-Json
+          $pkg.version = $ver
+          $pkg | ConvertTo-Json -Depth 10 | Set-Content 'apps/desktop/package.json' -Encoding utf8
+
+      - name: Check, test, and build frontend
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run check
+          npm test
+          npm run build
+
+      - name: Run Rust unit tests
+        run: |
+          cargo test --locked -p aether-core
+          cargo test --locked -p aether-clash-desktop -- kernel::tests prefs::tests tun_config::tests workflow::tests app_update::tests
+
+      - name: Fetch pinned mihomo kernel
+        shell: pwsh
+        run: .\scripts\fetch-core.ps1 -Platform windows-x86_64
+
+      - name: Build and package release artifacts
+        shell: pwsh
+        run: .\scripts\package-release.ps1 -Tag $env:RELEASE_TAG -Repo "${{ github.repository }}" -FromTargetRelease
+
+      - name: Verify embedded frontend assets
+        shell: pwsh
+        run: |
+          $distIndex = "apps\desktop\dist\index.html"
+          $exe = "release-artifacts\AetherClash-win-x64\AetherClash.exe"
+          $html = Get-Content -LiteralPath $distIndex -Raw
+          $assets = [regex]::Matches($html, 'assets/[A-Za-z0-9._-]+\.(?:js|css)') | ForEach-Object { $_.Value } | Sort-Object -Unique
+          foreach ($asset in $assets) {
+            $fn = Split-Path -Leaf $asset
+            if (-not (Select-String -Path $exe -Pattern $fn -SimpleMatch -Quiet)) {
+              throw "Missing embedded asset in $exe: $fn"
+            }
+          }
+          Write-Host "Verified embedded assets: $($assets -join ', ')"
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $notesFile = "release-notes/$tag.md"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag `
+              release-artifacts/AetherClash-win-x64.zip `
+              release-artifacts/latest.json `
+              release-artifacts/SHA256SUMS.txt `
+              --clobber
+          } elseif (Test-Path -LiteralPath $notesFile) {
+            gh release create $tag `
+              release-artifacts/AetherClash-win-x64.zip `
+              release-artifacts/latest.json `
+              release-artifacts/SHA256SUMS.txt `
+              --title "Aether Clash $tag" `
+              --notes-file $notesFile
+          } else {
+            gh release create $tag `
+              release-artifacts/AetherClash-win-x64.zip `
+              release-artifacts/latest.json `
+              release-artifacts/SHA256SUMS.txt `
+              --title "Aether Clash $tag" `
+              --generate-notes
+          }

@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -94,20 +94,63 @@ fn free_port() -> Option<u16> {
         .and_then(|l| l.local_addr().ok().map(|a| a.port()))
 }
 
-fn port_is_free(port: u16) -> bool {
-    TcpListener::bind(("127.0.0.1", port)).is_ok()
+/// Returns `true` when `port` can be bound on both TCP and UDP on loopback.
+///
+/// mihomo's `mixed-port` listens on both TCP (HTTP/SOCKS5) and UDP (SOCKS5
+/// ASSOCIATE). On Windows with Hyper-V/WSL, ephemeral ports inside UDP
+/// exclusion ranges can succeed on TCP bind while failing on UDP bind.
+pub fn mixed_port_is_free(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let Ok(tcp) = TcpListener::bind(("127.0.0.1", port)) else {
+        return false;
+    };
+    let udp_ok = UdpSocket::bind(("127.0.0.1", port)).is_ok();
+    drop(tcp);
+    udp_ok
 }
 
-/// Pick `preferred` when it is free, otherwise a random free port.
+/// Pick a free port suitable for mihomo's `mixed-port` (free on both TCP and UDP).
+///
+/// Prefers `17890..=17990` first so it stays outside Windows' dynamic ephemeral
+/// range (`49152..65535`), where Hyper-V/WSL frequently reserve UDP exclusions.
+pub fn free_mixed_port() -> Option<u16> {
+    for port in 17890..=17990 {
+        if mixed_port_is_free(port) {
+            return Some(port);
+        }
+    }
+    for _ in 0..64 {
+        let Ok(tcp) = TcpListener::bind(("127.0.0.1", 0)) else {
+            continue;
+        };
+        let Ok(addr) = tcp.local_addr() else {
+            continue;
+        };
+        let port = addr.port();
+        if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return Some(port);
+        }
+    }
+    None
+}
+
+/// Pick `preferred` when it is free on both TCP and UDP, otherwise a free
+/// Clash-adjacent port (`7890..=7910`), otherwise [`free_mixed_port`].
 ///
 /// The mixed port is sticky (the system-proxy snapshot points at it), so
 /// callers pass the port the kernel used last; `7890` on a first start.
 pub fn pick_mixed_port(preferred: u16) -> u16 {
-    if port_is_free(preferred) {
-        preferred
-    } else {
-        free_port().unwrap_or(preferred)
+    if mixed_port_is_free(preferred) {
+        return preferred;
     }
+    for port in 7890..=7910 {
+        if port != preferred && mixed_port_is_free(port) {
+            return port;
+        }
+    }
+    free_mixed_port().unwrap_or(preferred)
 }
 
 /// Per-session controller secret from the OS CSPRNG (32 random bytes → 64 hex
@@ -525,12 +568,19 @@ impl KernelManager {
         }
     }
 
-    /// G4: TCP connect to the mixed port.
+    /// G4: TCP connect to the mixed port (with brief retry for startup latency).
     fn tcp_probe(port: u16) -> Result<(), String> {
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        TcpStream::connect_timeout(&addr, Duration::from_millis(1200))
-            .map(|_| ())
-            .map_err(|e| format!("G4 tcp connect 127.0.0.1:{port}: {e}"))
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        loop {
+            match TcpStream::connect_timeout(&addr, Duration::from_millis(600)) {
+                Ok(_) => return Ok(()),
+                Err(e) if Instant::now() >= deadline => {
+                    return Err(format!("G4 tcp connect 127.0.0.1:{port}: {e}"));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
     }
 
     /// Read a profile's `state.json` (if any) and version store.
@@ -1512,7 +1562,24 @@ mod tests {
     fn pick_mixed_port_returns_free_port() {
         let p = pick_mixed_port(7890);
         assert!(p > 0);
-        assert!(port_is_free(p));
+        assert!(mixed_port_is_free(p));
+    }
+
+    #[test]
+    fn mixed_port_is_free_rejects_udp_occupied_port() {
+        let udp = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let port = udp.local_addr().unwrap().port();
+        assert!(!mixed_port_is_free(port));
+        let picked = pick_mixed_port(port);
+        assert_ne!(picked, port);
+        assert!(mixed_port_is_free(picked));
+    }
+
+    #[test]
+    fn free_mixed_port_returns_tcp_and_udp_bindable_port() {
+        let p = free_mixed_port().expect("should find a TCP+UDP free port");
+        assert!(p > 0);
+        assert!(mixed_port_is_free(p));
     }
 
     #[test]

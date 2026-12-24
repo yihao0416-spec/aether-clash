@@ -24,7 +24,9 @@ use aether_core::profile::vpn_scan::{
 };
 use serde::Serialize;
 
-use crate::kernel::{cleanup_runtime, local_files_of, pick_mixed_port, ApplyOutcome, KernelManager};
+use crate::kernel::{
+    cleanup_runtime, free_mixed_port, local_files_of, pick_mixed_port, ApplyOutcome, KernelManager,
+};
 
 /// Outcome of an import/refresh/apply round-trip, surfaced to the UI.
 #[derive(Debug, Clone, Serialize)]
@@ -167,6 +169,56 @@ impl Workflow {
         self.write_and_apply(profile_id, content.as_bytes(), runtime_override, false)
     }
 
+    /// Refresh a single profile's subscription metadata (name, userinfo,
+    /// `updated_at`) without restarting the kernel or touching `active` /
+    /// `last_good`. Used to update inactive URL subscriptions in bulk.
+    pub fn refresh_profile_metadata(
+        &self,
+        profile_id: &str,
+        getter: &dyn HttpGetter,
+    ) -> Result<bool, String> {
+        ProfileManager::validate_id(profile_id).map_err(|e| e.to_string())?;
+        let meta = {
+            let _guard = self.lock();
+            match self.profiles.get(profile_id) {
+                Ok(Some(m)) => m,
+                Ok(None) => return Err("profile does not exist".to_string()),
+                Err(e) => return Err(format!("{e}")),
+            }
+        };
+        let Some(url) = meta.url.clone() else {
+            return Ok(false);
+        };
+        let ua = meta.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT);
+        let fetched = fetch_subscription(getter, &url, ua);
+        let _guard = self.lock();
+        match fetched {
+            Ok(fetched) => {
+                let Ok(Some(mut current)) = self.profiles.get(profile_id) else {
+                    return Ok(false);
+                };
+                if current.url != meta.url {
+                    return Ok(false);
+                }
+                current.update_suggested_name(fetched.suggested_name.as_deref());
+                if fetched.userinfo.is_some() {
+                    current.userinfo = fetched.userinfo;
+                }
+                current.updated_at = now_epoch_secs();
+                current.last_error = None;
+                self.profiles
+                    .upsert(current)
+                    .map_err(|e| format!("{e}"))?;
+                Ok(true)
+            }
+            Err(e) => {
+                let msg = format!("fetch failed: {e}");
+                let _ = self.profiles.record_error(profile_id, msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
     /// Refresh a profile from its subscription URL.
     pub fn refresh_profile(
         &self,
@@ -260,6 +312,25 @@ impl Workflow {
             Err(e) => return fail(profile_id, format!("read source.yaml: {e}")),
         };
         self.write_and_apply(profile_id, &source, None, force_restart)
+    }
+
+    /// Mark a locally discovered profile as explicitly adopted into the user's
+    /// own subscription list (`我的订阅`) without restarting or switching the
+    /// active kernel. Any `pending_version` is kept so applying/activating it
+    /// later still runs the full staging pipeline.
+    pub fn adopt_local_profile(&self, profile_id: &str) -> Result<(), String> {
+        let _guard = self.lock();
+        ProfileManager::validate_id(profile_id).map_err(|e| e.to_string())?;
+        let profile_dir = self.profiles.profile_dir(profile_id);
+        let mut link = read_local_source_link(&profile_dir)
+            .map_err(|e| format!("read local source: {e}"))?
+            .ok_or_else(|| "profile is not linked to a local file".to_string())?;
+        if link.adopted {
+            return Ok(());
+        }
+        link.mark_adopted();
+        write_local_source_link(&profile_dir, &link)
+            .map_err(|e| format!("write local source link: {e}"))
     }
 
     /// Local-source link of a profile, if it was imported from a local file.
@@ -667,7 +738,16 @@ impl Workflow {
         debug_assert_eq!(written_id, version_id);
 
         let local_files = local_files_of(&rendered.final_yaml);
-        let staging_ports = match (free_port(), free_port()) {
+        let staging_mixed = free_mixed_port();
+        let staging_ctrl = (0..16).find_map(|_| {
+            let p = free_port()?;
+            if Some(p) != staging_mixed {
+                Some(p)
+            } else {
+                None
+            }
+        });
+        let staging_ports = match (staging_mixed, staging_ctrl) {
             (Some(m), Some(c)) => StagingPorts {
                 mixed_port: m,
                 controller_port: c,
@@ -1158,6 +1238,81 @@ mod tests {
             wf.profiles.get("my-flclash").unwrap().unwrap().name,
             "我的 FlClash 配置"
         );
+    }
+
+    #[test]
+    fn adopt_local_profile_keeps_pending_version_and_survives_rescan() {
+        let (tmp, wf) = local_workflow("flclash-adopt");
+        let root = tmp.path().join("flclash-profiles");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("sample.yaml");
+        fs::write(&file, b"proxies:\n  - name: one\n    type: direct\n").unwrap();
+        let roots = [VpnProfileRoot {
+            client: "FlClash".to_string(),
+            path: root,
+        }];
+
+        let first = wf.scan_vpn_profiles_in(&roots);
+        assert_eq!(first.imported, 1);
+        let id = first.items[0].profile_id.clone();
+        assert!(!wf.local_source_for(&id).unwrap().adopted);
+        assert_eq!(wf.local_source_for(&id).unwrap().pending_version, Some(VersionId(1)));
+
+        wf.adopt_local_profile(&id).unwrap();
+        let adopted = wf.local_source_for(&id).unwrap();
+        assert!(adopted.adopted);
+        assert_eq!(adopted.pending_version, Some(VersionId(1)));
+
+        let second = wf.scan_vpn_profiles_in(&roots);
+        assert_eq!(second.unchanged, 1);
+        let after = wf.local_source_for(&id).unwrap();
+        assert!(after.adopted);
+        assert_eq!(after.pending_version, Some(VersionId(1)));
+    }
+
+    #[test]
+    fn refresh_profile_metadata_updates_inactive_url_without_activating() {
+        struct MockGetter;
+        impl HttpGetter for MockGetter {
+            fn get(
+                &self,
+                _url: &str,
+                _headers: &[(String, String)],
+                _timeout_ms: u32,
+            ) -> Result<aether_core::profile::fetch::HttpGetResponse, String> {
+                Ok(aether_core::profile::fetch::HttpGetResponse {
+                    status: 200,
+                    headers: vec![(
+                        "Subscription-Userinfo".to_string(),
+                        "upload=10; download=20; total=100; expire=1800000000".to_string(),
+                    )],
+                    body: b"proxies:\n  - name: one\n    type: direct\n".to_vec(),
+                })
+            }
+        }
+
+        let (_tmp, wf) = local_workflow("meta-refresh");
+        let mut meta = ProfileMeta::new("inactive-url", "备用订阅");
+        meta.url = Some("https://example.com/sub".to_string());
+        meta.active = false;
+        meta.updated_at = 1;
+        meta.last_error = Some("old error".to_string());
+        wf.profiles.upsert(meta).unwrap();
+
+        let updated = wf.refresh_profile_metadata("inactive-url", &MockGetter).unwrap();
+        assert!(updated);
+
+        let after = wf.profiles.get("inactive-url").unwrap().unwrap();
+        assert!(!after.active);
+        assert!(after.last_error.is_none());
+        assert!(after.updated_at > 1);
+        let ui = after.userinfo.expect("userinfo should be updated");
+        assert_eq!(ui.upload, Some(10));
+        assert_eq!(ui.download, Some(20));
+        assert_eq!(ui.total, Some(100));
+        assert_eq!(ui.expire, Some(1_800_000_000));
+        assert!(wf.store_for("inactive-url").read_state().is_err());
+        assert!(wf.store_for("inactive-url").list_versions().unwrap().is_empty());
     }
 
     #[test]

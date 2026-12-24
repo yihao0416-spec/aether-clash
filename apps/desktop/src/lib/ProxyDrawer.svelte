@@ -1,12 +1,15 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import * as api from './ipc';
   import { DELAY_TIMEOUT_MS } from './ipc';
   import { store } from './store.svelte';
   import { delayClass, initialOf } from './format';
   import { GLOBAL_GROUP, SPECIAL_TYPES, isGroupEntry, orderedProxyGroups, selectedProxyMember, sortProxyMembers } from './outbound';
   import Icon from './Icon.svelte';
+  import Flag from './Flag.svelte';
   import Drawer from './Drawer.svelte';
+  import Select from './Select.svelte';
+  import { detectCountryCode, stripFlagEmoji } from './flags';
   import type { ProxyEntry } from './ipc';
 
   interface Props {
@@ -22,9 +25,10 @@
     store.status?.kernel_state === 'running' || store.status?.kernel_state === 'verifying',
   );
 
-  let delays = $state<Record<string, number>>({});
+  let delays = $derived(store.proxyDelays);
   let testingNodes = $state<Record<string, boolean>>({});
-  let testingGroup = $state<string | null>(null);
+  let refreshing = $state(false);
+  let locating = $state(false);
   let chosenGroup = $state<string | null>(null);
   let flash = $state<string | null>(null);
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
@@ -41,6 +45,18 @@
   }
 
   let groups = $derived(orderedProxyGroups(proxies));
+  let groupOptions = $derived(
+    groups.map((group) => ({
+      value: group.name,
+      label: group.name === GLOBAL_GROUP ? 'GLOBAL · 通用' : group.name,
+      meta: `${group.entry.all?.length ?? 0} 项`,
+    })),
+  );
+  const SORT_OPTIONS = [
+    { value: 'default', label: '默认排序' },
+    { value: 'delay', label: '延迟优先' },
+    { value: 'region', label: '地区 A-Z' },
+  ];
   let activeGroup = $derived(groups.find((group) => group.name === (chosenGroup ?? focusGroup))
     ?? groups[0]);
 
@@ -114,37 +130,48 @@
     if (!result.map) void store.refreshProxies();
   }
 
+  $effect(() => {
+    const up = kernelUp;
+    const sortMode = store.nodeSortMode;
+    const groupName = activeGroup?.name;
+    if (!up || sortMode !== 'delay' || !groupName) return;
+    untrack(() => store.ensureGroupDelaysForSort(groupName));
+  });
+
+  async function refreshList(): Promise<void> {
+    if (refreshing) return;
+    refreshing = true;
+    const minSpin = new Promise((resolve) => setTimeout(resolve, 580));
+    try {
+      await Promise.all([store.refreshProxies(), minSpin]);
+    } finally {
+      refreshing = false;
+    }
+  }
+
   async function testOne(name: string): Promise<void> {
     if (testingNodes[name]) return;
     setNodeTesting(name, true);
     try {
       const ms = await api.proxyDelay(name, TEST_URL, DELAY_TIMEOUT_MS);
-      delays = { ...delays, [name]: ms };
+      store.setProxyDelay(name, ms);
     } catch {
-      delays = { ...delays, [name]: -1 };
+      store.setProxyDelay(name, -1);
     } finally {
       setNodeTesting(name, false);
     }
   }
 
   async function testGroup(group: string): Promise<void> {
-    if (testingGroup !== null) return;
-    testingGroup = group;
-    try {
-      const map = await api.groupDelay(group, TEST_URL, DELAY_TIMEOUT_MS);
-      delays = { ...delays, ...map };
-      store.notify('ok', `已测速 ${group}（${Object.keys(map).length} 个节点）`);
-    } catch (e) {
-      store.notify('err', `整组测速失败：${e instanceof Error ? e.message : String(e)}`);
-    } finally {
-      testingGroup = null;
-    }
+    await store.testProxyGroup(group);
   }
 
   /** Open the group, scroll its selected node into view and flash it. */
   async function locate(g: GroupView): Promise<void> {
     const current = g.entry.now;
     if (!current) return;
+    locating = true;
+    setTimeout(() => (locating = false), 360);
     // A filter that hides the current node must not make 定位 silently do
     // nothing: drop the conflicting query, then reveal and flash the node.
     if (hasFilter && !current.toLowerCase().includes(query)) filter = '';
@@ -176,6 +203,7 @@
 <Drawer
   title="代理"
   subtitle={groups.length ? `${groups.length} 组 · ${nodeCount} 节点` : '策略组与节点'}
+  scrollable={false}
   {onclose}
 >
   {#snippet actions()}
@@ -193,9 +221,9 @@
       type="button"
       title="刷新节点列表"
       aria-label="刷新节点列表"
-      onclick={() => void store.refreshProxies()}
+      onclick={() => void refreshList()}
     >
-      <Icon name="refresh" size={15} />
+      <Icon name="refresh" size={15} class={refreshing ? 'spin' : ''} />
     </button>
   {/snippet}
 
@@ -223,22 +251,29 @@
       <span class="muted small">{store.proxyPreviewError ?? '导入订阅后可查看策略组和节点。'}</span>
     </div>
   {:else}
-    <label class="group-choice">
-      <span>策略组</span>
-      <select value={activeGroup.name} onchange={(event) => { chosenGroup = event.currentTarget.value; filter = ''; }}>
-        {#each groups as group (group.name)}
-          <option value={group.name}>{group.name === GLOBAL_GROUP ? 'GLOBAL · 通用' : group.name}</option>
-        {/each}
-      </select>
-    </label>
-    <label class="group-choice">
-      <span>节点排序</span>
-      <select aria-label="节点排序" value={store.nodeSortMode} onchange={(event) => store.setNodeSortMode(event.currentTarget.value as typeof store.nodeSortMode)}>
-        <option value="default">默认排序</option>
-        <option value="delay">延迟从低到高</option>
-        <option value="region">地区 A-Z</option>
-      </select>
-    </label>
+    <div class="controls-bar">
+      <div class="control-field">
+        <span class="control-label">策略组</span>
+        <Select
+          ariaLabel="选择策略组"
+          value={activeGroup.name}
+          options={groupOptions}
+          onchange={(next) => {
+            chosenGroup = next;
+            filter = '';
+          }}
+        />
+      </div>
+      <div class="control-field">
+        <span class="control-label">节点排序</span>
+        <Select
+          ariaLabel="节点排序"
+          value={store.nodeSortMode}
+          options={SORT_OPTIONS}
+          onchange={(next) => store.setNodeSortMode(next as typeof store.nodeSortMode)}
+        />
+      </div>
+    </div>
     {#if !kernelUp}
       <p class="hint">{store.proxyPreview?.missing_providers ? '订阅预览 · 部分远程节点暂无本地缓存' : '订阅预览'}</p>
     {:else if activeGroup.name === GLOBAL_GROUP && store.ruleMode !== 'global'}
@@ -256,7 +291,13 @@
                 <span class="badge g-type">{g.entry.type ?? 'Group'}</span>
               </span>
               <span class="muted small g-now ellipsis" title={`当前：${g.entry.now ?? '—'}`}>
-                {g.entry.now ? '当前：' + g.entry.now : (g.entry.all?.length ?? 0) + ' 个成员'}
+                {#if g.entry.now}
+                  {@const nowCode = detectCountryCode(g.entry.now)}
+                  {#if nowCode}<Flag code={nowCode} size={13} shape="rect" />{/if}
+                  <span class="ellipsis">当前：{stripFlagEmoji(g.entry.now)}</span>
+                {:else}
+                  {(g.entry.all?.length ?? 0) + ' 个成员'}
+                {/if}
               </span>
             </span>
           </div>
@@ -269,17 +310,17 @@
               disabled={!g.entry.now}
               onclick={() => locate(g)}
             >
-              <Icon name="target" size={15} />
+              <Icon name="target" size={15} class={locating ? 'pop-once' : ''} />
             </button>
             <button
               type="button"
               class="round-btn"
-              title={testingGroup === g.name ? '测速中…' : '整组测速'}
+              title={store.testingProxyGroups[g.name] ? '测速中…' : '整组测速'}
               aria-label={`整组测速 ${g.name}`}
-              disabled={!kernelUp || testingGroup !== null}
+              disabled={!kernelUp || !!store.testingProxyGroups[g.name]}
               onclick={() => testGroup(g.name)}
             >
-              <Icon name="zap" size={14} class={testingGroup === g.name ? 'spin' : ''} />
+              <Icon name="zap" size={14} class={store.testingProxyGroups[g.name] ? 'spin' : ''} />
             </button>
           </div>
         </div>
@@ -301,33 +342,47 @@
                   title={`${member}${selected ? '（当前）' : ''}`}
                 >
                   <span class="node-top">
-                    <span class="node-name">{member}</span>
+                    <span class="node-name">
+                      {#if !isSpecial && !isGroup}
+                        {@const flagCode = detectCountryCode(member)}
+                        {#if flagCode}<Flag code={flagCode} size={15} shape="rect" class="node-flag" />{/if}
+                      {/if}
+                      {!isSpecial && !isGroup ? stripFlagEmoji(member) : member}
+                    </span>
                     {#if selected}<span class="tick"><Icon name="check" size={12} /></span>{/if}
                   </span>
-                  <span class="node-meta">
-                    <span class="node-proto">{protoText(entry?.type)}</span>
-                  </span>
                 </button>
-                {#if !isSpecial && !isGroup}
+                <div class="node-foot">
                   <button
                     type="button"
-                    class="node-test {delayCls(member)}"
-                    title={ms === undefined ? '单节点测速' : `${delayText(member)} · 点击重新测速`}
-                    aria-label={ms === undefined ? `测速 ${member}` : `${member} 延迟 ${delayText(member)}，点击重新测速`}
-                    disabled={!kernelUp || testingThis}
-                    onclick={() => testOne(member)}
+                    class="node-proto-btn"
+                    disabled={!kernelUp}
+                    onclick={() => void pick(g.name, member)}
+                    title={`${member}${selected ? '（当前）' : ''}`}
                   >
-                    {#if testingThis}
-                      <Icon name="refresh" size={12} class="spin" />
-                    {:else if ms === undefined}
-                      <Icon name="zap" size={13} />
-                    {:else}
-                      <span class="num">{delayText(member)}</span>
-                    {/if}
+                    <span class="node-proto">{protoText(entry?.type)}</span>
                   </button>
-                {:else}
-                  <span class="node-kind">{isGroup ? '策略组' : (entry?.type ?? '')}</span>
-                {/if}
+                  {#if !isSpecial && !isGroup}
+                    <button
+                      type="button"
+                      class="node-test {delayCls(member)}"
+                      title={ms === undefined ? '单节点测速' : `${delayText(member)} · 点击重新测速`}
+                      aria-label={ms === undefined ? `测速 ${member}` : `${member} 延迟 ${delayText(member)}，点击重新测速`}
+                      disabled={!kernelUp || testingThis}
+                      onclick={() => testOne(member)}
+                    >
+                      {#if testingThis}
+                        <Icon name="refresh" size={12} class="spin" />
+                      {:else if ms === undefined}
+                        <Icon name="zap" size={13} />
+                      {:else}
+                        <span class="num">{delayText(member)}</span>
+                      {/if}
+                    </button>
+                  {:else if isGroup}
+                    <span class="node-kind">策略组</span>
+                  {/if}
+                </div>
               </div>
             {:else}
               <p class="hint" style="margin:4px 0 0; grid-column: 1 / -1">该策略组没有匹配的节点。</p>
@@ -338,11 +393,25 @@
   {/if}
 </Drawer>
 <style>
-  .group-choice {
+  .controls-bar {
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
-    align-items: center;
-    gap: 12px;
+    grid-template-columns: minmax(0, 1fr) 138px;
+    gap: 10px;
+    flex: none;
+  }
+
+  .control-field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .control-label {
+    font-size: calc(11px * var(--ui-scale));
+    font-weight: 500;
+    color: var(--muted);
+    padding-left: 2px;
   }
 
   .search-row {
@@ -420,10 +489,15 @@
 
   /* ---- group card inside the drawer ---- */
   .grp {
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
     background: var(--card-2);
     border: 1px solid var(--line);
     border-radius: var(--radius-card);
-    padding: 8px;
+    padding: 10px;
     transition: border-color 0.18s ease, box-shadow 0.18s ease;
   }
 
@@ -433,15 +507,12 @@
   }
 
   .grp-head {
+    flex: none;
     display: flex;
     align-items: center;
-    gap: 4px;
-    border-radius: var(--radius-inner);
-    transition: background 0.14s ease;
-  }
-
-  .grp-head:hover {
-    background: var(--card-hover);
+    gap: 6px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--line);
   }
 
   .grp-toggle {
@@ -451,18 +522,9 @@
     align-items: center;
     justify-content: flex-start;
     gap: 10px;
-    padding: 4px 4px 4px 2px;
-    border: none;
-    border-radius: var(--radius-inner);
-    background: transparent;
+    padding: 2px 4px 2px 0;
     color: var(--text);
     text-align: left;
-    white-space: normal;
-    cursor: pointer;
-  }
-
-  .grp-toggle:hover:not(:disabled) {
-    background: transparent;
   }
 
   .g-badge {
@@ -534,19 +596,26 @@
 
   /* ---- 2-column node cards (p6) ---- */
   .nodes {
+    flex: 1;
+    min-height: 0;
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-rows: max-content;
     gap: 7px;
-    margin-top: 8px;
+    align-content: start;
+    margin-top: 10px;
     padding: 1px 2px 2px 1px;
-    max-height: min(52vh, 520px);
-    overflow-y: auto;
+    overflow-y: scroll;
+    scrollbar-gutter: stable;
+    overscroll-behavior: contain;
   }
 
   .node {
     position: relative;
     display: flex;
+    flex-direction: column;
     min-width: 0;
+    min-height: 68px;
     background: var(--card);
     border: var(--border-width) solid var(--border-color);
     border-radius: var(--radius-inner);
@@ -577,9 +646,8 @@
   }
 
   .node.selected-glow {
-    border-color: var(--success, #2eaa72);
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--success, #2eaa72) 65%, transparent),
-      0 0 12px color-mix(in srgb, var(--success, #2eaa72) 38%, transparent);
+    border-color: var(--primary);
+    box-shadow: 0 0 0 1px var(--primary-ring);
   }
 
   .node.flash {
@@ -603,9 +671,8 @@
     display: flex;
     flex-direction: column;
     align-items: stretch;
-    justify-content: space-between;
-    gap: 9px;
-    padding: 10px 11px 9px;
+    justify-content: flex-start;
+    padding: 9px 11px 4px;
     border: none;
     border-radius: 0;
     background: transparent;
@@ -646,6 +713,11 @@
     word-break: break-word;
   }
 
+  .node-name :global(.node-flag) {
+    margin-right: 5px;
+    vertical-align: -1.5px;
+  }
+
   .node.selected .node-name {
     color: var(--text-strong);
     font-weight: 600;
@@ -658,13 +730,33 @@
     margin-top: 2px;
   }
 
-  .node-meta {
+  .node-foot {
+    flex: none;
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 6px;
+    padding: 0 6px 6px 11px;
+    min-height: 26px;
     min-width: 0;
-    padding-right: 46px;
-    min-height: 20px;
+  }
+
+  .node-proto-btn {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    padding: 2px 0;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .node-proto-btn:hover:not(:disabled) {
+    background: transparent;
   }
 
   .node-proto {
@@ -678,11 +770,9 @@
   }
 
   .node-test {
-    position: absolute;
-    right: 5px;
-    bottom: 5px;
-    height: 24px;
-    min-width: 26px;
+    flex: none;
+    height: 22px;
+    min-width: 24px;
     padding: 0 5px;
     display: inline-flex;
     align-items: center;
@@ -696,7 +786,6 @@
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
     cursor: pointer;
-    z-index: 1;
   }
 
   .node-test:hover:not(:disabled) {
@@ -722,9 +811,8 @@
   .node-test.delay-bad { color: var(--bad); }
 
   .node-kind {
-    position: absolute;
-    right: 9px;
-    bottom: 8px;
+    flex: none;
+    padding-right: 4px;
     font-size: calc(10.5px * var(--ui-scale));
     color: var(--faint);
     white-space: nowrap;

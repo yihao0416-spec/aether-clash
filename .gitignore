@@ -18,6 +18,7 @@ dist/
 
 # Portable publish output (contains compiled binaries and local runtime/profile data)
 /publish/
+/release-artifacts/
 
 # Local runtime scratch
 .runtime/

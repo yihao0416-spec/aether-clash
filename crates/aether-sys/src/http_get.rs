@@ -155,6 +155,20 @@ mod imp {
         max_body: usize,
         proxy: Option<&str>,
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        http_get_streaming_via(url, headers, timeout_ms, max_body, proxy, None)
+    }
+
+    /// Streaming variant of [`http_get_capped_via`]: invokes
+    /// `on_progress(downloaded_bytes, total_bytes)` after each read chunk.
+    /// Returning `false` cancels the download cleanly.
+    pub fn http_get_streaming_via(
+        url: &str,
+        headers: &[(String, String)],
+        timeout_ms: u32,
+        max_body: usize,
+        proxy: Option<&str>,
+        mut on_progress: Option<&mut dyn FnMut(u64, u64) -> bool>,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
         let (secure, host, port, path) = split_url(url)?;
         let agent = wide("AetherClash/0.1");
         let session = match proxy {
@@ -325,6 +339,20 @@ mod imp {
                     }
                 }
             }
+            let total_bytes: u64 = headers_out
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            if let Some(cb) = on_progress.as_deref_mut() {
+                if !cb(0, total_bytes) {
+                    unsafe {
+                        WinHttpCloseHandle(request);
+                        WinHttpCloseHandle(connect);
+                    }
+                    return Err("download cancelled".to_string());
+                }
+            }
             // Body. Read errors and the size cap are hard errors: a truncated
             // subscription must never be reported as a successful download.
             let body_cap = max_body;
@@ -361,6 +389,15 @@ mod imp {
                     ));
                 }
                 body.extend_from_slice(&chunk[..read as usize]);
+                if let Some(cb) = on_progress.as_deref_mut() {
+                    if !cb(body.len() as u64, total_bytes) {
+                        unsafe {
+                            WinHttpCloseHandle(request);
+                            WinHttpCloseHandle(connect);
+                        }
+                        return Err("download cancelled".to_string());
+                    }
+                }
             }
             unsafe {
                 WinHttpCloseHandle(request);
@@ -412,6 +449,20 @@ impl WinHttpGet {
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
         imp::http_get_capped_via(url, headers, timeout_ms, max_body, proxy)
     }
+
+    /// Streaming download with chunk-level progress callback. Returning `false`
+    /// from `on_progress` cancels the download.
+    pub fn get_raw_with_progress(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout_ms: u32,
+        max_body: usize,
+        proxy: Option<&str>,
+        on_progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        imp::http_get_streaming_via(url, headers, timeout_ms, max_body, proxy, Some(on_progress))
+    }
 }
 
 #[cfg(not(windows))]
@@ -442,6 +493,18 @@ impl WinHttpGet {
         _timeout_ms: u32,
         _max_body: usize,
         _proxy: Option<&str>,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        Err(SysError::Unsupported("HTTP getter (WinHTTP)").to_string())
+    }
+
+    pub fn get_raw_with_progress(
+        &self,
+        _url: &str,
+        _headers: &[(String, String)],
+        _timeout_ms: u32,
+        _max_body: usize,
+        _proxy: Option<&str>,
+        _on_progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
         Err(SysError::Unsupported("HTTP getter (WinHTTP)").to_string())
     }

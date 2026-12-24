@@ -59,6 +59,7 @@
   let diag = $state<string | null>(null);
   let diagStats = $state<Record<string, number> | null>(null);
   let copied = $state(false);
+  let resettingProxy = $state(false);
 
   // Kernel management
   let kernelInfo = $state<KernelVersionInfo | null>(null);
@@ -122,6 +123,17 @@
     if (!ok) (ev.currentTarget as HTMLInputElement).checked = !next;
   }
 
+  async function toggleAutoCheckUpdates(ev: Event): Promise<void> {
+    const next = (ev.currentTarget as HTMLInputElement).checked;
+    const ok = await store.setPrefs({ autoCheckUpdates: next });
+    if (!ok) {
+      (ev.currentTarget as HTMLInputElement).checked = !next;
+      return;
+    }
+    if (next) store.startAutoUpdateLoop();
+    else store.stopAutoUpdateLoop();
+  }
+
   /** What the ✕ / Alt+F4 do: ask every time, go to the tray, or quit. */
   async function setCloseAction(action: CloseAction): Promise<void> {
     if (prefs?.close_action === action) return;
@@ -154,6 +166,8 @@
   }
 
   async function resetProxy(): Promise<void> {
+    resettingProxy = true;
+    setTimeout(() => (resettingProxy = false), 580);
     const res = await store.run('复位系统代理', () => api.resetProxy(false));
     if (res !== null) store.notify('ok', res);
     await store.refreshStatus();
@@ -247,43 +261,81 @@
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 
-  // ---- collapsible categories (accordion) --------------------------------
-  // The two everyday groups start open; the long appearance / diagnostics /
-  // about bodies stay folded so all five categories fit on one screen.
+  // ---- collapsible category cards (accordion, persisted) -----------------
+  // All five categories start collapsed by default and remember the user's
+  // expand/collapse state across tab switches and restarts.
   type SectionId = 'appearance' | 'kernel' | 'startup' | 'diagnostics' | 'about';
-  let openSections = $state<Record<SectionId, boolean>>({
+  const SECTIONS_KEY = 'aether-clash-settings-sections';
+  const DEFAULT_SECTIONS: Record<SectionId, boolean> = {
     appearance: false,
-    kernel: true,
-    startup: true,
+    kernel: false,
+    startup: false,
     diagnostics: false,
     about: false,
-  });
+  };
+
+  function loadOpenSections(): Record<SectionId, boolean> {
+    try {
+      const raw = localStorage.getItem(SECTIONS_KEY);
+      if (!raw) return { ...DEFAULT_SECTIONS };
+      const parsed = JSON.parse(raw) as Partial<Record<SectionId, unknown>>;
+      return {
+        appearance: parsed.appearance === true,
+        kernel: parsed.kernel === true,
+        startup: parsed.startup === true,
+        diagnostics: parsed.diagnostics === true,
+        about: parsed.about === true,
+      };
+    } catch {
+      return { ...DEFAULT_SECTIONS };
+    }
+  }
+
+  function saveOpenSections(next: Record<SectionId, boolean>): void {
+    try {
+      localStorage.setItem(SECTIONS_KEY, JSON.stringify(next));
+    } catch {
+      /* storage unavailable */
+    }
+  }
+
+  let openSections = $state<Record<SectionId, boolean>>(loadOpenSections());
   let openCount = $derived(
     (Object.values(openSections) as boolean[]).filter(Boolean).length,
   );
   let allOpen = $derived(openCount === 5);
 
   function toggleSection(id: SectionId): void {
-    openSections = { ...openSections, [id]: !openSections[id] };
+    const next = { ...openSections, [id]: !openSections[id] };
+    openSections = next;
+    saveOpenSections(next);
   }
 
   function toggleAll(): void {
-    const next = !allOpen;
-    openSections = {
-      appearance: next,
-      kernel: next,
-      startup: next,
-      diagnostics: next,
-      about: next,
+    const expand = !allOpen;
+    const next: Record<SectionId, boolean> = {
+      appearance: expand,
+      kernel: expand,
+      startup: expand,
+      diagnostics: expand,
+      about: expand,
     };
+    openSections = next;
+    saveOpenSections(next);
   }
 
   // One-line summaries shown while a category is folded.
   let themeName = $derived(THEME_PRESETS.find((p) => p.seed === theme.seed)?.name ?? '自定义');
+  let modeLabelText = $derived(
+    theme.mode === 'auto'
+      ? `跟随系统（${theme.resolved === 'dark' ? '深色' : '浅色'}）`
+      : theme.mode === 'dark'
+        ? '深色'
+        : '浅色',
+  );
   let appearanceSummary = $derived(
     [
-      THEME_MODES.find((m) => m.id === theme.mode)?.label ?? theme.mode,
-      theme.resolved === 'dark' ? '深色' : '浅色',
+      modeLabelText,
       themeName,
       BORDERS.find((b) => b.id === theme.borderStyle)?.label ?? theme.borderStyle,
     ].join(' · '),
@@ -305,7 +357,12 @@
         ? '脱敏诊断包 · TUN 服务已安装'
         : '脱敏诊断包 · 字段级自检',
   );
-  let aboutSummary = $derived(`v${store.info?.version ?? '—'} · GPL-3.0`);
+  let appUpd = $derived(store.appUpdate);
+  let aboutSummary = $derived(
+    appUpd && store.hasAppUpdate()
+      ? `v${store.info?.version ?? '—'} · 发现新版本 v${appUpd.latestVersion}`
+      : `v${store.info?.version ?? '—'} · GPL-3.0`,
+  );
 
   onMount(() => {
     void loadAutostart();
@@ -541,7 +598,7 @@
 
           <div class="row wrap" style="margin-top:12px">
             <button type="button" onclick={checkKernelUpdate} disabled={checkingUpdate || updating}>
-              <Icon name="refresh" size={14} />{checkingUpdate ? '检查中…' : '检查更新'}
+              <Icon name="refresh" size={14} class={checkingUpdate ? 'spin' : ''} />{checkingUpdate ? '检查中…' : '检查更新'}
             </button>
             {#if updateInfo?.has_update}
               <button type="button" class="primary" onclick={applyKernelUpdate} disabled={updating || checkingUpdate}>
@@ -673,6 +730,24 @@
 
           <div class="setting-row">
             <div>
+              <strong>自动检查应用更新</strong>
+              <p class="hint" style="margin:2px 0 0">
+                启动时与每小时后台检查 GitHub Releases，有新版本时弹窗提醒
+              </p>
+            </div>
+            <label class="switch">
+              <input
+                type="checkbox"
+                checked={prefs?.auto_check_updates ?? true}
+                onchange={toggleAutoCheckUpdates}
+                aria-label="自动检查应用更新"
+              />
+              <span class="track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div>
               <strong>桌面悬浮球</strong>
               <p class="hint" style="margin:2px 0 0">
                 桌面上常驻一颗正圆悬浮球，实时显示延迟与下载速度，点击即可换节点（关闭主窗口后依然保留）
@@ -697,7 +772,7 @@
               </p>
             </div>
             <button type="button" onclick={resetProxy} disabled={!!store.busy}>
-              <Icon name="reset" size={14} />复位
+              <Icon name="reset" size={14} class={resettingProxy ? 'spin-once' : ''} />复位
             </button>
           </div>
         </div>
@@ -726,7 +801,7 @@
               <Icon name="clipboard" size={14} />导出脱敏诊断包
             </button>
             <button type="button" onclick={copyDiag} disabled={!diag}>
-              <Icon name={copied ? 'check' : 'copy'} size={14} />{copied ? '已复制' : '复制'}
+              <Icon name={copied ? 'check' : 'copy'} size={14} class={copied ? 'pop-once' : ''} />{copied ? '已复制' : '复制'}
             </button>
           </div>
 
@@ -805,6 +880,85 @@
               </p>
             </div>
           </div>
+
+          <div class="app-update-box">
+            <div class="row wrap">
+              <div class="app-upd-meta">
+                <strong>
+                  {#if appUpd?.status === 'checking'}
+                    正在检查 GitHub Releases…
+                  {:else if appUpd?.status === 'available'}
+                    发现新版本 v{appUpd.latestVersion}（当前 v{appUpd.currentVersion}）
+                  {:else if appUpd?.status === 'downloading'}
+                    正在下载 v{appUpd.latestVersion}（{appUpd.percent}%）
+                  {:else if appUpd?.status === 'ready'}
+                    新版本 v{appUpd.latestVersion} 已校验就绪
+                  {:else if appUpd?.status === 'up_to_date'}
+                    已是最新版本（v{appUpd.currentVersion}）
+                  {:else if appUpd?.status === 'error'}
+                    更新检查或下载失败
+                  {:else}
+                    应用版本 v{store.info?.version ?? '—'}
+                  {/if}
+                </strong>
+                <span class="muted small">
+                  {appUpd?.message || '检查 GitHub Releases 并在应用内下载、校验与重启更新'}
+                </span>
+              </div>
+              <span class="spacer"></span>
+              <button
+                type="button"
+                class="sm"
+                disabled={appUpd?.status === 'checking' || appUpd?.status === 'downloading' || appUpd?.status === 'applying'}
+                onclick={() => void store.checkAppUpdates()}
+              >
+                <Icon name="refresh" size={13} class={appUpd?.status === 'checking' ? 'spin' : ''} />
+                {appUpd?.status === 'checking' ? '检查中…' : '检查更新'}
+              </button>
+              {#if appUpd?.status === 'available' || (appUpd?.status === 'error' && appUpd.downloadUrl)}
+                <button
+                  type="button"
+                  class="primary sm"
+                  disabled={!appUpd.canAutoUpdate}
+                  onclick={() => {
+                    store.updateModalOpen = true;
+                    void store.startAppUpdateDownload();
+                  }}
+                >
+                  <Icon name="download" size={13} />立即更新
+                </button>
+              {:else if appUpd?.status === 'ready'}
+                <button
+                  type="button"
+                  class="primary sm"
+                  disabled={!appUpd.canAutoUpdate}
+                  onclick={() => {
+                    store.updateModalOpen = true;
+                    void store.applyAppUpdate();
+                  }}
+                >
+                  <Icon name="check" size={13} />安装并重启
+                </button>
+              {/if}
+              {#if appUpd?.releaseUrl}
+                <button
+                  type="button"
+                  class="ghost sm"
+                  onclick={() => void api.openExternalUrl(appUpd.releaseUrl)}
+                >
+                  <Icon name="link" size={12} />Release
+                </button>
+              {/if}
+            </div>
+            {#if appUpd?.status === 'downloading' || appUpd?.status === 'ready'}
+              <div class="upd-bar">
+                <div class="upd-bar-fill" class:ready={appUpd.status === 'ready'} style={`width:${appUpd.percent}%`}></div>
+              </div>
+            {/if}
+            {#if store.hasAppUpdate() && appUpd?.canAutoUpdate === false && appUpd.autoUpdateBlockedReason}
+              <p class="hint" style="margin:6px 0 0; color: var(--warn)">{appUpd.autoUpdateBlockedReason}</p>
+            {/if}
+          </div>
         </div>
       </div>
     </div>
@@ -815,6 +969,11 @@
   .acc {
     padding: 0;
     overflow: hidden;
+    transition: border-color 0.2s var(--ease-spring), box-shadow 0.2s var(--ease-spring);
+  }
+
+  .acc.open {
+    border-color: var(--primary-ring);
   }
 
   .acc-head {
@@ -895,7 +1054,7 @@
   }
 
   .acc-content {
-    padding: 2px 16px 14px;
+    padding: 14px 16px 16px;
     border-top: 1px solid var(--line);
   }
 
@@ -905,7 +1064,7 @@
     gap: 7px 12px;
     font-size: calc(12.5px * var(--ui-scale));
     align-items: baseline;
-    padding-top: 6px;
+    padding-top: 0;
   }
 
   .setting-row {
@@ -919,7 +1078,7 @@
 
   .setting-row:first-of-type {
     border-top: none;
-    padding-top: 8px;
+    padding-top: 0;
   }
 
   .setting-row > div:first-child {
@@ -1023,6 +1182,7 @@
     margin-top: 12px;
     padding: 12px 14px;
     border-radius: var(--radius-inner);
+    border: 1px solid var(--line);
     background: var(--card-2);
   }
 
@@ -1030,6 +1190,7 @@
     margin: 8px 0 0;
     max-height: 160px;
     overflow-y: auto;
+    scrollbar-gutter: stable;
     font-size: calc(11.5px * var(--ui-scale));
     line-height: 1.55;
     white-space: pre-wrap;
@@ -1055,7 +1216,7 @@
     display: flex;
     gap: 14px;
     align-items: flex-start;
-    padding-top: 8px;
+    padding-top: 0;
   }
 
   .about-icon {
@@ -1067,9 +1228,68 @@
     min-width: 0;
   }
 
+  .app-update-box {
+    margin-top: 14px;
+    padding: 12px 14px;
+    border-radius: var(--radius-inner);
+    border: 1px solid var(--line);
+    background: var(--card-2);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .app-upd-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .app-upd-meta strong {
+    font-size: calc(12.5px * var(--ui-scale));
+    color: var(--text-strong);
+  }
+
+  .upd-bar {
+    height: 5px;
+    border-radius: 999px;
+    background: var(--card);
+    overflow: hidden;
+  }
+
+  .upd-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--primary);
+    transition: width 0.25s var(--ease-spring);
+  }
+
+  .upd-bar-fill.ready {
+    background: var(--ok);
+  }
+
   @media (max-width: 900px) {
     .acc-summary {
       display: none;
+    }
+  }
+
+  @media (max-width: 760px) {
+    .setting-row {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 10px;
+    }
+
+    .setting-row .seg {
+      flex: none;
+      max-width: none;
+      width: 100%;
+    }
+
+    .swatches {
+      justify-content: flex-start;
     }
   }
 </style>

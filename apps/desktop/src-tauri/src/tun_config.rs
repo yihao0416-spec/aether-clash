@@ -131,6 +131,22 @@ pub fn prepare_tun_config_from_final(
         map.insert(Yaml::String("dns".into()), Yaml::Mapping(dns));
     }
 
+    // Heal any stale mixed-port that is now occupied or inside a Windows UDP
+    // exclusion range (keeps existing free ports such as 7891 untouched).
+    if let Some(p) = map
+        .get(&Yaml::String("mixed-port".into()))
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u16::try_from(v).ok())
+    {
+        let healed = crate::kernel::pick_mixed_port(p);
+        if healed != p {
+            map.insert(
+                Yaml::String("mixed-port".into()),
+                Yaml::Number(u64::from(healed).into()),
+            );
+        }
+    }
+
     // Own controller endpoint for the helper-owned kernel.
     let controller_port = std::net::TcpListener::bind(("127.0.0.1", 0))
         .ok()

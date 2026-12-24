@@ -18,6 +18,7 @@ compile_error!(
     "Release builds must enable the `custom-protocol` feature so frontend assets from `dist/` are embedded instead of loading `devUrl` (http://localhost:5173)."
 );
 
+pub mod app_update;
 pub mod commands;
 pub mod kernel;
 pub mod kernel_update;
@@ -30,7 +31,7 @@ pub mod traffic_stats;
 pub mod tun_config;
 pub mod workflow;
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aether_core::state::{KernelMachine, KernelState, ModeMachine, ProxyMode};
@@ -38,7 +39,7 @@ use aether_sys::{SystemProxyController, TunController};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
-    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, RunEvent, WebviewUrl,
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, RunEvent, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder, Wry,
 };
 
@@ -58,7 +59,7 @@ const FLOATING_WINDOW_LABEL: &str = "floating";
 /// 68 px transparent window (4 px on every side lets the soft shadow breathe).
 const FLOATING_COLLAPSED: (f64, f64) = (68.0, 68.0);
 /// Logical size of the expanded floating panel (opens beside the sphere).
-const FLOATING_EXPANDED: (f64, f64) = (300.0, 410.0);
+const FLOATING_EXPANDED: (f64, f64) = (318.0, 436.0);
 /// Emitted to the floating window whenever the backend resizes it between the
 /// ball and the panel (focus loss collapses the panel on its own).
 const FLOATING_EXPANDED_EVENT: &str = "aether://floating-expanded";
@@ -99,6 +100,14 @@ pub struct AppState {
     pub prefs: Mutex<prefs::AppPrefs>,
     /// Long-lived traffic statistics (`<data_root>/traffic_stats.json`).
     pub stats: Arc<traffic_stats::TrafficStats>,
+    /// In-app self-updater checking GitHub Releases (`AetherClash-win-x64.zip`).
+    pub app_updater: Arc<app_update::AppUpdater>,
+    /// Latest moved/resized main window bounds waiting for debounced persistence.
+    pending_main_bounds: Mutex<Option<prefs::WindowBounds>>,
+    bounds_seq: AtomicU64,
+    bounds_flushing: AtomicBool,
+    /// `false` until the main window has restored its saved bounds and been shown.
+    main_window_ready: AtomicBool,
 }
 
 impl AppState {
@@ -110,6 +119,11 @@ impl AppState {
         let workflow = Arc::new(Workflow::new(data_root.clone(), km));
         let loaded_prefs = prefs::load(&data_root);
         let stats = Arc::new(traffic_stats::TrafficStats::open(&data_root));
+        let install_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::PathBuf::from))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| data_root.clone()));
+        let app_updater = Arc::new(app_update::AppUpdater::new(data_root.clone(), install_dir));
         // The traffic collector folds every sample straight into `stats`.
         let mut rings = obs::Rings::default();
         rings.stats = Some(Arc::clone(&stats));
@@ -125,6 +139,11 @@ impl AppState {
             collectors: obs::CollectorHandle::new(),
             prefs: Mutex::new(loaded_prefs),
             stats,
+            app_updater,
+            pending_main_bounds: Mutex::new(None),
+            bounds_seq: AtomicU64::new(0),
+            bounds_flushing: AtomicBool::new(false),
+            main_window_ready: AtomicBool::new(false),
         }
     }
 
@@ -266,6 +285,164 @@ impl Default for AppState {
     }
 }
 
+/// Clamp remembered main-window bounds (physical pixels) onto a visible monitor.
+fn clamp_main_window_bounds(
+    window: &WebviewWindow,
+    bounds: prefs::WindowBounds,
+) -> prefs::WindowBounds {
+    let cx = bounds.x.saturating_add((bounds.width / 2) as i32);
+    let cy = bounds.y.saturating_add((bounds.height / 2) as i32);
+    let monitors = window.available_monitors().unwrap_or_default();
+    let monitor = monitors
+        .iter()
+        .find(|m| {
+            let pos = m.position();
+            let size = m.size();
+            cx >= pos.x
+                && cx < pos.x + size.width as i32
+                && cy >= pos.y
+                && cy < pos.y + size.height as i32
+        })
+        .or_else(|| {
+            monitors.iter().find(|m| {
+                let pos = m.position();
+                let size = m.size();
+                let right = bounds.x.saturating_add(bounds.width as i32);
+                let bottom = bounds.y.saturating_add(bounds.height as i32);
+                bounds.x < pos.x + size.width as i32
+                    && right > pos.x
+                    && bounds.y < pos.y + size.height as i32
+                    && bottom > pos.y
+            })
+        })
+        .cloned()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else {
+        return bounds;
+    };
+    let mon_pos = monitor.position();
+    let mon_size = monitor.size();
+    let scale = monitor.scale_factor();
+    let mon_w = mon_size.width.max(1);
+    let mon_h = mon_size.height.max(1);
+    let min_w = ((960.0 * scale).round() as u32).min(mon_w);
+    let min_h = ((640.0 * scale).round() as u32).min(mon_h);
+    let width = bounds.width.clamp(min_w, mon_w);
+    let height = bounds.height.clamp(min_h, mon_h);
+    let max_x = mon_pos.x + mon_w as i32 - width as i32;
+    let max_y = mon_pos.y + mon_h as i32 - height as i32;
+    prefs::WindowBounds {
+        x: bounds.x.clamp(mon_pos.x.min(max_x), max_x.max(mon_pos.x)),
+        y: bounds.y.clamp(mon_pos.y.min(max_y), max_y.max(mon_pos.y)),
+        width,
+        height,
+        maximized: bounds.maximized,
+    }
+}
+
+/// Restore the main window's saved position, size, and maximized state.
+fn restore_main_window_bounds(window: &WebviewWindow, prefs: &prefs::AppPrefs) {
+    let Some(saved) = prefs.main_window_bounds else {
+        return;
+    };
+    let clamped = clamp_main_window_bounds(window, saved);
+    let _ = window.set_size(PhysicalSize::new(clamped.width, clamped.height));
+    let _ = window.set_position(PhysicalPosition::new(clamped.x, clamped.y));
+    if clamped.maximized {
+        let _ = window.maximize();
+    }
+}
+
+/// Synchronously persist any pending main-window bounds update.
+pub(crate) fn flush_main_window_bounds(state: &AppState) {
+    let pending = state
+        .pending_main_bounds
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    if let Some(bounds) = pending {
+        if let Err(e) = state.update_prefs(|p| p.main_window_bounds = Some(bounds)) {
+            eprintln!("warning: could not persist main_window_bounds: {e}");
+        }
+    }
+}
+
+/// Record the main window's current bounds and schedule a debounced save.
+fn record_main_window_bounds(app: &AppHandle, window: &tauri::Window) {
+    let state = app.state::<AppState>();
+    if !state.main_window_ready.load(Ordering::SeqCst) {
+        return;
+    }
+    if window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let is_max = window.is_maximized().unwrap_or(false);
+    let next = if is_max {
+        let prev = state
+            .pending_main_bounds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .or_else(|| state.prefs_snapshot().main_window_bounds);
+        if let Some(mut b) = prev {
+            b.maximized = true;
+            b
+        } else {
+            let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else {
+                return;
+            };
+            prefs::WindowBounds {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+                maximized: true,
+            }
+        }
+    } else {
+        let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else {
+            return;
+        };
+        if pos.x <= -16000 || pos.y <= -16000 || size.width < 300 || size.height < 200 {
+            return;
+        }
+        prefs::WindowBounds {
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
+            maximized: false,
+        }
+    };
+    *state
+        .pending_main_bounds
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(next);
+    state.bounds_seq.fetch_add(1, Ordering::SeqCst);
+    if !state.bounds_flushing.swap(true, Ordering::SeqCst) {
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            loop {
+                let Some(state) = handle.try_state::<AppState>() else {
+                    break;
+                };
+                let seen = state.bounds_seq.load(Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                if state.bounds_seq.load(Ordering::SeqCst) == seen {
+                    flush_main_window_bounds(&state);
+                    state.bounds_flushing.store(false, Ordering::SeqCst);
+                    // Re-check in case an event slipped in right before clearing the flag.
+                    if state.bounds_seq.load(Ordering::SeqCst) != seen
+                        && !state.bounds_flushing.swap(true, Ordering::SeqCst)
+                    {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        });
+    }
+}
+
 /// Create the main window (or focus the existing one). Must run on the event
 /// loop thread, never directly inside a synchronous event handler.
 fn create_or_focus_main_window(app: &AppHandle) {
@@ -274,15 +451,22 @@ fn create_or_focus_main_window(app: &AppHandle) {
         let _ = window.set_focus();
         return;
     }
+    let state = app.state::<AppState>();
+    state.main_window_ready.store(false, Ordering::SeqCst);
+    let prefs = state.prefs_snapshot();
     match WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
         .title("Aether Clash")
         .decorations(false)
+        .visible(false)
         .inner_size(1240.0, 800.0)
         .min_inner_size(960.0, 640.0)
         .build()
     {
         Ok(window) => {
+            restore_main_window_bounds(&window, &prefs);
+            let _ = window.show();
             let _ = window.set_focus();
+            state.main_window_ready.store(true, Ordering::SeqCst);
         }
         Err(err) => eprintln!("failed to create main window: {err}"),
     }
@@ -1208,8 +1392,10 @@ pub fn run() {
             commands::switch_profile,
             commands::import_pasted,
             commands::refresh_profile,
+            commands::refresh_profile_metadata,
             commands::scan_vpn_profiles,
             commands::sync_local_file,
+            commands::adopt_local_profile,
             commands::read_override,
             commands::save_override,
             commands::reapply_profile,
@@ -1252,6 +1438,11 @@ pub fn run() {
             commands::kernel_version_info,
             commands::kernel_check_update,
             commands::kernel_update,
+            commands::app_update_status,
+            commands::app_update_check,
+            commands::app_update_download,
+            commands::app_update_apply,
+            commands::open_external_url,
             commands::egress_ip_info,
             commands::traffic_stats,
             commands::reset_traffic_stats,
@@ -1285,6 +1476,15 @@ pub fn run() {
             spawn_subscription_metadata_refresh(app.handle().clone());
             // Traffic statistics sampler + periodic flush.
             spawn_stats_sampler(app.handle().clone());
+            // Restore the main window's saved position/size before showing it so
+            // it never flashes at the default spot first.
+            if let Some(main_window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                let prefs = state.prefs_snapshot();
+                restore_main_window_bounds(&main_window, &prefs);
+                let _ = main_window.show();
+                let _ = main_window.set_focus();
+                state.main_window_ready.store(true, Ordering::SeqCst);
+            }
             // Bring the floating ball back when the user left it enabled. It is
             // an independent window: closing the main one does not touch it.
             if app.state::<AppState>().prefs_snapshot().floating_enabled {
@@ -1300,14 +1500,18 @@ pub fn run() {
             match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     if window.label() != MAIN_WINDOW_LABEL {
-                        // The floating ball has no chrome of its own: its ✕ hides
-                        // it (and remembers that) instead of destroying it.
+                        // The floating ball may only be turned off from Settings;
+                        // closing its popup collapses it back to the orb.
                         api.prevent_close();
-                        set_floating_enabled(app, false);
+                        if let Some(floating) = app.get_webview_window(FLOATING_WINDOW_LABEL) {
+                            set_floating_expanded(&floating, false);
+                        }
                         return;
                     }
                     api.prevent_close();
                     let state = app.state::<AppState>();
+                    record_main_window_bounds(app, window);
+                    flush_main_window_bounds(&state);
                     let prefs = state.prefs_snapshot();
                     match prefs.close_action {
                         prefs::CloseAction::Exit => {
@@ -1331,6 +1535,11 @@ pub fn run() {
                             let _ = window.emit(CLOSE_REQUESTED_EVENT, ());
                         }
                     }
+                }
+                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)
+                    if window.label() == MAIN_WINDOW_LABEL =>
+                {
+                    record_main_window_bounds(app, window);
                 }
                 tauri::WindowEvent::Focused(true) => {
                     // A popup menu shows the check marks it had when it was
@@ -1359,6 +1568,7 @@ pub fn run() {
                 api.prevent_exit();
             } else {
                 let state = app_handle.state::<AppState>();
+                flush_main_window_bounds(&state);
                 modes::shutdown(&state);
                 // Persist the traffic statistics before the process exits.
                 if let Err(e) = state.stats.flush_if_due(true) {

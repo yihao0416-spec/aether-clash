@@ -5,6 +5,7 @@
   // the 配置 page, one click away.
   import { onMount } from 'svelte';
   import * as api from './ipc';
+  import { partitionProfiles } from './ipc';
   import { store } from './store.svelte';
   import {
     formatBytes,
@@ -24,14 +25,32 @@
   let { onclose }: Props = $props();
 
   let importOpen = $state(false);
+  let discoveredOpen = $state(false);
   let urlName = $state('');
   let urlValue = $state('');
   let submitting = $state(false);
   let busyId = $state<string | null>(null);
   let refreshingActive = $state(false);
 
-  let active = $derived(store.profiles.find((p) => p.meta.active) ?? store.profiles[0] ?? null);
+  let partitioned = $derived(partitionProfiles(store.profiles));
+  let myProfiles = $derived(partitioned.mine);
+  let discoveredProfiles = $derived(partitioned.discovered);
+  let active = $derived(myProfiles.find((p) => p.meta.active) ?? myProfiles[0] ?? null);
   let activeQuota = $derived(quotaOf(active?.meta.userinfo ?? null));
+
+  async function adoptOne(id: string, name: string): Promise<void> {
+    if (busyId || !!store.busy) return;
+    busyId = id;
+    try {
+      await api.adoptLocalProfile(id);
+      store.notify('ok', `已将「${name}」同步到我的订阅`);
+      await store.refreshProfiles();
+    } catch (e) {
+      store.notify('err', `同步失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      busyId = null;
+    }
+  }
 
   function quotaOf(
     ui: {
@@ -159,7 +178,11 @@
 
 <Drawer
   title="配置"
-  subtitle={store.profiles.length ? `${store.profiles.length} 个订阅` : '订阅切换与快速导入'}
+  subtitle={myProfiles.length
+    ? `${myProfiles.length} 个订阅${discoveredProfiles.length ? ` · ${discoveredProfiles.length} 待同步` : ''}`
+    : discoveredProfiles.length
+      ? `${discoveredProfiles.length} 个本机配置待同步`
+      : '订阅切换与快速导入'}
   {onclose}
 >
   {#snippet actions()}
@@ -184,7 +207,7 @@
     </button>
   {/snippet}
 
-  {#if importOpen || !store.profiles.length}
+  {#if importOpen || !myProfiles.length}
     <section class="import-card">
       <div class="row">
         <strong class="card-label">快速导入订阅</strong>
@@ -207,7 +230,7 @@
       <div class="row">
         <span class="muted small">导入后会拉取、校验并立即生效</span>
         <span class="spacer"></span>
-        {#if importOpen && store.profiles.length}
+        {#if importOpen && myProfiles.length}
           <button type="button" class="ghost sm" onclick={() => (importOpen = false)}>取消</button>
         {/if}
         <button
@@ -253,30 +276,32 @@
   {/if}
 
   <div class="list-head">
-    <span class="muted small">{store.profiles.length > 1 ? '快速切换订阅' : '全部订阅'}</span>
+    <span class="muted small">{myProfiles.length > 1 ? '快速切换订阅' : '我的订阅'}</span>
     <span class="spacer"></span>
     <button type="button" class="ghost sm" onclick={() => store.go('profiles')}>
       管理全部配置<Icon name="arrow-right" size={12} />
     </button>
   </div>
 
-  {#if !store.profiles.length}
+  {#if !myProfiles.length}
     <div class="empty-card">
       <span class="empty-icon"><Icon name="layers" size={22} /></span>
-      <strong>还没有订阅</strong>
-      <span class="muted small">在上面的「快速导入订阅」粘贴订阅链接即可开始使用。</span>
+      <strong>还没有已同步的订阅</strong>
+      <span class="muted small">粘贴订阅链接导入，或从下方「本机 VPN 待同步」中选择同步。</span>
     </div>
   {:else}
-    {#each store.profiles as p (p.meta.id)}
+    {#each myProfiles as p (p.meta.id)}
       {@const q = quotaOf(p.meta.userinfo)}
-      {#if !p.meta.active || store.profiles.length > 1}
+      {#if !p.meta.active || myProfiles.length > 1}
         <article class="p-card" class:active={p.meta.active}>
           <div class="p-top">
             <span class="p-name ellipsis" title={p.meta.name}>{p.meta.name}</span>
-            {#if p.meta.active}<span class="badge accent">当前</span>{/if}
-            {#if p.local_source?.pending_version}<span class="badge warn">待应用</span>{/if}
-            {#if p.meta.userinfo?.expire}
-              <span class="badge accent">{new Date(p.meta.userinfo.expire * 1000).toLocaleDateString('sv-SE')}</span>
+            {#if p.meta.active}
+              <span class="badge accent">当前</span>
+            {:else if p.local_source?.pending_version && p.last_good}
+              <span class="badge soft-warn">有更新</span>
+            {:else if p.local_source?.pending_version}
+              <span class="badge">待启用</span>
             {/if}
             <span class="spacer"></span>
             <button
@@ -292,7 +317,7 @@
             {#if !p.meta.active}
               <button
                 type="button"
-                class="primary sm"
+                class="btn-activate sm"
                 disabled={!!store.busy || busyId === p.meta.id}
                 onclick={() => void activate(p.meta.id)}
               >
@@ -306,6 +331,9 @@
             {#if q && q.total > 0}
               <span class="num">{formatBytes(q.used)} / {formatBytes(q.total)}</span>
             {/if}
+            {#if q?.days != null}
+              <span class="num {q.days === 0 ? 'err' : ''}">{q.days === 0 ? '已到期' : `剩 ${q.days} 天`}</span>
+            {/if}
           </div>
           {#if p.meta.last_error}
             <div class="err small">最近错误：{p.meta.last_error}</div>
@@ -313,6 +341,47 @@
         </article>
       {/if}
     {/each}
+  {/if}
+
+  {#if discoveredProfiles.length}
+    <div class="disc-divider">
+      <button
+        type="button"
+        class="ghost sm disc-toggle"
+        aria-expanded={discoveredOpen}
+        onclick={() => (discoveredOpen = !discoveredOpen)}
+      >
+        <span class="chev" class:open={discoveredOpen}><Icon name="chevron" size={12} /></span>
+        <span>本机 VPN 待同步（{discoveredProfiles.length}）</span>
+      </button>
+    </div>
+    {#if discoveredOpen}
+      {#each discoveredProfiles as p (p.meta.id)}
+        <article class="p-card discovered">
+          <div class="p-top">
+            <span class="p-name ellipsis" title={p.meta.name}>{p.meta.name}</span>
+            <span class="badge soft-warn">待同步</span>
+            <span class="spacer"></span>
+            <button
+              type="button"
+              class="btn-activate sm"
+              disabled={!!store.busy || busyId === p.meta.id}
+              onclick={() => void adoptOne(p.meta.id, p.meta.name)}
+            >
+              同步
+            </button>
+            <button
+              type="button"
+              class="ghost sm"
+              disabled={!!store.busy || busyId === p.meta.id}
+              onclick={() => void activate(p.meta.id)}
+            >
+              启用
+            </button>
+          </div>
+        </article>
+      {/each}
+    {/if}
   {/if}
 
   <p class="hint" style="margin:2px 0 0">
@@ -324,6 +393,7 @@
   .import-card,
   .active-card,
   .p-card {
+    flex: none;
     background: var(--card-2);
     border: var(--border-width) solid var(--line);
     border-radius: var(--radius-card);
@@ -348,8 +418,9 @@
     display: flex;
     flex-direction: column;
     gap: 7px;
-    background: linear-gradient(135deg, var(--primary-soft), var(--card-2) 78%);
+    background: var(--card-2);
     border-color: var(--primary-ring);
+    box-shadow: var(--glow);
   }
 
   .active-name {
@@ -380,6 +451,7 @@
   }
 
   .list-head {
+    flex: none;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -388,6 +460,7 @@
   }
 
   .empty-card {
+    flex: none;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -471,6 +544,45 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 4px 10px;
+  }
+
+  .btn-activate {
+    background: var(--primary-soft);
+    border-color: transparent;
+    color: var(--primary);
+    font-weight: 600;
+  }
+
+  .btn-activate:hover:not(:disabled) {
+    background: var(--primary);
+    color: var(--on-primary);
+  }
+
+  .disc-divider {
+    flex: none;
+    margin-top: 4px;
+    padding-top: 8px;
+    border-top: 1px solid var(--line);
+  }
+
+  .disc-toggle {
+    padding: 2px 4px;
+    gap: 4px;
+    color: var(--muted);
+  }
+
+  .chev {
+    display: inline-flex;
+    transition: transform 0.16s ease;
+  }
+
+  .chev.open {
+    transform: rotate(180deg);
+  }
+
+  .p-card.discovered {
+    border-style: dashed;
+    background: transparent;
   }
 
   .err {

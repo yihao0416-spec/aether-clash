@@ -1,22 +1,29 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import * as api from '../lib/ipc';
   import { DELAY_TIMEOUT_MS } from '../lib/ipc';
   import { store } from '../lib/store.svelte';
   import { delayClass } from '../lib/format';
   import { GLOBAL_GROUP, SPECIAL_TYPES, isGroupEntry, orderedProxyGroups, resolveOutbound, selectedProxyMember, sortProxyMembers } from '../lib/outbound';
   import Icon from '../lib/Icon.svelte';
+  import Flag from '../lib/Flag.svelte';
+  import Select from '../lib/Select.svelte';
+  import { detectCountryCode, stripFlagEmoji } from '../lib/flags';
   import type { ProxyEntry } from '../lib/ipc';
 
   const TEST_URL = 'https://www.gstatic.com/generate_204';
+  const SORT_OPTIONS = [
+    { value: 'default', label: '默认排序' },
+    { value: 'delay', label: '延迟优先' },
+    { value: 'region', label: '地区 A-Z' },
+  ];
 
   let proxies = $derived(store.proxyCatalog);
   let loading = $state(false);
   let filter = $state('');
-  let delays = $state<Record<string, number>>({});
+  let delays = $derived(store.proxyDelays);
   /** Nodes with a single-node probe in flight (several may run at once). */
   let testingNodes = $state<Record<string, boolean>>({});
-  let testingGroup = $state<string | null>(null);
   let testingAll = $state(false);
   /**
    * Groups the user opened. Everything starts **collapsed** — the page opens
@@ -36,7 +43,9 @@
   let query = $derived(filter.trim().toLowerCase());
   let hasFilter = $derived(query.length > 0);
   let allTesting = $derived(
-    testingAll || testingGroup !== null || Object.keys(testingNodes).length > 0,
+    testingAll ||
+      Object.keys(store.testingProxyGroups).length > 0 ||
+      Object.keys(testingNodes).length > 0,
   );
 
   interface GroupView {
@@ -45,6 +54,13 @@
   }
 
   let groups = $derived(orderedProxyGroups(proxies));
+  let previewProfiles = $derived(store.profiles.filter((profile) => profile.versions.length > 0));
+  let previewOptions = $derived(
+    previewProfiles.map((profile) => ({
+      value: profile.meta.id,
+      label: profile.meta.name,
+    })),
+  );
   let currentOutbound = $derived(resolveOutbound(proxies, store.ruleMode).node);
 
   let standaloneNodes = $derived.by((): { name: string; entry: ProxyEntry }[] => {
@@ -78,9 +94,12 @@
   async function reload(): Promise<void> {
     if (loading) return;
     loading = true;
+    const minSpin = new Promise((resolve) => setTimeout(resolve, 580));
     try {
-      await store.refreshProxies();
-      if (!kernelUp) await store.refreshProxyPreview(store.proxyPreviewId, true);
+      await Promise.all([
+        store.refreshProxies().then(() => (!kernelUp ? store.refreshProxyPreview(store.proxyPreviewId, true) : undefined)),
+        minSpin,
+      ]);
     } finally {
       loading = false;
     }
@@ -116,26 +135,16 @@
     setNodeTesting(name, true);
     try {
       const ms = await api.proxyDelay(name, TEST_URL, DELAY_TIMEOUT_MS);
-      delays = { ...delays, [name]: ms };
+      store.setProxyDelay(name, ms);
     } catch {
-      delays = { ...delays, [name]: -1 };
+      store.setProxyDelay(name, -1);
     } finally {
       setNodeTesting(name, false);
     }
   }
 
   async function testGroup(group: string): Promise<void> {
-    if (testingGroup !== null) return;
-    testingGroup = group;
-    try {
-      const map = await api.groupDelay(group, TEST_URL, DELAY_TIMEOUT_MS);
-      delays = { ...delays, ...map };
-      store.notify('ok', `已测速 ${group}（${Object.keys(map).length} 个节点）`);
-    } catch (e) {
-      store.notify('err', `整组测速失败：${e instanceof Error ? e.message : String(e)}`);
-    } finally {
-      testingGroup = null;
-    }
+    await store.testProxyGroup(group);
   }
 
   async function testAll(): Promise<void> {
@@ -146,9 +155,9 @@
       for (const name of names.slice(0, 40)) {
         try {
           const ms = await api.proxyDelay(name, TEST_URL, DELAY_TIMEOUT_MS);
-          delays = { ...delays, [name]: ms };
+          store.setProxyDelay(name, ms);
         } catch {
-          delays = { ...delays, [name]: -1 };
+          store.setProxyDelay(name, -1);
         }
       }
       store.notify('ok', `已测速 ${Math.min(names.length, 40)} 个节点`);
@@ -200,6 +209,17 @@
     if (!isGroupEntry(proxies[GLOBAL_GROUP])) return;
     globalAutoOpened = true;
     openGroups = { ...openGroups, [GLOBAL_GROUP]: true };
+  });
+
+  $effect(() => {
+    const up = kernelUp;
+    const sortMode = store.nodeSortMode;
+    if (!up || sortMode !== 'delay') return;
+    const opened = visibleGroups.filter((g) => isGroupOpen(g.name));
+    const target = opened.length ? opened : visibleGroups.slice(0, 1);
+    untrack(() => {
+      for (const g of target) store.ensureGroupDelaysForSort(g.name);
+    });
   });
 
   /** Open a group, scroll its currently selected node into view and flash it. */
@@ -276,14 +296,18 @@
       <h1>代理</h1>
       <span class="badge num">{groups.length} 组 · {standaloneNodes.length} 节点</span>
       <span class="spacer"></span>
-      <label class="sort-control">
+      <div class="sort-control">
         <span>排序</span>
-        <select aria-label="节点排序" value={store.nodeSortMode} onchange={(event) => store.setNodeSortMode(event.currentTarget.value as typeof store.nodeSortMode)}>
-          <option value="default">默认</option>
-          <option value="delay">延迟</option>
-          <option value="region">地区 A-Z</option>
-        </select>
-      </label>
+        <div class="sort-select">
+          <Select
+            size="sm"
+            ariaLabel="节点排序"
+            value={store.nodeSortMode}
+            options={SORT_OPTIONS}
+            onchange={(next) => store.setNodeSortMode(next as typeof store.nodeSortMode)}
+          />
+        </div>
+      </div>
       {#if !kernelUp && groups.length}<span class="badge">订阅预览</span>{/if}
     </header>
     <div class="panel toolbar">
@@ -297,18 +321,21 @@
         {/if}
       </div>
       <span class="spacer"></span>
-      {#if !kernelUp && store.profiles.some((profile) => profile.versions.length > 0)}
-        <select aria-label="预览订阅" value={store.proxyPreviewId ?? ''} onchange={(event) => store.refreshProxyPreview(event.currentTarget.value)}>
-          {#each store.profiles.filter((profile) => profile.versions.length > 0) as profile (profile.meta.id)}
-            <option value={profile.meta.id}>{profile.meta.name}</option>
-          {/each}
-        </select>
+      {#if !kernelUp && previewOptions.length}
+        <div class="preview-select">
+          <Select
+            ariaLabel="预览订阅"
+            value={store.proxyPreviewId ?? ''}
+            options={previewOptions}
+            onchange={(next) => void store.refreshProxyPreview(next)}
+          />
+        </div>
       {/if}
       <button type="button" onclick={() => reload()} disabled={loading}>
         <Icon name="refresh" size={14} class={loading ? 'spin' : ''} />{loading ? '刷新中…' : '刷新'}
       </button>
       <button type="button" class="primary" onclick={testAll} disabled={!kernelUp || allTesting || !standaloneNodes.length}>
-        <Icon name="zap" size={14} />{testingAll ? '测速中…' : '测速全部'}
+        <Icon name="zap" size={14} class={testingAll ? 'spin' : ''} />{testingAll ? '测速中…' : '测速全部'}
       </button>
     </div>
 
@@ -346,8 +373,14 @@
             <span class="g-name">{g.name}</span>
             <span class="badge g-type">{g.entry.type ?? 'Group'}</span>
             <span class="badge accent g-now" title={`当前节点：${g.entry.now ?? '—'}`}>
-              <Icon name="check" size={11} />
-              <span class="g-now-text">{g.entry.now || (g.entry.all?.length ?? 0) + ' 个成员'}</span>
+              {#if g.entry.now}
+                {@const nowCode = detectCountryCode(g.entry.now)}
+                {#if nowCode}<Flag code={nowCode} size={12} shape="rect" />{:else}<Icon name="check" size={11} />{/if}
+                <span class="g-now-text">{stripFlagEmoji(g.entry.now)}</span>
+              {:else}
+                <Icon name="check" size={11} />
+                <span class="g-now-text">{(g.entry.all?.length ?? 0) + ' 个成员'}</span>
+              {/if}
             </span>
           </button>
           <div class="group-actions">
@@ -364,12 +397,12 @@
             <button
               type="button"
               class="round-btn sm"
-              title={testingGroup === g.name ? '测速中…' : '整组测速'}
+              title={store.testingProxyGroups[g.name] ? '测速中…' : '整组测速'}
               aria-label={`整组测速 ${g.name}`}
-              disabled={!kernelUp || testingGroup !== null || testingAll}
+              disabled={!kernelUp || !!store.testingProxyGroups[g.name] || testingAll}
               onclick={() => testGroup(g.name)}
             >
-              <Icon name="zap" size={13} class={testingGroup === g.name ? 'spin' : ''} />
+              <Icon name="zap" size={13} class={store.testingProxyGroups[g.name] ? 'spin' : ''} />
             </button>
           </div>
         </div>
@@ -392,33 +425,47 @@
                   title={`${member}${selected ? '（当前）' : ''}`}
                 >
                   <span class="node-top">
-                    <span class="node-name">{member}</span>
+                    <span class="node-name">
+                      {#if !isSpecial && !isGroup}
+                        {@const flagCode = detectCountryCode(member)}
+                        {#if flagCode}<Flag code={flagCode} size={15} shape="rect" class="node-flag" />{/if}
+                      {/if}
+                      {!isSpecial && !isGroup ? stripFlagEmoji(member) : member}
+                    </span>
                     {#if selected}<span class="tick"><Icon name="check" size={12} /></span>{/if}
                   </span>
-                  <span class="node-meta">
-                    <span class="node-proto">{protoText(entry?.type)}</span>
-                  </span>
                 </button>
-                {#if !isSpecial && !isGroup}
+                <div class="node-foot">
                   <button
                     type="button"
-                    class="node-test {delayCls(member)}"
-                    title={ms === undefined ? '单节点测速' : `${delayText(member)} · 点击重新测速`}
-                    aria-label={ms === undefined ? `测速 ${member}` : `${member} 延迟 ${delayText(member)}，点击重新测速`}
-                    disabled={!kernelUp || testingThis || testingAll}
-                    onclick={() => testOne(member)}
+                    class="node-proto-btn"
+                    disabled={!kernelUp}
+                    onclick={() => pick(g.name, member)}
+                    title={`${member}${selected ? '（当前）' : ''}`}
                   >
-                    {#if testingThis}
-                      <Icon name="refresh" size={12} class="spin" />
-                    {:else if ms === undefined}
-                      <Icon name="zap" size={13} />
-                    {:else}
-                      <span class="num">{delayText(member)}</span>
-                    {/if}
+                    <span class="node-proto">{protoText(entry?.type)}</span>
                   </button>
-                {:else}
-                  <span class="node-kind">{isGroup ? '策略组' : (entry?.type ?? '')}</span>
-                {/if}
+                  {#if !isSpecial && !isGroup}
+                    <button
+                      type="button"
+                      class="node-test {delayCls(member)}"
+                      title={ms === undefined ? '单节点测速' : `${delayText(member)} · 点击重新测速`}
+                      aria-label={ms === undefined ? `测速 ${member}` : `${member} 延迟 ${delayText(member)}，点击重新测速`}
+                      disabled={!kernelUp || testingThis || testingAll}
+                      onclick={() => testOne(member)}
+                    >
+                      {#if testingThis}
+                        <Icon name="refresh" size={12} class="spin" />
+                      {:else if ms === undefined}
+                        <Icon name="zap" size={13} />
+                      {:else}
+                        <span class="num">{delayText(member)}</span>
+                      {/if}
+                    </button>
+                  {:else if isGroup}
+                    <span class="node-kind">策略组</span>
+                  {/if}
+                </div>
               </div>
             {:else}
               <p class="hint" style="margin:4px 0 0; grid-column: 1 / -1">该策略组没有匹配的节点。</p>
@@ -443,28 +490,33 @@
             <div class="node static" class:selected={kernelUp && currentOutbound === n.name} class:selected-glow={kernelUp && currentOutbound === n.name}>
               <div class="node-pick static">
                 <span class="node-top">
-                  <span class="node-name">{n.name}</span>
-                </span>
-                <span class="node-meta">
-                  <span class="node-proto">{protoText(n.entry.type)}</span>
+                  <span class="node-name">
+                    {#if detectCountryCode(n.name)}
+                      <Flag code={detectCountryCode(n.name)} size={15} shape="rect" class="node-flag" />
+                    {/if}
+                    {stripFlagEmoji(n.name)}
+                  </span>
                 </span>
               </div>
-              <button
-                type="button"
-                class="node-test {delayCls(n.name)}"
-                title={ms === undefined ? '单节点测速' : `${delayText(n.name)} · 点击重新测速`}
-                aria-label={ms === undefined ? `测速 ${n.name}` : `${n.name} 延迟 ${delayText(n.name)}，点击重新测速`}
-                disabled={!kernelUp || testingThis || testingAll}
-                onclick={() => testOne(n.name)}
-              >
-                {#if testingThis}
-                  <Icon name="refresh" size={12} class="spin" />
-                {:else if ms === undefined}
-                  <Icon name="zap" size={13} />
-                {:else}
-                  <span class="num">{delayText(n.name)}</span>
-                {/if}
-              </button>
+              <div class="node-foot">
+                <span class="node-proto">{protoText(n.entry.type)}</span>
+                <button
+                  type="button"
+                  class="node-test {delayCls(n.name)}"
+                  title={ms === undefined ? '单节点测速' : `${delayText(n.name)} · 点击重新测速`}
+                  aria-label={ms === undefined ? `测速 ${n.name}` : `${n.name} 延迟 ${delayText(n.name)}，点击重新测速`}
+                  disabled={!kernelUp || testingThis || testingAll}
+                  onclick={() => testOne(n.name)}
+                >
+                  {#if testingThis}
+                    <Icon name="refresh" size={12} class="spin" />
+                  {:else if ms === undefined}
+                    <Icon name="zap" size={13} />
+                  {:else}
+                    <span class="num">{delayText(n.name)}</span>
+                  {/if}
+                </button>
+              </div>
             </div>
           {/each}
         </div>
@@ -479,20 +531,35 @@
     padding: 9px 12px;
   }
 
+  .toolbar > button {
+    min-height: 36px;
+  }
+
+  .preview-select {
+    min-width: 150px;
+    max-width: 240px;
+    flex: 0 1 200px;
+  }
+
   .sort-control {
     display: flex;
     align-items: center;
     gap: 6px;
     color: var(--muted);
-    font-size: calc(11px * var(--ui-scale));
+    font-size: calc(11.5px * var(--ui-scale));
+  }
+
+  .sort-select {
+    width: 112px;
   }
 
   .search {
     display: flex;
     align-items: center;
     gap: 8px;
+    min-height: 36px;
     background: var(--card-2);
-    border: 1px solid transparent;
+    border: 1px solid var(--line);
     border-radius: 999px;
     padding: 0 8px 0 12px;
     flex: 1;
@@ -662,11 +729,19 @@
   .nodes {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(178px, 1fr));
+    grid-auto-rows: max-content;
     gap: 8px;
     margin-top: 9px;
     max-height: 356px;
     overflow-y: auto;
+    scrollbar-gutter: stable;
     padding: 1px 3px 2px 1px;
+    animation: panel-reveal 0.16s cubic-bezier(0.2, 0, 0, 1) both;
+  }
+
+  @keyframes panel-reveal {
+    from { opacity: 0; transform: translateY(-4px); }
+    to { opacity: 1; transform: none; }
   }
 
   .all-nodes {
@@ -676,7 +751,9 @@
   .node {
     position: relative;
     display: flex;
+    flex-direction: column;
     min-width: 0;
+    min-height: 68px;
     background: var(--card-2);
     border: var(--border-width) solid var(--border-color);
     border-radius: var(--radius-inner);
@@ -711,9 +788,8 @@
   }
 
   .node.selected-glow {
-    border-color: var(--success, #2eaa72);
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--success, #2eaa72) 65%, transparent),
-      0 0 12px color-mix(in srgb, var(--success, #2eaa72) 38%, transparent);
+    border-color: var(--primary);
+    box-shadow: 0 0 0 1px var(--primary-ring);
   }
 
   .node.flash {
@@ -737,9 +813,8 @@
     display: flex;
     flex-direction: column;
     align-items: stretch;
-    justify-content: space-between;
-    gap: 9px;
-    padding: 10px 11px 9px;
+    justify-content: flex-start;
+    padding: 9px 11px 4px;
     border: none;
     border-radius: 0;
     background: transparent;
@@ -784,6 +859,11 @@
     word-break: break-word;
   }
 
+  .node-name :global(.node-flag) {
+    margin-right: 5px;
+    vertical-align: -1.5px;
+  }
+
   .node.selected .node-name {
     color: var(--text-strong);
     font-weight: 600;
@@ -796,14 +876,33 @@
     margin-top: 2px;
   }
 
-  .node-meta {
+  .node-foot {
+    flex: none;
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 6px;
+    padding: 0 6px 6px 11px;
+    min-height: 26px;
     min-width: 0;
-    /* Room for the latency / bolt button pinned to the bottom-right corner. */
-    padding-right: 46px;
-    min-height: 20px;
+  }
+
+  .node-proto-btn {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    padding: 2px 0;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .node-proto-btn:hover:not(:disabled) {
+    background: transparent;
   }
 
   .node-proto {
@@ -819,11 +918,9 @@
   /* Latency read-out doubles as the single-node speed-test button: the quiet
      bolt when untested, the coloured ms once measured. */
   .node-test {
-    position: absolute;
-    right: 5px;
-    bottom: 5px;
-    height: 24px;
-    min-width: 26px;
+    flex: none;
+    height: 22px;
+    min-width: 24px;
     padding: 0 5px;
     display: inline-flex;
     align-items: center;
@@ -837,7 +934,6 @@
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
     cursor: pointer;
-    z-index: 1;
   }
 
   .node-test:hover:not(:disabled) {
@@ -863,9 +959,8 @@
   .node-test.delay-bad { color: var(--bad); }
 
   .node-kind {
-    position: absolute;
-    right: 9px;
-    bottom: 8px;
+    flex: none;
+    padding-right: 4px;
     font-size: calc(10.5px * var(--ui-scale));
     color: var(--faint);
     white-space: nowrap;

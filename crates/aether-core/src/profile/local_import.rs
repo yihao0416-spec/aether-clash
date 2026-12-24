@@ -47,6 +47,10 @@ pub struct LocalSourceLink {
     /// Unix seconds of the last successful read/sync (import or re-sync).
     #[serde(default)]
     pub synced_at: u64,
+    /// `true` once the user explicitly synced/adopted or applied this local
+    /// profile into their own subscription list (`我的订阅`).
+    #[serde(default)]
+    pub adopted: bool,
 }
 
 impl LocalSourceLink {
@@ -77,11 +81,17 @@ impl LocalSourceLink {
         self.synced_at = now;
     }
 
+    /// Record that the user explicitly synced this local profile into `我的订阅`.
+    pub fn mark_adopted(&mut self) {
+        self.adopted = true;
+    }
+
     /// Record that the pending content was applied as `version`.
     pub fn mark_applied(&mut self, version: VersionId) {
         self.applied_version = Some(version);
         self.applied_digest = Some(self.digest.clone());
         self.pending_version = None;
+        self.adopted = true;
     }
 }
 

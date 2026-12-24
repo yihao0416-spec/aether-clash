@@ -22,9 +22,18 @@ import type {
   UpdateReport,
 } from './ipc';
 
+export interface ToastBadge {
+  label: string;
+  ok: boolean;
+  title?: string;
+}
+
 export interface Toast {
   kind: 'ok' | 'err' | 'info';
   text: string;
+  detail?: string;
+  badges?: ToastBadge[];
+  durationMs: number;
   id: number;
 }
 
@@ -50,18 +59,25 @@ export type DrawerState =
  * designed layout until the user opts in.
  */
 export const DASH_CARDS = [
+  // Row 1 (6 + 3 + 3): hero command card + split upload / download tracks
   { id: 'status', label: '连接指挥', span: 6, tall: false, diy: false },
-  { id: 'traffic', label: '实时流量', span: 6, tall: false, diy: false },
-  // The two compact switch tiles share a row of their own (half width each),
-  // so their 50 px height is never stretched to match a taller neighbour.
-  { id: 'sysproxy', label: '系统代理', span: 6, tall: false, diy: false },
-  { id: 'tun', label: '虚拟网卡', span: 6, tall: false, diy: false },
-  { id: 'services', label: '服务连通性', span: 6, tall: false, diy: false },
-  { id: 'config', label: '配置与流量', span: 6, tall: false, diy: false },
-  { id: 'connections', label: '实时连接', span: 7, tall: true, diy: false },
+  { id: 'upload', label: '上传速率', span: 3, tall: false, diy: false },
+  { id: 'download', label: '下载速率', span: 3, tall: false, diy: false },
+  // Row 2 (6 + 3 + 3): outbound mode strip + system proxy / TUN switches
+  { id: 'outbound', label: '出站模式', span: 6, tall: false, diy: false },
+  { id: 'sysproxy', label: '系统代理', span: 3, tall: false, diy: false },
+  { id: 'tun', label: '虚拟网卡', span: 3, tall: false, diy: false },
+  // Row 3 (3 + 3 + 3 + 3): network, subscription quota, services, memory
+  { id: 'lanip', label: '内网与端口', span: 3, tall: false, diy: false },
+  { id: 'config', label: '配置与流量', span: 3, tall: false, diy: false },
+  { id: 'services', label: '服务连通性', span: 3, tall: false, diy: false },
+  { id: 'memory', label: '内存信息', span: 3, tall: false, diy: false },
+  // Row 4 (7 + 5): matched-height live connections + strategy groups
+  { id: 'connections', label: '实时连接', span: 7, tall: false, diy: false },
   { id: 'groups', label: '策略组', span: 5, tall: false, diy: false },
-  { id: 'system', label: '系统与网络', span: 5, tall: false, diy: false },
-  // DIY cards (hidden by default, user can add them from the card library)
+  // Optional / DIY cards (hidden by default, user can add them from the card library)
+  { id: 'traffic', label: '实时流量（双轨）', span: 6, tall: false, diy: true },
+  { id: 'system', label: '系统与网络（合并）', span: 5, tall: false, diy: true },
   { id: 'today', label: '今日流量', span: 3, tall: false, diy: true },
   { id: 'week', label: '近 7 天流量', span: 6, tall: false, diy: true },
   { id: 'top_rank', label: '流量排行', span: 6, tall: false, diy: true },
@@ -84,18 +100,26 @@ export function dashCardTall(id: DashCardId): boolean {
   return DASH_CARDS.find((c) => c.id === id)?.tall ?? false;
 }
 
+export interface DashCardSize {
+  span: number;
+  tall: boolean;
+  height?: number;
+}
+
 /** Narrowest / widest a tile may be resized to (12-column Bento grid). */
 export const DASH_SPAN_MIN = 3;
 export const DASH_SPAN_MAX = 12;
+export const DASH_HEIGHT_MIN = 58;
+export const DASH_HEIGHT_MAX = 640;
 
 const DASH_KEY = 'aether-clash-dash-layout';
 const NODE_SORT_KEY = 'aether-clash-node-sort';
 /**
  * Current layout schema.
- * 4 → 5: the DIY cards arrived. A stored v4 layout never had them, so they are
- * added hidden instead of silently doubling the dashboard's height.
+ * 4 → 5: the DIY cards arrived.
+ * 5 → 6: balanced 4-row Bento layout (6+3+3 / 6+3+3 / 3+3+3+3 / 7+5).
  */
-const DASH_VERSION = 5;
+const DASH_VERSION = 6;
 const DEFAULT_DASH_ORDER: DashCardId[] = DASH_CARDS.map((c) => c.id);
 /** DIY cards start hidden; the user adds them from the card library. */
 const DEFAULT_DASH_HIDDEN: DashCardId[] = DASH_CARDS.filter((c) => c.diy).map((c) => c.id);
@@ -125,18 +149,26 @@ function migrateDashLayout(v: number, hidden: string[]): DashCardId[] | null {
     .map(([id]) => id);
 }
 
-/** Keep only the sizes that describe a known card with a usable span. */
+/** Keep only the sizes that describe a known card with a usable span / height. */
 function sanitizeDashSizes(
-  raw: Record<string, { span: number; tall: boolean }> | undefined,
+  raw: Record<string, { span: number; tall: boolean; height?: number }> | undefined,
   valid: Set<string>,
-): Partial<Record<DashCardId, { span: number; tall: boolean }>> {
-  const out: Partial<Record<DashCardId, { span: number; tall: boolean }>> = {};
+): Partial<Record<DashCardId, DashCardSize>> {
+  const out: Partial<Record<DashCardId, DashCardSize>> = {};
   if (!raw || typeof raw !== 'object') return out;
   for (const [id, size] of Object.entries(raw)) {
     if (!valid.has(id) || !size || typeof size !== 'object') continue;
     const span = Number(size.span);
     if (!Number.isInteger(span) || span < DASH_SPAN_MIN || span > DASH_SPAN_MAX) continue;
-    out[id as DashCardId] = { span, tall: size.tall === true };
+    const entry: DashCardSize = { span, tall: size.tall === true };
+    if (size.height !== undefined) {
+      const h = Number(size.height);
+      if (Number.isFinite(h) && h >= DASH_HEIGHT_MIN && h <= DASH_HEIGHT_MAX) {
+        entry.height = Math.round(h);
+        entry.tall = false;
+      }
+    }
+    out[id as DashCardId] = entry;
   }
   return out;
 }
@@ -179,6 +211,9 @@ class AppStore {
   lastReport = $state<UpdateReport | null>(null);
   metrics = $state<RuntimeMetrics | null>(null);
   proxies = $state<ProxyMap>({});
+  proxyDelays = $state<Record<string, number>>({});
+  testingProxyGroups = $state<Record<string, boolean>>({});
+  private autoTestedGroups = new Set<string>();
   nodeSortMode = $state<NodeSortMode>('default');
   proxyPreview = $state<ProxyPreview | null>(null);
   proxyPreviewId = $state<string | null>(null);
@@ -198,7 +233,7 @@ class AppStore {
   dashHidden = $state<DashCardId[]>([...DEFAULT_DASH_HIDDEN]);
   dashEditing = $state(false);
   /** Custom sizes for each card (persisted). */
-  dashSizes = $state<Partial<Record<DashCardId, { span: number; tall: boolean }>>>({});
+  dashSizes = $state<Partial<Record<DashCardId, DashCardSize>>>({});
   /** Card library dialog visibility. */
   dashLibraryOpen = $state(false);
   /** Drag-and-drop state: the card being dragged / the card it would land on. */
@@ -217,6 +252,12 @@ class AppStore {
   drawer = $state<DrawerState | null>(null);
   /** Launch preferences (auto start kernel / restore last mode). */
   prefs = $state<AppPrefs | null>(null);
+  /** In-app update state (GitHub Releases). */
+  appUpdate = $state<api.AppUpdateSnapshot | null>(null);
+  updateModalOpen = $state(false);
+  private updatePollTimer: ReturnType<typeof setTimeout> | null = null;
+  private autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+  private updateStartupPromptPending = true;
   /** Persistent traffic statistics for the 流量统计 page. */
   stats = $state<TrafficStats | null>(null);
   /** Public egress IP + geo (null until the first probe answers). */
@@ -294,16 +335,21 @@ class AppStore {
         this.dashOrder = order;
         this.dashHidden = (p.hidden ?? []).filter((x): x is DashCardId => valid.has(x));
         this.dashSizes = sanitizeDashSizes(p.sizes, valid);
-      } else if (p.v === DASH_VERSION - 1) {
-        // v4 had no DIY cards: keep the user's order, hidden set and sizes, and
-        // add the new cards hidden (they would otherwise double the dashboard).
-        const order = (p.order ?? []).filter((x): x is DashCardId => valid.has(x));
-        for (const id of DEFAULT_DASH_ORDER) if (!order.includes(id)) order.push(id);
-        const hidden = new Set((p.hidden ?? []).filter((x): x is DashCardId => valid.has(x)));
-        for (const id of DEFAULT_DASH_HIDDEN) hidden.add(id);
-        this.dashOrder = order;
-        this.dashHidden = [...hidden];
-        this.dashSizes = sanitizeDashSizes(p.sizes, valid);
+      } else if (p.v === 5 || p.v === 4) {
+        // Migrate v4 / v5 into the balanced v6 4-row layout while keeping any
+        // extra DIY cards the user explicitly enabled.
+        const oldHidden = new Set((p.hidden ?? []).filter((x) => valid.has(x)));
+        const keepVisibleDiy = new Set(
+          DASH_CARDS.filter((c) => c.diy && !oldHidden.has(c.id)).map((c) => c.id),
+        );
+        // `traffic` and `system` were default cards in v5, now split into
+        // `upload`/`download` and `lanip`/`memory`, so keep them hidden in v6.
+        keepVisibleDiy.delete('traffic');
+        keepVisibleDiy.delete('system');
+        this.dashOrder = [...DEFAULT_DASH_ORDER];
+        this.dashHidden = DEFAULT_DASH_HIDDEN.filter((id) => !keepVisibleDiy.has(id));
+        this.dashSizes = {};
+        this.saveDashLayout();
       } else if (migrated) {
         // Merged layout: default order, hidden choices preserved.
         this.dashOrder = [...DEFAULT_DASH_ORDER];
@@ -387,14 +433,24 @@ class AppStore {
     this.saveDashLayout();
   }
 
-  /** Update the size of a card (span is clamped to the grid's range). */
-  setDashCardSize(id: DashCardId, span: number, tall: boolean): void {
+  /** Update the size of a card (span and optional explicit pixel height are clamped). */
+  setDashCardSize(id: DashCardId, span: number, tall: boolean, height?: number | null): void {
     const wanted = Math.round(span);
-    const clamped = Number.isFinite(wanted)
+    const clampedSpan = Number.isFinite(wanted)
       ? Math.max(DASH_SPAN_MIN, Math.min(DASH_SPAN_MAX, wanted))
       : DASH_SPAN_MIN;
-    this.dashSizes[id] = { span: clamped, tall };
+    if (height != null && Number.isFinite(height)) {
+      const clampedHeight = Math.max(DASH_HEIGHT_MIN, Math.min(DASH_HEIGHT_MAX, Math.round(height)));
+      this.dashSizes[id] = { span: clampedSpan, tall: false, height: clampedHeight };
+    } else {
+      this.dashSizes[id] = { span: clampedSpan, tall };
+    }
     this.saveDashLayout();
+  }
+
+  /** Get the custom pixel height of a card (`null` for auto / row-span height). */
+  getDashCardHeight(id: DashCardId): number | null {
+    return this.dashSizes[id]?.height ?? null;
   }
 
   /** Drop the custom size of a card (back to the designed one). */
@@ -437,8 +493,16 @@ class AppStore {
   }
 
   go(tab: Tab, focusGroup?: string): void {
-    // Navigating is a page-level action: a dashboard drawer never survives it.
+    // Navigating is a page-level action: drawers, popovers and dashboard edit
+    // mode never survive switching to another menu item.
     this.drawer = null;
+    this.appearanceOpen = false;
+    if (tab !== 'dashboard') {
+      this.dashEditing = false;
+      this.dashLibraryOpen = false;
+      this.dashDragging = null;
+      this.dashDragOver = null;
+    }
     this.tab = tab;
     // Only meaningful for the 代理 page; never leak a stale target elsewhere.
     this.focusGroup = tab === 'proxies' ? (focusGroup ?? null) : null;
@@ -464,6 +528,8 @@ class AppStore {
 
   private toastSeq = 0;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
+  private toastRemainingMs = 0;
+  private toastStartedAt = 0;
   /** Single poll loop (status + traffic + metrics + proxies), see `pollTick`. */
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private pollBusy = false;
@@ -497,19 +563,125 @@ class AppStore {
     if (this.totalUp !== 0) this.totalUp = 0;
     if (this.totalDown !== 0) this.totalDown = 0;
     if (Object.keys(this.proxies).length) this.proxies = {};
+    if (Object.keys(this.proxyDelays).length) this.proxyDelays = {};
+    if (Object.keys(this.testingProxyGroups).length) this.testingProxyGroups = {};
+    this.autoTestedGroups.clear();
     if (this.connections.length) this.connections = [];
   }
 
-  notify(kind: Toast['kind'], text: string): void {
+  private seedDelaysFromProxies(map: ProxyMap): void {
+    let next: Record<string, number> | null = null;
+    for (const [name, entry] of Object.entries(map)) {
+      if (name in this.proxyDelays) continue;
+      const history = entry.history;
+      if (!history?.length) continue;
+      const latest = history[history.length - 1]?.delay;
+      if (typeof latest === 'number' && latest > 0) {
+        if (!next) next = { ...this.proxyDelays };
+        next[name] = latest;
+      }
+    }
+    if (next) this.proxyDelays = next;
+  }
+
+  setProxyDelay(name: string, ms: number): void {
+    this.proxyDelays = { ...this.proxyDelays, [name]: ms };
+  }
+
+  mergeProxyDelays(map: Record<string, number>): void {
+    if (!Object.keys(map).length) return;
+    this.proxyDelays = { ...this.proxyDelays, ...map };
+  }
+
+  async testProxyGroup(
+    group: string,
+    opts?: { silent?: boolean; auto?: boolean },
+  ): Promise<Record<string, number> | null> {
+    if (!this.kernelIsRunning() || this.testingProxyGroups[group]) return null;
+    const session = this.sessionId;
+    this.autoTestedGroups.add(group);
+    this.testingProxyGroups = { ...this.testingProxyGroups, [group]: true };
+    try {
+      const map = await api.groupDelay(
+        group,
+        'https://www.gstatic.com/generate_204',
+        api.DELAY_TIMEOUT_MS,
+      );
+      if (session !== this.sessionId) return null;
+      this.mergeProxyDelays(map);
+      if (!opts?.silent) {
+        this.notify('ok', `已测速 ${group}（${Object.keys(map).length} 个节点）`);
+      }
+      return map;
+    } catch (e) {
+      if (!opts?.silent && !opts?.auto) {
+        this.notify('err', `整组测速失败：${e instanceof Error ? e.message : String(e)}`);
+      }
+      return null;
+    } finally {
+      const next = { ...this.testingProxyGroups };
+      delete next[group];
+      this.testingProxyGroups = next;
+    }
+  }
+
+  ensureGroupDelaysForSort(group: string): void {
+    if (
+      !this.kernelIsRunning() ||
+      this.nodeSortMode !== 'delay' ||
+      this.autoTestedGroups.has(group) ||
+      this.testingProxyGroups[group]
+    ) {
+      return;
+    }
+    void this.testProxyGroup(group, { silent: true, auto: true });
+  }
+
+  notify(
+    kind: Toast['kind'],
+    text: string,
+    opts?: { detail?: string; badges?: ToastBadge[]; durationMs?: number },
+  ): void {
     this.toastSeq += 1;
-    this.toast = { kind, text, id: this.toastSeq };
+    const durationMs = opts?.durationMs ?? (kind === 'err' ? 5500 : 3600);
+    this.toast = {
+      kind,
+      text,
+      detail: opts?.detail,
+      badges: opts?.badges,
+      durationMs,
+      id: this.toastSeq,
+    };
+    this.toastRemainingMs = durationMs;
+    this.toastStartedAt = Date.now();
     if (this.toastTimer) clearTimeout(this.toastTimer);
     this.toastTimer = setTimeout(() => {
       this.toast = null;
-    }, kind === 'err' ? 6000 : 3200);
+      this.toastTimer = null;
+    }, durationMs);
+  }
+
+  pauseToast(): void {
+    if (!this.toast || !this.toastTimer) return;
+    clearTimeout(this.toastTimer);
+    this.toastTimer = null;
+    this.toastRemainingMs = Math.max(800, this.toastRemainingMs - (Date.now() - this.toastStartedAt));
+  }
+
+  resumeToast(): void {
+    if (!this.toast || this.toastTimer) return;
+    this.toastStartedAt = Date.now();
+    this.toastTimer = setTimeout(() => {
+      this.toast = null;
+      this.toastTimer = null;
+    }, this.toastRemainingMs);
   }
 
   dismissToast(): void {
+    if (this.toastTimer) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
     this.toast = null;
   }
 
@@ -747,6 +919,7 @@ class AppStore {
     if (!this.kernelIsRunning()) return;
     this.seq.proxies += 1;
     this.proxies = map;
+    this.seedDelaysFromProxies(map);
   }
 
   /** Refresh the proxy map (dashboard speed test + group shortcuts). */
@@ -760,6 +933,7 @@ class AppStore {
       const map = await api.listProxies();
       if (seq !== this.seq.proxies || !this.kernelIsRunning()) return;
       this.proxies = map;
+      this.seedDelaysFromProxies(map);
     } catch {
       /* kernel may be transitioning */
     }
@@ -988,6 +1162,8 @@ class AppStore {
     closeAction?: api.CloseAction;
     floatingEnabled?: boolean;
     floatingPos?: [number, number];
+    autoCheckUpdates?: boolean;
+    skippedUpdateVersion?: string;
   }): Promise<boolean> {
     const next = await this.run('保存设置', () => api.appPrefsSet(patch));
     if (next) {
@@ -995,6 +1171,153 @@ class AppStore {
       return true;
     }
     return false;
+  }
+
+  hasAppUpdate(): boolean {
+    const st = this.appUpdate?.status;
+    return st === 'available' || st === 'downloading' || st === 'ready' || st === 'applying';
+  }
+
+  isAppUpdateSkipped(version: string | null | undefined = this.appUpdate?.latestVersion): boolean {
+    const skipped = this.prefs?.skipped_update_version?.trim().replace(/^v/i, '');
+    const target = version?.trim().replace(/^v/i, '');
+    return !!skipped && !!target && skipped.toLowerCase() === target.toLowerCase();
+  }
+
+  async loadAppUpdateStatus(): Promise<void> {
+    try {
+      this.appUpdate = await api.appUpdateStatus();
+      if (this.appUpdate.status === 'downloading') {
+        this.pollAppUpdateDownload();
+      }
+    } catch {
+      /* best effort */
+    }
+  }
+
+  async checkAppUpdates(opts?: { silent?: boolean; allowStartupPrompt?: boolean }): Promise<api.AppUpdateSnapshot | null> {
+    const silent = opts?.silent ?? false;
+    const allowStartupPrompt = opts?.allowStartupPrompt ?? false;
+    try {
+      if (!silent && this.appUpdate) {
+        this.appUpdate = { ...this.appUpdate, status: 'checking', message: '正在检查 GitHub 最新版本…' };
+      }
+      const snap = await api.appUpdateCheck();
+      this.appUpdate = snap;
+      if (snap.status === 'downloading') {
+        this.pollAppUpdateDownload();
+      }
+      if (allowStartupPrompt && this.updateStartupPromptPending) {
+        if (snap.status !== 'error' && snap.status !== 'checking') {
+          this.updateStartupPromptPending = false;
+          if ((snap.status === 'available' || snap.status === 'ready') && !this.isAppUpdateSkipped(snap.latestVersion)) {
+            this.updateModalOpen = true;
+          }
+        }
+      }
+      if (!silent) {
+        if (snap.status === 'available') {
+          this.notify('info', `发现新版本 v${snap.latestVersion}`, {
+            detail: snap.highlights?.purpose || '点击顶部版本提醒即可更新',
+          });
+        } else if (snap.status === 'ready') {
+          this.notify('ok', `新版本 v${snap.latestVersion} 已下载就绪`);
+        } else if (snap.status === 'up_to_date') {
+          this.notify('ok', snap.message || `已是最新版本（v${snap.currentVersion}）`);
+        } else if (snap.status === 'error') {
+          this.notify('err', snap.error || '检查更新失败');
+        }
+      }
+      return snap;
+    } catch (e) {
+      if (!silent) {
+        this.notify('err', `检查更新失败：${e instanceof Error ? e.message : String(e)}`);
+      }
+      return null;
+    }
+  }
+
+  async startAppUpdateDownload(): Promise<void> {
+    try {
+      const snap = await api.appUpdateDownload();
+      this.appUpdate = snap;
+      if (snap.status === 'downloading') {
+        this.pollAppUpdateDownload();
+      } else if (snap.status === 'error') {
+        this.notify('err', snap.error || '下载更新失败');
+      }
+    } catch (e) {
+      this.notify('err', `下载更新失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  private pollAppUpdateDownload(): void {
+    if (this.updatePollTimer) clearTimeout(this.updatePollTimer);
+    this.updatePollTimer = setTimeout(async () => {
+      this.updatePollTimer = null;
+      try {
+        const snap = await api.appUpdateStatus();
+        this.appUpdate = snap;
+        if (snap.status === 'downloading') {
+          this.pollAppUpdateDownload();
+        } else if (snap.status === 'ready') {
+          this.notify('ok', `v${snap.latestVersion} 下载校验完成`, {
+            detail: '点击「立即安装并重启」完成升级',
+          });
+        } else if (snap.status === 'error') {
+          this.notify('err', snap.error || '下载更新失败');
+        }
+      } catch {
+        if (this.appUpdate?.status === 'downloading') {
+          this.pollAppUpdateDownload();
+        }
+      }
+    }, 400);
+  }
+
+  async applyAppUpdate(): Promise<void> {
+    try {
+      const snap = await api.appUpdateApply();
+      this.appUpdate = snap;
+    } catch (e) {
+      this.notify('err', `安装更新失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  async skipAppUpdateVersion(version: string): Promise<void> {
+    if (!version) return;
+    await this.setPrefs({ skippedUpdateVersion: version });
+    this.updateModalOpen = false;
+  }
+
+  startAutoUpdateLoop(): void {
+    this.stopAutoUpdateLoop();
+    void this.loadAppUpdateStatus();
+    if (this.prefs && !this.prefs.auto_check_updates) return;
+    const tick = async () => {
+      this.autoUpdateTimer = null;
+      if (this.prefs && !this.prefs.auto_check_updates) return;
+      const st = this.appUpdate?.status;
+      if (st !== 'downloading' && st !== 'applying') {
+        await this.checkAppUpdates({
+          silent: true,
+          allowStartupPrompt: this.updateStartupPromptPending,
+        });
+      }
+      this.autoUpdateTimer = setTimeout(() => void tick(), 3_600_000);
+    };
+    this.autoUpdateTimer = setTimeout(() => void tick(), 2500);
+  }
+
+  stopAutoUpdateLoop(): void {
+    if (this.autoUpdateTimer) {
+      clearTimeout(this.autoUpdateTimer);
+      this.autoUpdateTimer = null;
+    }
+    if (this.updatePollTimer) {
+      clearTimeout(this.updatePollTimer);
+      this.updatePollTimer = null;
+    }
   }
 
   async refreshStats(): Promise<void> {

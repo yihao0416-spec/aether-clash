@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { fade, fly, scale } from 'svelte/transition';
+  import { cubicOut } from 'svelte/easing';
   import { listen } from '@tauri-apps/api/event';
   import { store, kernelStateLabel, ruleModeLabel, type Tab } from './lib/store.svelte';
   import {
@@ -14,6 +16,7 @@
   } from './lib/theme.svelte';
   import { formatRate } from './lib/format';
   import Icon from './lib/Icon.svelte';
+  import UpdateModal from './lib/UpdateModal.svelte';
   import brandIcon from './assets/brand-icon.png';
   import * as api from './lib/ipc';
   import * as win from './lib/window';
@@ -83,7 +86,10 @@
     // (the main window is always visible, unlike the floating ball, which owns
     // its own visibility-driven lifecycle).
     void store.bootstrap().then(() => {
-      if (!disposed) store.startPolling();
+      if (!disposed) {
+        store.startPolling();
+        store.startAutoUpdateLoop();
+      }
     });
     void win.isMaximized().then((v) => (maximized = v));
     // The Rust side refuses every close request while `close_action` is `ask`
@@ -103,6 +109,7 @@
     return () => {
       disposed = true;
       store.stopPolling();
+      store.stopAutoUpdateLoop();
       store.disposeTheme();
       void unlisten.then((off) => off());
       void unlistenVpnSync.then((off) => off());
@@ -156,7 +163,12 @@
       ? 'ok'
       : store.status?.kernel_state === 'failed'
         ? 'bad'
-        : 'warn',
+        : store.status?.kernel_state === 'starting' ||
+            store.status?.kernel_state === 'verifying' ||
+            store.status?.kernel_state === 'reloading' ||
+            store.status?.kernel_state === 'rolling_back'
+          ? 'warn'
+          : 'idle',
   );
   let stateText = $derived(
     store.status ? (kernelStateLabel[store.status.kernel_state] ?? store.status.kernel_state) : '未连接',
@@ -188,7 +200,19 @@
     <div class="tb-brand" data-tauri-drag-region>
       <img class="tb-logo" src={brandIcon} alt="" width="18" height="18" data-tauri-drag-region />
       <span class="tb-name" data-tauri-drag-region>Aether Clash</span>
-      <span class="tb-ver num" data-tauri-drag-region>v{store.info?.version ?? '—'}</span>
+      <button
+        type="button"
+        class="tb-ver num"
+        title={store.hasAppUpdate() ? `发现新版本 v${store.appUpdate?.latestVersion}（点击查看）` : '点击检查应用更新'}
+        onclick={() => {
+          store.updateModalOpen = true;
+          if (!store.appUpdate || store.appUpdate.status === 'idle') {
+            void store.checkAppUpdates();
+          }
+        }}
+      >
+        v{store.info?.version ?? '—'}
+      </button>
     </div>
 
     <button
@@ -198,7 +222,7 @@
       aria-label="内核状态与实时速率，点击查看流量统计"
       onclick={() => store.go('traffic')}
     >
-      <span class="dot {stateCls}"></span>
+      <span class="dot {stateCls}" class:pulse={stateCls === 'ok'}></span>
       <span class="tb-state">{stateText}</span>
       {#if kernelRunning}
         <span class="tb-mode">{ruleModeLabel(store.ruleMode)}</span>
@@ -208,6 +232,25 @@
         </span>
       {/if}
     </button>
+
+    {#if store.hasAppUpdate() && store.appUpdate}
+      {@const upd = store.appUpdate}
+      <button
+        type="button"
+        class="tb-update num"
+        class:ready={upd.status === 'ready'}
+        title="点击查看更新详情"
+        onclick={() => (store.updateModalOpen = true)}
+      >
+        {#if upd.status === 'ready'}
+          <Icon name="check" size={11} />更新就绪 v{upd.latestVersion}
+        {:else if upd.status === 'downloading'}
+          <Icon name="download" size={11} />下载中 {upd.percent}%
+        {:else}
+          <Icon name="upload" size={11} />新版本 v{upd.latestVersion}
+        {/if}
+      </button>
+    {/if}
 
     <span class="tb-spacer" data-tauri-drag-region></span>
 
@@ -283,6 +326,9 @@
           >
             <Icon name={item.icon} size={18} />
             {#if !collapsed}<span>{item.label}</span>{/if}
+            {#if item.id === 'settings' && store.hasAppUpdate() && !store.isAppUpdateSkipped()}
+              <span class="nav-dot" aria-label="有新版本"></span>
+            {/if}
           </button>
         {/each}
       </nav>
@@ -290,19 +336,23 @@
 
     <div class="main">
       <main class="content scroll" bind:this={contentEl}>
-        {#if store.tab === 'dashboard'}
-          <Dashboard />
-        {:else if store.tab === 'proxies'}
-          <Proxies />
-        {:else if store.tab === 'profiles'}
-          <Profiles />
-        {:else if store.tab === 'traffic'}
-          <Traffic />
-        {:else if store.tab === 'logs'}
-          <Logs />
-        {:else}
-          <Settings />
-        {/if}
+        {#key store.tab}
+          <div class="page-stage">
+            {#if store.tab === 'dashboard'}
+              <Dashboard />
+            {:else if store.tab === 'proxies'}
+              <Proxies />
+            {:else if store.tab === 'profiles'}
+              <Profiles />
+            {:else if store.tab === 'traffic'}
+              <Traffic />
+            {:else if store.tab === 'logs'}
+              <Logs />
+            {:else}
+              <Settings />
+            {/if}
+          </div>
+        {/key}
       </main>
     </div>
   </div>
@@ -315,8 +365,14 @@
       aria-label="关闭外观面板"
       onclick={() => (store.appearanceOpen = false)}
     ></button>
-    <dialog class="appearance" open aria-label="外观设置">
-      <div class="row">
+    <dialog
+      class="appearance"
+      open
+      aria-label="外观设置"
+      in:fly={{ y: -10, duration: 220, easing: cubicOut }}
+      out:fade={{ duration: 130 }}
+    >
+      <div class="row appearance-head">
         <h2>外观</h2>
         <span class="spacer"></span>
         <button type="button" class="round-btn sm" aria-label="关闭" onclick={() => (store.appearanceOpen = false)}>
@@ -442,9 +498,16 @@
       type="button"
       class="close-backdrop"
       aria-label="取消关闭"
+      transition:fade={{ duration: 160 }}
       onclick={() => (closeAsk = false)}
     ></button>
-    <dialog class="close-dialog" open aria-label="关闭 Aether Clash">
+    <dialog
+      class="close-dialog"
+      open
+      aria-label="关闭 Aether Clash"
+      in:scale={{ start: 0.94, duration: 200, easing: cubicOut }}
+      out:fade={{ duration: 120 }}
+    >
       <div class="row">
         <h2>关闭 Aether Clash</h2>
       </div>
@@ -469,11 +532,55 @@
     </dialog>
   {/if}
 
+  {#if store.updateModalOpen}
+    <UpdateModal />
+  {/if}
+
   {#if store.toast}
-    <button type="button" class="toast {store.toast.kind}" aria-live="polite" onclick={() => store.dismissToast()}>
-      <Icon name={store.toast.kind === 'err' ? 'alert' : store.toast.kind === 'ok' ? 'check' : 'info'} size={16} />
-      <span>{store.toast.text}</span>
-    </button>
+    {#key store.toast.id}
+      <div
+        class="toast {store.toast.kind}"
+        role={store.toast.kind === 'err' ? 'alert' : 'status'}
+        aria-live="polite"
+        in:fly={{ y: 20, duration: 260, easing: cubicOut }}
+        out:fly={{ y: 14, duration: 180, easing: cubicOut }}
+        onpointerenter={() => store.pauseToast()}
+        onpointerleave={() => store.resumeToast()}
+      >
+        <span class="toast-ico" aria-hidden="true">
+          <Icon name={store.toast.kind === 'err' ? 'alert' : store.toast.kind === 'ok' ? 'check' : 'info'} size={15} />
+        </span>
+        <div class="toast-body">
+          <span class="toast-text">{store.toast.text}</span>
+          {#if store.toast.detail}
+            <span class="toast-detail">{store.toast.detail}</span>
+          {/if}
+          {#if store.toast.badges?.length}
+            <div class="toast-badges">
+              {#each store.toast.badges as b, i (i)}
+                <span class="badge small {b.ok ? 'soft-ok' : 'soft-bad'}" title={b.title}>
+                  <Icon name={b.ok ? 'check' : 'x'} size={9} />{b.label}
+                </span>
+              {/each}
+            </div>
+          {/if}
+        </div>
+        <button
+          type="button"
+          class="toast-close"
+          title="关闭"
+          aria-label="关闭提示"
+          onclick={() => store.dismissToast()}
+        >
+          <Icon name="x" size={13} />
+        </button>
+        <span
+          class="toast-bar"
+          style={`animation-duration:${store.toast.durationMs}ms`}
+          aria-hidden="true"
+        ></span>
+      </div>
+    {/key}
   {/if}
 </div>
 
@@ -530,6 +637,64 @@
     font-size: calc(10.5px * var(--ui-scale));
     color: var(--faint);
     white-space: nowrap;
+    padding: 2px 6px;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+  }
+
+  .tb-ver:hover:not(:disabled) {
+    background: var(--card-2);
+    color: var(--text);
+  }
+
+  .tb-update {
+    flex: none;
+    height: 22px;
+    margin-left: 6px;
+    padding: 0 9px;
+    gap: 4px;
+    border: 1px solid var(--primary-ring);
+    border-radius: 999px;
+    background: var(--primary-soft);
+    color: var(--primary);
+    font-size: calc(10.5px * var(--ui-scale));
+    font-weight: 650;
+    animation: nav-pill-in 0.24s var(--ease-bounce) both;
+  }
+
+  .tb-update:hover:not(:disabled) {
+    background: var(--primary);
+    color: var(--on-primary);
+    border-color: transparent;
+  }
+
+  .tb-update.ready {
+    border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+    background: var(--ok-soft);
+    color: var(--ok);
+  }
+
+  .tb-update.ready:hover:not(:disabled) {
+    background: var(--ok);
+    color: var(--ok-ink);
+  }
+
+  .nav-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--primary);
+    margin-left: auto;
+    flex: none;
+    animation: dot-pulse 2.2s ease-out infinite;
+  }
+
+  .shell.collapsed .nav-dot {
+    position: absolute;
+    top: 7px;
+    right: 10px;
+    margin-left: 0;
   }
 
   /* Status capsule: kernel state · outbound mode · live rates (click → 流量统计). */
@@ -683,13 +848,14 @@
   }
 
   .nav-item {
+    position: relative;
     justify-content: flex-start;
     gap: 10px;
     background: transparent;
     border: none;
     color: var(--muted);
     padding: 8px 10px;
-    border-radius: 999px;
+    border-radius: 12px;
     font-weight: 550;
     font-size: calc(12.5px * var(--ui-scale));
     width: 100%;
@@ -705,6 +871,43 @@
     color: var(--text-strong);
   }
 
+  .nav-item.active::before {
+    content: '';
+    position: absolute;
+    left: 2px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 3px;
+    height: 16px;
+    border-radius: 999px;
+    background: var(--primary);
+    animation: nav-pill-in 0.24s var(--ease-bounce) both;
+  }
+
+  @keyframes nav-pill-in {
+    from {
+      opacity: 0;
+      transform: translateY(-50%) scaleY(0.35);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(-50%) scaleY(1);
+    }
+  }
+
+  .nav-item:hover:not(:disabled) :global(.icon) {
+    transform: scale(1.08);
+  }
+
+  .nav-item :global(.icon) {
+    transition: transform 0.18s var(--ease-bounce), color 0.14s ease;
+  }
+
+  :global(html[data-theme='light']) .nav-item.active {
+    background: var(--card);
+    box-shadow: var(--shadow-sm);
+  }
+
   .nav-item.active :global(.icon) {
     color: var(--primary);
   }
@@ -712,6 +915,10 @@
   .shell.collapsed .nav-item {
     justify-content: center;
     padding: 8px 0;
+  }
+
+  .shell.collapsed .nav-item.active::before {
+    left: 0;
   }
 
   .main {
@@ -729,6 +936,25 @@
     padding: 8px 16px 16px;
     flex: 1;
     min-height: 0;
+  }
+
+  .page-stage {
+    display: flex;
+    flex-direction: column;
+    flex: 1 0 auto;
+    width: 100%;
+    animation: page-in 0.2s var(--ease-spring) backwards;
+  }
+
+  @keyframes page-in {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
   }
 
   /* ---- appearance popover ---- */
@@ -768,6 +994,7 @@
     max-width: calc(100vw - 32px);
     max-height: calc(100vh - 56px);
     overflow-y: auto;
+    scrollbar-gutter: stable;
     background: var(--card);
     color: var(--text);
     border: 1px solid var(--line-strong);
@@ -778,6 +1005,11 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+  }
+
+  .appearance-head {
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--line);
   }
 
   .field {
@@ -900,33 +1132,109 @@
     padding: 0;
   }
 
-  /* ---- toast ---- */
+  /* ---- floating toast ---- */
   .toast {
+    --toast-tone: var(--primary);
     position: fixed;
-    right: 18px;
-    bottom: 18px;
-    max-width: 420px;
-    padding: 11px 15px;
-    border-radius: var(--radius-inner);
+    right: 20px;
+    bottom: 20px;
+    min-width: 240px;
+    max-width: min(440px, calc(100vw - 40px));
+    padding: 11px 12px 13px;
+    border-radius: 16px;
     font-size: calc(12.5px * var(--ui-scale));
-    cursor: pointer;
-    box-shadow: var(--shadow);
-    border: none;
-    background: var(--card-2);
+    box-shadow: 0 16px 38px rgba(0, 0, 0, 0.22), 0 2px 8px rgba(0, 0, 0, 0.12);
+    border: 1px solid color-mix(in srgb, var(--toast-tone) 26%, var(--line-strong));
+    background: color-mix(in srgb, var(--card) 86%, transparent);
+    backdrop-filter: blur(18px) saturate(1.25);
     color: var(--text);
     z-index: var(--z-toast);
-    justify-content: flex-start;
-    text-align: left;
-    white-space: normal;
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    overflow: hidden;
   }
 
-  .toast.ok { color: var(--ok); }
-  .toast.err { color: var(--bad); }
-  .toast.info { color: var(--primary); }
+  .toast.ok { --toast-tone: var(--ok); }
+  .toast.err { --toast-tone: var(--bad); }
+  .toast.info { --toast-tone: var(--primary); }
 
-  .toast:hover,
-  .toast:active {
+  .toast-ico {
+    width: 26px;
+    height: 26px;
+    border-radius: 999px;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: color-mix(in srgb, var(--toast-tone) 15%, transparent);
+    color: var(--toast-tone);
+  }
+
+  .toast-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding-top: 2px;
+  }
+
+  .toast-text {
+    font-weight: 600;
+    line-height: 1.38;
+    color: var(--text-strong);
+    overflow-wrap: anywhere;
+  }
+
+  .toast-detail {
+    font-size: calc(11.5px * var(--ui-scale));
+    line-height: 1.4;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+
+  .toast-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 3px;
+  }
+
+  .toast-close {
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    flex: none;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--muted);
+  }
+
+  .toast-close:hover:not(:disabled) {
     background: var(--card-2);
-    transform: none;
+    color: var(--text-strong);
+  }
+
+  .toast-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 2.5px;
+    background: var(--toast-tone);
+    opacity: 0.72;
+    transform-origin: left center;
+    animation: toast-bar linear forwards;
+  }
+
+  .toast:hover .toast-bar {
+    animation-play-state: paused;
+  }
+
+  @keyframes toast-bar {
+    from { transform: scaleX(1); }
+    to { transform: scaleX(0); }
   }
 </style>

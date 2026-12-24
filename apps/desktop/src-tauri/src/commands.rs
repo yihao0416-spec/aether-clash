@@ -256,6 +256,15 @@ pub fn refresh_profile(state: tauri::State<'_, AppState>, id: String) -> UpdateR
 }
 
 #[tauri::command]
+pub fn refresh_profile_metadata(
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    let getter = aether_sys::SysHttpGetter;
+    state.workflow.refresh_profile_metadata(&id, &getter)
+}
+
+#[tauri::command]
 pub fn scan_vpn_profiles(state: tauri::State<'_, AppState>) -> VpnScanReport {
     state.workflow.scan_vpn_profiles()
 }
@@ -265,6 +274,13 @@ pub fn scan_vpn_profiles(state: tauri::State<'_, AppState>) -> VpnScanReport {
 #[tauri::command]
 pub fn sync_local_file(state: tauri::State<'_, AppState>, id: String) -> LocalImportReport {
     state.workflow.sync_local_file(&id)
+}
+
+/// Move a locally discovered profile into the user's own subscription list
+/// (`我的订阅`) without restarting or switching the active kernel.
+#[tauri::command]
+pub fn adopt_local_profile(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
+    state.workflow.adopt_local_profile(&id)
 }
 
 /// After an apply attempt: on success (re)attach the traffic/log collectors; on
@@ -720,6 +736,8 @@ pub fn app_prefs_set(
     close_action: Option<crate::prefs::CloseAction>,
     floating_enabled: Option<bool>,
     floating_pos: Option<(i32, i32)>,
+    auto_check_updates: Option<bool>,
+    skipped_update_version: Option<String>,
 ) -> Result<crate::prefs::AppPrefs, String> {
     state.update_prefs(|next| {
         if let Some(v) = auto_start_kernel {
@@ -737,11 +755,26 @@ pub fn app_prefs_set(
         if let Some(v) = floating_pos {
             next.floating_pos = Some(v);
         }
+        if let Some(v) = auto_check_updates {
+            next.auto_check_updates = v;
+        }
+        if let Some(v) = skipped_update_version {
+            let trimmed = v.trim();
+            next.skipped_update_version = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
     })
 }
 
 #[tauri::command]
-pub fn app_close_to_tray(app: tauri::AppHandle) -> Result<(), String> {
+pub fn app_close_to_tray(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    crate::flush_main_window_bounds(&state);
     if let Some(window) = app.get_webview_window("main") {
         window.hide().map_err(|e| e.to_string())?;
     }
@@ -756,11 +789,92 @@ pub async fn app_quit(app: tauri::AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         // Restore the system proxy (ownership-checked), stop TUN and the kernel.
         let state = app.state::<AppState>();
+        crate::flush_main_window_bounds(&state);
         crate::modes::shutdown(&state);
         app.exit(0);
     })
     .await
     .map_err(|e| format!("退出任务失败：{e}"))
+}
+
+// ---------------------------------------------------------------------------
+// App self-update (GitHub Releases)
+// ---------------------------------------------------------------------------
+
+fn running_proxy_hint(state: &AppState) -> Option<String> {
+    let active = state.workflow.kernel.active_kernel();
+    if active == crate::kernel::ActiveKernel::None {
+        None
+    } else {
+        Some(format!("127.0.0.1:{}", state.workflow.kernel.mixed_port()))
+    }
+}
+
+#[tauri::command]
+pub fn app_update_status(state: tauri::State<'_, AppState>) -> crate::app_update::AppUpdateSnapshot {
+    state.app_updater.snapshot()
+}
+
+#[tauri::command]
+pub async fn app_update_check(
+    app: tauri::AppHandle,
+) -> Result<crate::app_update::AppUpdateSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let proxy = running_proxy_hint(&state);
+        state.app_updater.check_for_updates(proxy.as_deref())
+    })
+    .await
+    .map_err(|e| format!("检查更新任务失败：{e}"))
+}
+
+#[tauri::command]
+pub fn app_update_download(
+    state: tauri::State<'_, AppState>,
+) -> Result<crate::app_update::AppUpdateSnapshot, String> {
+    let proxy = running_proxy_hint(&state);
+    state.app_updater.start_download(proxy)
+}
+
+#[tauri::command]
+pub fn app_update_apply(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<crate::app_update::AppUpdateSnapshot, String> {
+    let snap = state.app_updater.apply_update()?;
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let state = handle.state::<AppState>();
+        crate::flush_main_window_bounds(&state);
+        crate::modes::shutdown(&state);
+        handle.exit(0);
+    });
+    Ok(snap)
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") {
+        return Err("仅支持打开 https:// 链接".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd.exe")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败：{e}"))?;
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = trimmed;
+        Err("当前平台暂不支持打开外部链接".to_string())
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -11,12 +11,13 @@
   interface Props {
     title: string;
     subtitle?: string;
+    scrollable?: boolean;
     onclose: () => void;
     actions?: Snippet;
     children?: Snippet;
   }
 
-  let { title, subtitle = '', onclose, actions, children }: Props = $props();
+  let { title, subtitle = '', scrollable = true, onclose, actions, children }: Props = $props();
 
   let panelEl = $state<HTMLElement | undefined>(undefined);
   let previousFocus: HTMLElement | null = null;
@@ -46,6 +47,7 @@
     aria-label="关闭抽屉"
     tabindex="-1"
     onclick={onclose}
+    onwheel={(e) => e.preventDefault()}
   ></button>
 
   <!-- The sheet is a labelled modal dialog; focus starts on the sheet itself
@@ -73,7 +75,7 @@
         <div class="drawer-actions">{@render actions()}</div>
       {/if}
     </header>
-    <div class="drawer-body scroll">
+    <div class="drawer-body" class:scroll={scrollable} class:no-scroll={!scrollable}>
       {@render children?.()}
     </div>
   </div>
@@ -84,6 +86,7 @@
     position: fixed;
     inset: 0;
     z-index: var(--z-drawer);
+    overscroll-behavior: contain;
   }
 
   .drawer-backdrop {
@@ -129,7 +132,8 @@
     box-shadow: -28px 0 70px rgba(0, 0, 0, 0.36);
     overflow: hidden;
     outline: none;
-    animation: sheet-in 0.24s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+    overscroll-behavior: contain;
+    animation: sheet-in 0.28s cubic-bezier(0.22, 1, 0.36, 1) backwards;
   }
 
   :global(html[data-theme='light']) .drawer {
@@ -141,7 +145,8 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 14px 14px 12px;
+    padding: 14px 16px 12px;
+    border-bottom: 1px solid var(--line);
     min-width: 0;
   }
 
@@ -210,11 +215,18 @@
   .drawer-body {
     flex: 1;
     min-height: 0;
-    overflow-y: auto;
-    padding: 2px 14px 18px;
+    overflow-y: scroll;
+    scrollbar-gutter: stable;
+    overscroll-behavior: contain;
+    padding: 12px 16px 18px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 12px;
+  }
+
+  .drawer-body.no-scroll {
+    overflow: hidden;
+    scrollbar-gutter: auto;
   }
 
   @keyframes scrim-in {
@@ -224,6 +236,6 @@
 
   @keyframes sheet-in {
     from { transform: translateX(36px); opacity: 0; }
-    to { transform: translateX(0); opacity: 1; }
+    to { transform: none; opacity: 1; }
   }
 </style>

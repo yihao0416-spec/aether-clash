@@ -23,10 +23,13 @@
   } from '../lib/format';
   import { orderedProxyGroups, resolveOutbound } from '../lib/outbound';
   import Icon from '../lib/Icon.svelte';
+  import Flag from '../lib/Flag.svelte';
+  import Select from '../lib/Select.svelte';
+  import { detectCountryCode, stripFlagEmoji } from '../lib/flags';
   import ProxyDrawer from '../lib/ProxyDrawer.svelte';
   import ProfileDrawer from '../lib/ProfileDrawer.svelte';
   import * as api from '../lib/ipc';
-  import { DELAY_TIMEOUT_MS } from '../lib/ipc';
+  import { DELAY_TIMEOUT_MS, isPendingDiscovered } from '../lib/ipc';
   import type { RuleMode, ConnectionEntry } from '../lib/ipc';
 
   const RULE_MODES: RuleMode[] = ['rule', 'global', 'direct'];
@@ -54,10 +57,40 @@
   const serviceRun: { key: string; last: string } = { key: '', last: '' };
   let connTab = $state<'live' | 'recent'>('live');
   let copied = $state(false);
+  let refreshingConfig = $state(false);
+  let hoverWeekDay = $state<number | null>(null);
+  let dashRankDim = $state<'nodes' | 'domains'>('nodes');
+
+  function speedGauge(ms: number | null): { pct: number; color: string; label: string } {
+    if (ms === null) {
+      return {
+        pct: 0,
+        color: 'var(--faint)',
+        label: kernelRunning ? '点击测速' : '内核未运行',
+      };
+    }
+    if (ms < 0) return { pct: 100, color: 'var(--bad)', label: '连接超时' };
+    if (ms < 100) return { pct: Math.max(24, Math.min(96, 100 - ms * 0.25)), color: 'var(--ok)', label: '极速' };
+    if (ms < 200) return { pct: Math.max(24, 100 - ms * 0.22), color: 'var(--ok)', label: '良好' };
+    if (ms < 400) return { pct: Math.max(24, 100 - ms * 0.16), color: 'var(--warn)', label: '一般' };
+    return { pct: 24, color: 'var(--bad)', label: '较慢' };
+  }
+
+  function platformLabel(p: string | undefined): string {
+    if (!p) return '—';
+    const low = p.toLowerCase();
+    if (low === 'windows') return 'Windows';
+    if (low === 'macos' || low === 'darwin') return 'macOS';
+    if (low === 'linux') return 'Linux';
+    return p;
+  }
 
   let status = $derived(store.status);
   let activeProfile = $derived(
-    store.profiles.find((p) => p.meta.active) ?? store.profiles[0] ?? null,
+    store.profiles.find((p) => p.meta.active) ??
+      store.profiles.find((p) => !isPendingDiscovered(p)) ??
+      store.profiles[0] ??
+      null,
   );
   let latest = $derived(store.traffic.length ? store.traffic[store.traffic.length - 1] : null);
   let kernelRunning = $derived(
@@ -116,20 +149,18 @@
   // visibly follows the node / mode the user picked on the 代理 page.
   let heroSub = $derived(
     egress
-      ? `${egress.country_code ?? '—'} · ${currentNode ?? '出口 IP'}`
+      ? `${egress.country_code ?? '—'} · ${currentNode ? stripFlagEmoji(currentNode) : '出口 IP'}`
       : kernelRunning
         ? store.ruleMode === 'direct'
           ? '直连模式'
-          : '当前节点'
+          : currentNode
+            ? stripFlagEmoji(currentNode)
+            : '当前节点'
         : '内核未运行',
   );
-  let heroOrg = $derived(egress?.org ?? currentNode ?? '—');
-  /** Region code shown in the round badge (Windows has no flag emoji). */
-  let region = $derived(
-    egress?.country_code && /^[A-Za-z]{2}$/.test(egress.country_code)
-      ? egress.country_code.toUpperCase()
-      : '',
-  );
+  let heroOrg = $derived(egress?.org ?? (currentNode ? stripFlagEmoji(currentNode) : '—'));
+  /** Country/region code for the circular SVG flag (egress first, node name fallback). */
+  let heroFlagCode = $derived(detectCountryCode(egress?.country_code) ?? detectCountryCode(currentNode));
 
   // ---- Traffic card -----------------------------------------------------
   function clamp(v: number, lo: number, hi: number): number {
@@ -168,25 +199,41 @@
   let chartPeak = $derived(store.traffic.reduce((m, p) => Math.max(m, p.up, p.down), 0));
   let chartMax = $derived(Math.max(1024, chartPeak * 1.3));
 
+  let hoverUp = $state<number | null>(null);
+  let hoverDown = $state<number | null>(null);
+  let hoverDual = $state<number | null>(null);
+
+  function scrubIndex(e: PointerEvent, count: number): number | null {
+    if (count < 2) return null;
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    if (rect.width <= 0) return null;
+    const ratio = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+    return Math.round(ratio * (count - 1));
+  }
+
   function series(pick: (p: { up: number; down: number }) => number) {
     const pts = store.traffic;
     const w = 100;
     const h = 40;
-    if (pts.length < 2) return { line: '', area: '' };
+    if (pts.length < 2) return { line: '', area: '', coords: [] as { x: number; y: number; raw: number }[] };
     // Smooth the samples themselves (5-point binomial): one 12 KB/s sample
     // between idle ticks becomes a soft mound instead of a needle.
-    const values = smoothTraffic(pts.map(pick));
+    const rawValues = pts.map(pick);
+    const values = smoothTraffic(rawValues);
     const step = w / (values.length - 1);
     const coords = values.map((v, i) => ({
       x: i * step,
       y: h - 1.5 - Math.min(1, v / chartMax) * (h - 9),
+      raw: rawValues[i],
     }));
     const line = smoothPath(coords);
-    return { line, area: `${line} L${w},${h} L0,${h} Z` };
+    return { line, area: `${line} L${w},${h} L0,${h} Z`, coords };
   }
 
   let upSeries = $derived(series((p) => p.up));
   let downSeries = $derived(series((p) => p.down));
+  let upTip = $derived(upSeries.coords.length ? upSeries.coords[upSeries.coords.length - 1] : null);
+  let downTip = $derived(downSeries.coords.length ? downSeries.coords[downSeries.coords.length - 1] : null);
   let peakUp = $derived(store.traffic.length ? Math.max(...store.traffic.map((p) => p.up)) : 0);
   let peakDown = $derived(store.traffic.length ? Math.max(...store.traffic.map((p) => p.down)) : 0);
   let upNow = $derived(splitBytes(latest?.up ?? 0));
@@ -204,17 +251,22 @@
 
   /** Where the used part of the quota bar ends (0–100), 0 when unused/unknown. */
   let waveEnd = $derived(quotaBarWidth(used, total));
+  const WAVE_AMP = 2.05;
+  const WAVE_LENGTH = 7.4;
+
+  /** Y position on the sine wave for a given X, so the endpoint dot sits on the curve. */
+  let waveEndY = $derived(
+    waveEnd ? 4 - Math.sin((waveEnd / WAVE_LENGTH) * Math.PI * 2) * WAVE_AMP : 4,
+  );
 
   /** Sine wave for the used part of the quota bar (viewBox 100×8). */
   let wavePath = $derived.by(() => {
     if (!waveEnd) return '';
     // Always show a visible sliver: a hairline at 0.05% would read as "empty".
     const end = waveEnd;
-    const amp = 2.05;
-    const wavelength = 7.4;
     let d = '';
     for (let x = 0; x <= end + 0.01; x += 0.5) {
-      const y = 4 - Math.sin((x / wavelength) * Math.PI * 2) * amp;
+      const y = 4 - Math.sin((x / WAVE_LENGTH) * Math.PI * 2) * WAVE_AMP;
       d += `${x === 0 ? 'M' : 'L'}${x.toFixed(2)},${y.toFixed(2)} `;
     }
     return d.trim();
@@ -434,15 +486,22 @@
       store.go('profiles');
       return;
     }
-    // Applying a profile restarts the kernel: serialise it against the other
-    // kernel / proxy state changes.
-    const report = await store.runExclusive('刷新订阅', () => api.refreshProfile(id));
-    if (report) {
-      store.lastReport = report;
-      if (report.outcome.ok) store.notify('ok', '订阅已刷新');
-      else store.notify('err', `刷新失败：${report.error ?? '未知错误'}`);
-      await store.refreshProfiles();
-      await store.refreshStatus();
+    refreshingConfig = true;
+    const minSpin = new Promise((resolve) => setTimeout(resolve, 580));
+    try {
+      // Applying a profile restarts the kernel: serialise it against the other
+      // kernel / proxy state changes.
+      const report = await store.runExclusive('刷新订阅', () => api.refreshProfile(id));
+      await minSpin;
+      if (report) {
+        store.lastReport = report;
+        if (report.outcome.ok) store.notify('ok', '订阅已刷新');
+        else store.notify('err', `刷新失败：${report.error ?? '未知错误'}`);
+        await store.refreshProfiles();
+        await store.refreshStatus();
+      }
+    } finally {
+      refreshingConfig = false;
     }
   }
   // ---- Edit mode: pointer-based reorder + resize -------------------------
@@ -454,8 +513,10 @@
 
   /** Pointer travel (px) before a press becomes a drag. */
   const DRAG_THRESHOLD_PX = 6;
-  /** Vertical travel (px) of the corner handle that switches the double height. */
-  const TALL_THRESHOLD_PX = 72;
+  /** Vertical travel (px) before dragging the corner grip sets an explicit pixel height. */
+  const HEIGHT_DRAG_THRESHOLD_PX = 10;
+  /** Approximate vertical space used by edit-mode controls + bottom grip padding. */
+  const EDIT_CHROME_H = 78;
   /** Width choices offered by the size select (the corner handle can pick any). */
   const SPAN_OPTIONS: { span: number; label: string }[] = [
     { span: 3, label: '小 · 1/4 宽' },
@@ -469,6 +530,53 @@
     { span: 11, label: '11 列' },
     { span: 12, label: '通栏' },
   ];
+  const HEIGHT_PRESETS = [
+    { value: 'auto', label: '自动高度' },
+    { value: '160', label: '紧凑 · 160px' },
+    { value: '220', label: '标准 · 220px' },
+    { value: '280', label: '偏高 · 280px' },
+    { value: '360', label: '大号 · 360px' },
+    { value: '440', label: '超大 · 440px' },
+    { value: 'tall', label: '跨两行' },
+  ] as const;
+
+  function minCardHeight(id: DashCardId): number {
+    if (id === 'sysproxy' || id === 'tun' || id === 'outbound') return 58;
+    if (id === 'connections') return 200;
+    return 132;
+  }
+
+  function heightSelectValue(id: DashCardId): string {
+    const h = store.getDashCardHeight(id);
+    if (h !== null) {
+      return HEIGHT_PRESETS.some((p) => p.value === String(h)) ? String(h) : `px:${h}`;
+    }
+    return store.isDashCardTall(id) ? 'tall' : 'auto';
+  }
+
+  function heightOptionsFor(id: DashCardId): { value: string; label: string }[] {
+    const h = store.getDashCardHeight(id);
+    const list: { value: string; label: string }[] = HEIGHT_PRESETS.map((p) => ({
+      value: p.value,
+      label: p.label,
+    }));
+    if (h !== null && !HEIGHT_PRESETS.some((p) => p.value === String(h))) {
+      list.push({ value: `px:${h}`, label: `自定义 · ${h}px` });
+    }
+    return list;
+  }
+
+  function onHeightSelect(id: DashCardId, next: string): void {
+    const span = store.getDashCardSpan(id);
+    if (next === 'auto') {
+      store.setDashCardSize(id, span, false, null);
+    } else if (next === 'tall') {
+      store.setDashCardSize(id, span, true, null);
+    } else {
+      const px = Number.parseInt(next.replace(/^px:/, ''), 10);
+      if (Number.isFinite(px)) store.setDashCardSize(id, span, false, px);
+    }
+  }
 
   interface MoveDrag {
     kind: 'move';
@@ -488,6 +596,8 @@
     startY: number;
     span: number;
     tall: boolean;
+    startHeight: number;
+    heightActive: boolean;
     /** Width of one grid column at the moment the drag started. */
     columnWidth: number;
   }
@@ -544,10 +654,15 @@
     }
   }
 
-  function startResize(e: PointerEvent, id: DashCardId, el: HTMLElement): void {
+  function startResize(e: PointerEvent, id: DashCardId, handleEl: HTMLElement): void {
     if (!store.dashEditing || drag || e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
+    const cardEl = handleEl.closest<HTMLElement>('[data-card-id]');
+    const savedHeight = store.getDashCardHeight(id);
+    const measuredHeight = cardEl
+      ? Math.max(minCardHeight(id), Math.round(cardEl.getBoundingClientRect().height - EDIT_CHROME_H))
+      : minCardHeight(id);
     drag = {
       kind: 'resize',
       id,
@@ -556,11 +671,13 @@
       startY: e.clientY,
       span: store.getDashCardSpan(id),
       tall: store.isDashCardTall(id),
+      startHeight: savedHeight ?? measuredHeight,
+      heightActive: savedHeight !== null,
       columnWidth: Math.max(1, columnWidth()),
     };
     resizing = id;
     try {
-      el.setPointerCapture(e.pointerId);
+      handleEl.setPointerCapture(e.pointerId);
     } catch {
       /* see startDrag */
     }
@@ -580,13 +697,26 @@
       store.dashDragOver = cardAt(e.clientX, e.clientY);
       return;
     }
-    // Corner handle: horizontal travel picks the width (in grid columns),
-    // dragging clearly down / up switches the double height on / off.
-    const span = drag.span + Math.round((e.clientX - drag.startX) / drag.columnWidth);
+    // Corner arc grip: horizontal drag changes column span; vertical drag sets
+    // an exact pixel height (snapped to 8px increments).
+    const nextSpan = Math.max(
+      3,
+      Math.min(12, drag.span + Math.round((e.clientX - drag.startX) / drag.columnWidth)),
+    );
     const dy = e.clientY - drag.startY;
-    const tall = dy >= TALL_THRESHOLD_PX ? true : dy <= -TALL_THRESHOLD_PX ? false : drag.tall;
-    if (span !== store.getDashCardSpan(drag.id) || tall !== store.isDashCardTall(drag.id)) {
-      store.setDashCardSize(drag.id, span, tall);
+    if (!drag.heightActive && Math.abs(dy) >= HEIGHT_DRAG_THRESHOLD_PX) {
+      drag.heightActive = true;
+    }
+    if (drag.heightActive) {
+      const nextHeight = Math.max(
+        minCardHeight(drag.id),
+        Math.min(640, Math.round((drag.startHeight + dy) / 8) * 8),
+      );
+      if (nextSpan !== store.getDashCardSpan(drag.id) || nextHeight !== store.getDashCardHeight(drag.id)) {
+        store.setDashCardSize(drag.id, nextSpan, false, nextHeight);
+      }
+    } else if (nextSpan !== store.getDashCardSpan(drag.id)) {
+      store.setDashCardSize(drag.id, nextSpan, drag.tall, null);
     }
   }
 
@@ -626,9 +756,11 @@
     }
   });
 
-  /** Resize handlers (the select / checkbox in the card's edit strip). */
-  function handleResize(id: DashCardId, span: number, tall: boolean): void {
-    store.setDashCardSize(id, span, tall);
+  /** Width handler (preserving current height / tall mode). */
+  function handleWidthResize(id: DashCardId, span: number): void {
+    const h = store.getDashCardHeight(id);
+    if (h !== null) store.setDashCardSize(id, span, false, h);
+    else store.setDashCardSize(id, span, store.isDashCardTall(id), null);
   }
 
   /** Card library */
@@ -642,15 +774,20 @@
 
   function getCardDescription(id: string): string {
     const descriptions: Record<string, string> = {
-      status: '连接指挥：电源键、出口 IP 与出站模式',
-      traffic: '实时上下行速率与趋势曲线',
+      status: '连接指挥：状态、出口 IP 与电源键',
+      upload: '实时上传速率、峰值与曲线',
+      download: '实时下载速率、峰值与曲线',
+      outbound: '出站模式：规则 / 全局 / 直连',
+      traffic: '实时上下行双轨趋势曲线',
       sysproxy: '系统代理开关',
       tun: '虚拟网卡（TUN）开关',
-      services: '常用站点连通性测速',
+      lanip: '内网 IP 复制与混合端口',
       config: '当前订阅、流量配额与到期时间',
+      services: '常用站点连通性测速',
+      memory: '应用与内核内存占用',
       connections: '实时连接 / 最近请求列表',
       groups: '策略组快捷入口',
-      system: '内存占用、内网 IP 与混合端口',
+      system: '内存占用、内网 IP 与混合端口（合并）',
       today: '今日上传/下载流量统计',
       week: '近 7 天流量趋势图表',
       top_rank: '流量最高的节点或域名排行',
@@ -727,7 +864,7 @@
     <div class="editor-bar">
       <div class="row">
         <p class="hint" style="margin:0">
-          按住卡片拖动调整顺序；拖动卡片右下角的把手调整宽度（向下拖切换双倍高度）；✕ 移除卡片。
+          按住卡片拖动调整顺序；拖动右下角弧形把手自由调整宽高；✕ 移除卡片。
         </p>
         <span class="spacer"></span>
         <button type="button" class="sm" onclick={openLibrary}>
@@ -741,11 +878,15 @@
     {#each visible as id (id)}
       <!-- The card is a non-interactive <section>; the pointer handlers are the
            edit-mode drag source (the keyboard path is the 上移 / 下移 buttons). -->
+      {@const customH = store.getDashCardHeight(id)}
       <!-- svelte-ignore a11y_no_static_element_interactions, a11y_no_noninteractive_element_interactions -->
       <section
         class="tile span{store.getDashCardSpan(id)}"
-        class:tall={store.isDashCardTall(id)}
+        class:tall={customH === null && store.isDashCardTall(id)}
+        class:custom-h={customH !== null}
         class:compact={id === 'sysproxy' || id === 'tun'}
+        class:outbound-tile={id === 'outbound'}
+        class:groups-tile={id === 'groups'}
         class:switch-on={(id === 'sysproxy' && sysProxyOn) || (id === 'tun' && tunOn)}
         class:editing={store.dashEditing}
         class:has-table={id === 'connections'}
@@ -753,6 +894,7 @@
         class:drag-over={store.dashDragOver === id && store.dashDragging !== id}
         class:resizing={resizing === id}
         data-card-id={id}
+        style={customH !== null ? `--card-h:${customH}px` : undefined}
         onpointerdown={(e) => startDrag(e, id, e.currentTarget as HTMLElement)}
         onpointermove={moveDrag}
         onpointerup={endDrag}
@@ -762,36 +904,6 @@
           <div class="card-tools">
             <span class="muted small">{labelOf(id)}</span>
             <span class="spacer"></span>
-            <button type="button" class="round-btn sm" title="上移" aria-label="上移 {labelOf(id)}" onclick={() => store.moveDashCard(id, -1)}>
-              <Icon name="upload" size={12} />
-            </button>
-            <button type="button" class="round-btn sm" title="下移" aria-label="下移 {labelOf(id)}" onclick={() => store.moveDashCard(id, 1)}>
-              <Icon name="download" size={12} />
-            </button>
-            <button type="button" class="round-btn sm" title="移除卡片" aria-label="移除 {labelOf(id)}" onclick={() => store.removeDashCard(id)}>
-              <Icon name="x" size={12} />
-            </button>
-          </div>
-          <!-- Size controls (the corner handle is the mouse shortcut) -->
-          <div class="size-controls">
-            <select
-              class="size-select"
-              value={store.getDashCardSpan(id)}
-              aria-label="{labelOf(id)} 宽度"
-              onchange={(e) => handleResize(id, parseInt(e.currentTarget.value), store.isDashCardTall(id))}
-            >
-              {#each SPAN_OPTIONS as o (o.span)}
-                <option value={o.span}>{o.label}</option>
-              {/each}
-            </select>
-            <label class="tall-toggle">
-              <input
-                type="checkbox"
-                checked={store.isDashCardTall(id)}
-                onchange={(e) => handleResize(id, store.getDashCardSpan(id), e.currentTarget.checked)}
-              />
-              <span class="muted small">双倍高度</span>
-            </label>
             {#if store.dashSizes[id]}
               <button
                 type="button"
@@ -803,35 +915,66 @@
                 <Icon name="reset" size={12} />
               </button>
             {/if}
+            <button type="button" class="round-btn sm" title="上移" aria-label="上移 {labelOf(id)}" onclick={() => store.moveDashCard(id, -1)}>
+              <Icon name="upload" size={12} />
+            </button>
+            <button type="button" class="round-btn sm" title="下移" aria-label="下移 {labelOf(id)}" onclick={() => store.moveDashCard(id, 1)}>
+              <Icon name="download" size={12} />
+            </button>
+            <button type="button" class="round-btn sm" title="移除卡片" aria-label="移除 {labelOf(id)}" onclick={() => store.removeDashCard(id)}>
+              <Icon name="x" size={12} />
+            </button>
           </div>
-          <!-- The handle captures the pointer; move / up bubble up to the card,
-               which owns the single drag state. -->
+          <!-- Width + height controls (the curved corner grip is the mouse shortcut) -->
+          <div class="size-controls">
+            <Select
+              size="sm"
+              ariaLabel="{labelOf(id)} 宽度"
+              value={String(store.getDashCardSpan(id))}
+              options={SPAN_OPTIONS.map((o) => ({ value: String(o.span), label: o.label }))}
+              onchange={(next) => handleWidthResize(id, Number.parseInt(next, 10))}
+            />
+            <Select
+              size="sm"
+              ariaLabel="{labelOf(id)} 高度"
+              value={heightSelectValue(id)}
+              options={heightOptionsFor(id)}
+              onchange={(next) => onHeightSelect(id, next)}
+            />
+          </div>
+          {#if resizing === id}
+            <span class="resize-badge num" aria-hidden="true">
+              {store.getDashCardSpan(id)} 列 · {customH !== null ? `${customH}px` : store.isDashCardTall(id) ? '跨两行' : '自动高'}
+            </span>
+          {/if}
+          <!-- Sleek curved arc grip: drag horizontally for width, vertically for height. -->
           <button
             type="button"
             class="resize-handle"
-            title="拖动调整宽度；向下拖切换双倍高度"
-            aria-label="调整 {labelOf(id)} 的大小"
+            title="拖动调整宽度与高度"
+            aria-label="调整 {labelOf(id)} 的宽度与高度"
             onpointerdown={(e) => startResize(e, id, e.currentTarget as HTMLElement)}
-          ></button>
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <path d="M13 5.5A7.5 7.5 0 0 1 5.5 13" />
+            </svg>
+          </button>
         {/if}
 
         {#if id === 'status'}
-          <!-- Aether Clash's own command card: status, exit, prism power key and
-               the outbound mode in one place (no separate floating strip). -->
+          <!-- Aether Clash's own command card: status, flag + exit IP, meta & flat prism power key. -->
           <div class="hero">
             <div class="hero-info">
               <div class="tile-head">
                 <Icon name="shield" size={14} />
-                <span class="label">连接指挥</span>
-                <span class="badge {stateCls}"><span class="dot {stateCls}"></span>{stateLabel}</span>
+                <span class="label">状态</span>
+                <span class="badge {stateCls}"><span class="dot {stateCls}" class:pulse={stateCls === 'ok'}></span>{stateLabel}</span>
               </div>
               <div class="hero-main">
-                <span class="flag" aria-hidden="true">
-                  {#if region}{region}{:else}<Icon name="globe" size={15} />{/if}
-                </span>
+                <Flag code={heroFlagCode} size={40} shape="circle" />
                 <div class="hero-text">
                   <strong class="hero-ip num ellipsis" title={heroValue}>{heroValue}</strong>
-                  <span class="muted small ellipsis">{heroSub}</span>
+                  <span class="muted small ellipsis" title={heroSub}>{heroSub}</span>
                 </div>
               </div>
               <div class="hero-meta">
@@ -867,18 +1010,109 @@
               <span class="prism-caption muted small">{kernelRunning ? '运行中' : '点击启动'}</span>
             </div>
           </div>
-          <div class="pills modes" role="group" aria-label="出站模式">
-            {#each RULE_MODES as m (m)}
-              <button
-                type="button"
-                class={store.ruleMode === m ? 'active' : ''}
-                disabled={!kernelRunning}
-                onclick={() => store.setRuleMode(m)}
-              >
-                <Icon name={m === 'rule' ? 'layers' : m === 'global' ? 'globe' : 'link'} size={13} />
-                {ruleModeLabel(m)}
-              </button>
-            {/each}
+        {:else if id === 'upload'}
+          <div class="tile-head">
+            <Icon name="upload" size={13} />
+            <span class="label">上传</span>
+            <span class="spacer"></span>
+            <span class="muted small num">峰值 {formatRate(peakUp)}</span>
+          </div>
+          <div class="rate-stat">
+            <div class="figure num rate-up">{upNow.value}<span class="unit">{upNow.unit}/s</span></div>
+            <span class="muted small num">累计 {store.stats ? formatBytes(store.stats.total.up) : '—'}</span>
+          </div>
+          <div
+            class="spark-wrap interactive"
+            role="presentation"
+            onpointermove={(e) => (hoverUp = scrubIndex(e, upSeries.coords.length))}
+            onpointerleave={() => (hoverUp = null)}
+          >
+            {#if upSeries.line}
+              <svg class="spark" viewBox="0 0 100 40" preserveAspectRatio="none" role="img" aria-label="上传速率趋势">
+                <defs>
+                  <linearGradient id="gUpSingle" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" style="stop-color: var(--up); stop-opacity: 0.28" />
+                    <stop offset="100%" style="stop-color: var(--up); stop-opacity: 0" />
+                  </linearGradient>
+                </defs>
+                <line x1="0" y1="13" x2="100" y2="13" class="spark-grid" vector-effect="non-scaling-stroke" />
+                <line x1="0" y1="26" x2="100" y2="26" class="spark-grid" vector-effect="non-scaling-stroke" />
+                <path d={upSeries.area} fill="url(#gUpSingle)" />
+                <path d={upSeries.line} fill="none" style="stroke: var(--up)" stroke-width="1.4" stroke-linecap="round" vector-effect="non-scaling-stroke" />
+              </svg>
+              {#if hoverUp !== null && upSeries.coords[hoverUp]}
+                {@const pt = upSeries.coords[hoverUp]}
+                <span class="scrub-line" style={`left:${pt.x}%`}></span>
+                <span class="scrub-dot up" style={`left:${pt.x}%;top:${(pt.y / 40) * 100}%`}></span>
+                <span class="scrub-tip num" style={`left:${clamp(pt.x, 18, 82)}%`}>↑ {formatRate(pt.raw)}</span>
+              {:else if kernelRunning && upTip}
+                <span class="live-beacon up" style={`left:${upTip.x}%;top:${(upTip.y / 40) * 100}%`}></span>
+              {/if}
+            {:else}
+              <div class="spark-empty muted small"><span>等待流量</span></div>
+            {/if}
+          </div>
+        {:else if id === 'download'}
+          <div class="tile-head">
+            <Icon name="download" size={13} />
+            <span class="label">下载</span>
+            <span class="spacer"></span>
+            <span class="muted small num">峰值 {formatRate(peakDown)}</span>
+          </div>
+          <div class="rate-stat">
+            <div class="figure num rate-down">{downNow.value}<span class="unit">{downNow.unit}/s</span></div>
+            <span class="muted small num">累计 {store.stats ? formatBytes(store.stats.total.down) : '—'}</span>
+          </div>
+          <div
+            class="spark-wrap interactive"
+            role="presentation"
+            onpointermove={(e) => (hoverDown = scrubIndex(e, downSeries.coords.length))}
+            onpointerleave={() => (hoverDown = null)}
+          >
+            {#if downSeries.line}
+              <svg class="spark" viewBox="0 0 100 40" preserveAspectRatio="none" role="img" aria-label="下载速率趋势">
+                <defs>
+                  <linearGradient id="gDownSingle" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" style="stop-color: var(--down); stop-opacity: 0.30" />
+                    <stop offset="100%" style="stop-color: var(--down); stop-opacity: 0" />
+                  </linearGradient>
+                </defs>
+                <line x1="0" y1="13" x2="100" y2="13" class="spark-grid" vector-effect="non-scaling-stroke" />
+                <line x1="0" y1="26" x2="100" y2="26" class="spark-grid" vector-effect="non-scaling-stroke" />
+                <path d={downSeries.area} fill="url(#gDownSingle)" />
+                <path d={downSeries.line} fill="none" style="stroke: var(--down)" stroke-width="1.5" stroke-linecap="round" vector-effect="non-scaling-stroke" />
+              </svg>
+              {#if hoverDown !== null && downSeries.coords[hoverDown]}
+                {@const pt = downSeries.coords[hoverDown]}
+                <span class="scrub-line" style={`left:${pt.x}%`}></span>
+                <span class="scrub-dot down" style={`left:${pt.x}%;top:${(pt.y / 40) * 100}%`}></span>
+                <span class="scrub-tip num" style={`left:${clamp(pt.x, 18, 82)}%`}>↓ {formatRate(pt.raw)}</span>
+              {:else if kernelRunning && downTip}
+                <span class="live-beacon down" style={`left:${downTip.x}%;top:${(downTip.y / 40) * 100}%`}></span>
+              {/if}
+            {:else}
+              <div class="spark-empty muted small"><span>等待流量</span></div>
+            {/if}
+          </div>
+        {:else if id === 'outbound'}
+          <div class="outbound-row">
+            <span class="outbound-lead">
+              <Icon name="route" size={15} />
+              <span>出站</span>
+            </span>
+            <div class="pills modes" class:disabled={!kernelRunning} role="group" aria-label="出站模式">
+              {#each RULE_MODES as m (m)}
+                <button
+                  type="button"
+                  class={store.ruleMode === m ? 'active' : ''}
+                  disabled={!kernelRunning}
+                  onclick={() => store.setRuleMode(m)}
+                >
+                  <Icon name={m === 'rule' ? 'layers' : m === 'global' ? 'globe' : 'link'} size={13} />
+                  {ruleModeLabel(m)}
+                </button>
+              {/each}
+            </div>
           </div>
         {:else if id === 'traffic'}
           <div class="tile-head">
@@ -899,26 +1133,48 @@
               <span class="muted small num">累计 {store.stats ? formatBytes(store.stats.total.down) : '—'}</span>
             </div>
           </div>
-          <svg class="spark" viewBox="0 0 100 40" preserveAspectRatio="none" role="img" aria-label="实时上下行趋势">
-            <defs>
-              <linearGradient id="gUp" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" style="stop-color: var(--up); stop-opacity: 0.26" />
-                <stop offset="100%" style="stop-color: var(--up); stop-opacity: 0" />
-              </linearGradient>
-              <linearGradient id="gDown" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" style="stop-color: var(--down); stop-opacity: 0.34" />
-                <stop offset="100%" style="stop-color: var(--down); stop-opacity: 0" />
-              </linearGradient>
-            </defs>
+          <div
+            class="spark-wrap interactive"
+            role="presentation"
+            onpointermove={(e) => (hoverDual = scrubIndex(e, upSeries.coords.length))}
+            onpointerleave={() => (hoverDual = null)}
+          >
             {#if upSeries.line}
-              <path d={upSeries.area} fill="url(#gUp)" />
-              <path d={downSeries.area} fill="url(#gDown)" />
-              <path d={upSeries.line} fill="none" style="stroke: var(--up)" stroke-width="1.2" stroke-linecap="round" vector-effect="non-scaling-stroke" />
-              <path d={downSeries.line} fill="none" style="stroke: var(--down)" stroke-width="1.5" stroke-linecap="round" vector-effect="non-scaling-stroke" />
+              <svg class="spark" viewBox="0 0 100 40" preserveAspectRatio="none" role="img" aria-label="实时上下行趋势">
+                <defs>
+                  <linearGradient id="gUp" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" style="stop-color: var(--up); stop-opacity: 0.26" />
+                    <stop offset="100%" style="stop-color: var(--up); stop-opacity: 0" />
+                  </linearGradient>
+                  <linearGradient id="gDown" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" style="stop-color: var(--down); stop-opacity: 0.34" />
+                    <stop offset="100%" style="stop-color: var(--down); stop-opacity: 0" />
+                  </linearGradient>
+                </defs>
+                <line x1="0" y1="13" x2="100" y2="13" class="spark-grid" vector-effect="non-scaling-stroke" />
+                <line x1="0" y1="26" x2="100" y2="26" class="spark-grid" vector-effect="non-scaling-stroke" />
+                <path d={upSeries.area} fill="url(#gUp)" />
+                <path d={downSeries.area} fill="url(#gDown)" />
+                <path d={upSeries.line} fill="none" style="stroke: var(--up)" stroke-width="1.2" stroke-linecap="round" vector-effect="non-scaling-stroke" />
+                <path d={downSeries.line} fill="none" style="stroke: var(--down)" stroke-width="1.5" stroke-linecap="round" vector-effect="non-scaling-stroke" />
+              </svg>
+              {#if hoverDual !== null && upSeries.coords[hoverDual] && downSeries.coords[hoverDual]}
+                {@const u = upSeries.coords[hoverDual]}
+                {@const d = downSeries.coords[hoverDual]}
+                <span class="scrub-line" style={`left:${u.x}%`}></span>
+                <span class="scrub-dot up" style={`left:${u.x}%;top:${(u.y / 40) * 100}%`}></span>
+                <span class="scrub-dot down" style={`left:${d.x}%;top:${(d.y / 40) * 100}%`}></span>
+                <span class="scrub-tip num" style={`left:${clamp(u.x, 22, 78)}%`}>↑ {formatRate(u.raw)} · ↓ {formatRate(d.raw)}</span>
+              {:else if kernelRunning && upTip && downTip}
+                <span class="live-beacon up" style={`left:${upTip.x}%;top:${(upTip.y / 40) * 100}%`}></span>
+                <span class="live-beacon down" style={`left:${downTip.x}%;top:${(downTip.y / 40) * 100}%`}></span>
+              {/if}
             {:else}
-              <text x="50" y="22" text-anchor="middle" style="fill: var(--faint)" font-size="3.2">启动内核后显示实时速率</text>
+              <div class="spark-empty muted small">
+                <span>启动内核后显示实时速率</span>
+              </div>
             {/if}
-          </svg>
+          </div>
         {:else if id === 'sysproxy'}
           <span class="ibadge" class:on={sysProxyOn}><Icon name="monitor" size={15} /></span>
           <div class="compact-text">
@@ -927,9 +1183,9 @@
               {#if sysProxyOn}
                 已开启 · 端口 {store.metrics?.mixed_port ?? '—'}
               {:else if tunOn}
-                已关闭 · 当前使用虚拟网卡
+                已让位虚拟网卡
               {:else}
-                已关闭 · 系统流量直连
+                已关闭
               {/if}
             </span>
           </div>
@@ -948,7 +1204,7 @@
           <div class="compact-text">
             <strong>虚拟网卡</strong>
             <span class="muted small">
-              {tunOn ? '已开启 · 全局接管所有应用流量' : '已关闭 · 开启时自动就绪'}
+              {tunOn ? '已开启' : '已关闭'}
             </span>
           </div>
           <label class="switch">
@@ -961,6 +1217,41 @@
             />
             <span class="track"></span>
           </label>
+        {:else if id === 'lanip'}
+          <div class="tile-head">
+            <Icon name="globe" size={13} />
+            <span class="label">内网 IP</span>
+            <span class="spacer"></span>
+            <button
+              type="button"
+              class="round-btn sm"
+              title={copied ? '已复制' : '复制内网 IP'}
+              aria-label="复制内网 IP"
+              disabled={!store.metrics?.local_ip}
+              onclick={copyLanIp}
+            >
+              <Icon name={copied ? 'check' : 'copy'} size={13} class={copied ? 'pop-once' : ''} />
+            </button>
+          </div>
+          <strong class="lan-ip num ellipsis" title={store.metrics?.local_ip ?? ''}>{store.metrics?.local_ip ?? '—'}</strong>
+          <div class="subcard port-strip">
+            <span class="muted small">混合端口</span>
+            <strong class="num">{store.metrics?.mixed_port ?? '—'}</strong>
+          </div>
+        {:else if id === 'memory'}
+          <div class="tile-head">
+            <Icon name="chip" size={13} />
+            <span class="label">内存信息</span>
+          </div>
+          <div class="figure num">{memTotal > 0 ? formatBytes(memTotal) : '—'}</div>
+          <div class="membar" aria-hidden="true">
+            {#if appPct > 0}<span class="slice app" style={`width:${appPct}%`}></span>{/if}
+            {#if kernelPct > 0}<span class="slice kernel" style={`width:${kernelPct}%`}></span>{/if}
+          </div>
+          <div class="legend muted small num">
+            <span><i class="sw app"></i>应用 {formatBytes(appMem)}</span>
+            <span><i class="sw kernel"></i>内核 {formatBytes(kernelMem)}</span>
+          </div>
         {:else if id === 'services'}
           <div class="tile-head">
             <Icon name="zap" size={13} />
@@ -1013,10 +1304,10 @@
               class="round-btn sm"
               title="刷新订阅"
               aria-label="刷新订阅"
-              disabled={!!store.busy || !activeProfile}
+              disabled={!!store.busy || !activeProfile || refreshingConfig}
               onclick={refreshProfile}
             >
-              <Icon name="refresh" size={13} />
+              <Icon name="refresh" size={13} class={refreshingConfig ? 'spin' : ''} />
             </button>
             <button type="button" class="round-btn sm" title="打开配置抽屉" aria-label="打开配置抽屉" onclick={() => store.openDrawer({ kind: 'profiles' })}>
               <Icon name="chevron" size={13} class="rot" />
@@ -1033,13 +1324,18 @@
             </div>
             {#if total > 0}
               <div class="quota">
-                <svg class="wave" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true">
-                  <line x1="0" y1="4" x2="100" y2="4" style="stroke: var(--line-strong)" stroke-width="1" vector-effect="non-scaling-stroke" />
-                  {#if wavePath}
-                    <path d={wavePath} fill="none" style="stroke: var(--primary)" stroke-width="2.4" stroke-linecap="round" vector-effect="non-scaling-stroke" />
-                    <line x1={waveEnd} y1="4" x2={waveEnd} y2="4.01" style="stroke: var(--primary)" stroke-width="4.4" stroke-linecap="round" vector-effect="non-scaling-stroke" />
+                <div class="wave-wrap">
+                  <svg class="wave" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true">
+                    <line x1="0" y1="4" x2="100" y2="4" style="stroke: var(--line-strong)" stroke-width="1" vector-effect="non-scaling-stroke" />
+                    {#if wavePath}
+                      <path d={wavePath} fill="none" style="stroke: var(--primary)" stroke-width="2.4" stroke-linecap="round" vector-effect="non-scaling-stroke" />
+                      <line x1={waveEnd} y1={waveEndY} x2={waveEnd} y2={waveEndY + 0.01} style="stroke: var(--primary)" stroke-width="4.4" stroke-linecap="round" vector-effect="non-scaling-stroke" />
+                    {/if}
+                  </svg>
+                  {#if wavePath && kernelRunning}
+                    <span class="wave-tip" style={`left:${waveEnd}%;top:${(waveEndY / 8) * 100}%`} aria-hidden="true"></span>
                   {/if}
-                </svg>
+                </div>
                 <div class="row small muted num">
                   <span>{usedText} 已用</span>
                   <span class="spacer"></span>
@@ -1093,29 +1389,33 @@
               <div class="tablebox scroll">
                 <table class="dtable">
                   <colgroup>
-                    <col style="width: 11.5%" /><col style="width: 18.5%" /><col style="width: 6.5%" />
-                    <col style="width: 13.5%" /><col style="width: 11%" /><col class="num-col" />
-                    <col class="num-col" /><col class="num-col" />
+                    <col style="width: 16%" /><col style="width: 26%" /><col style="width: 14%" />
+                    <col style="width: 18%" /><col class="num-col" /><col class="num-col" />
                   </colgroup>
                   <thead>
                     <tr>
-                      <th>来源</th><th>目标</th><th>协议</th><th>规则</th><th>出口</th>
-                      <th class="num">下载</th><th class="num">上传</th><th class="num">时长</th>
+                      <th>来源</th><th>目标</th><th>规则</th><th>出口</th>
+                      <th class="num">下载</th><th class="num">上传</th>
                     </tr>
                   </thead>
                   <tbody>
                     {#each rows as c (c.id)}
+                      {@const exitName = exitText(c)}
+                      {@const exitCode = detectCountryCode(exitName)}
                       <tr>
                         <td title={sourceText(c)}>
                           <span class="proc">{initialOf(procName(c) || sourceText(c))}</span>{sourceText(c)}
                         </td>
                         <td title={targetText(c)}>{targetText(c)}</td>
-                        <td>{protoText(c)}</td>
                         <td title={ruleText(c)}>{ruleText(c)}</td>
-                        <td title={exitText(c)}>{exitText(c)}</td>
+                        <td title={exitName}>
+                          <span class="exit-cell">
+                            {#if exitCode}<Flag code={exitCode} size={14} shape="rect" />{/if}
+                            <span class="ellipsis">{stripFlagEmoji(exitName)}</span>
+                          </span>
+                        </td>
                         <td class="num">{formatBytes(c.download ?? 0)}</td>
                         <td class="num">{formatBytes(c.upload ?? 0)}</td>
-                        <td class="num">{connAge(c)}</td>
                       </tr>
                     {/each}
                   </tbody>
@@ -1157,6 +1457,8 @@
           {:else}
             <div class="groups scroll">
               {#each groups as g (g.name)}
+                {@const nowText = g.entry.now || `${g.entry.all?.length ?? 0} 个成员`}
+                {@const nowCode = g.entry.now ? detectCountryCode(g.entry.now) : null}
                 <button
                   type="button"
                   class="subcard group"
@@ -1166,7 +1468,10 @@
                   <span class="ibadge square">{initialOf(g.name)}</span>
                   <span class="group-text">
                     <strong class="ellipsis">{g.name}</strong>
-                    <span class="muted small ellipsis">{g.entry.now || (g.entry.all?.length ?? 0) + ' 个成员'}</span>
+                    <span class="group-now muted small">
+                      {#if nowCode}<Flag code={nowCode} size={13} shape="rect" />{/if}
+                      <span class="ellipsis">{g.entry.now ? stripFlagEmoji(g.entry.now) : nowText}</span>
+                    </span>
                   </span>
                 </button>
               {/each}
@@ -1208,42 +1513,80 @@
             <span><i class="sw kernel"></i>内核 {formatBytes(kernelMem)}</span>
           </div>
         {:else if id === 'today'}
+          {@const tUp = store.stats?.today.up ?? 0}
+          {@const tDown = store.stats?.today.down ?? 0}
+          {@const tTotal = tUp + tDown}
+          {@const upPct = tTotal > 0 ? Math.max(4, Math.round((tUp / tTotal) * 100)) : 0}
+          {@const downPct = tTotal > 0 ? Math.max(4, 100 - upPct) : 0}
           <div class="tile-head">
             <Icon name="chart" size={13} />
             <span class="label">今日流量</span>
             <span class="spacer"></span>
-            <button type="button" class="round-btn sm" title="查看流量统计" onclick={() => store.go('traffic')}>
+            <button type="button" class="round-btn sm" title="查看流量统计" aria-label="查看流量统计" onclick={() => store.go('traffic')}>
               <Icon name="chevron" size={13} class="rot" />
             </button>
           </div>
-          <div class="today-stats">
-            <div class="stat-row">
-              <span class="muted small">上传</span>
-              <strong class="num">{formatBytes(store.stats?.today.up ?? 0)}</strong>
+          <div class="today-hero">
+            <strong class="figure num">{formatBytes(tTotal)}</strong>
+            <span class="muted small">今日合计</span>
+          </div>
+          <div class="today-bar" aria-hidden="true">
+            {#if tTotal > 0}
+              <span class="t-slice up" style={`width:${upPct}%`}></span>
+              <span class="t-slice down" style={`width:${downPct}%`}></span>
+            {/if}
+          </div>
+          <div class="today-grid">
+            <div class="subcard today-cell">
+              <span class="today-lbl muted small"><i class="sw up"></i>上传</span>
+              <strong class="num up">{formatBytes(tUp)}</strong>
             </div>
-            <div class="stat-row">
-              <span class="muted small">下载</span>
-              <strong class="num">{formatBytes(store.stats?.today.down ?? 0)}</strong>
-            </div>
-            <div class="stat-row">
-              <span class="muted small">总计</span>
-              <strong class="num">{formatBytes((store.stats?.today.up ?? 0) + (store.stats?.today.down ?? 0))}</strong>
+            <div class="subcard today-cell">
+              <span class="today-lbl muted small"><i class="sw down"></i>下载</span>
+              <strong class="num down">{formatBytes(tDown)}</strong>
             </div>
           </div>
         {:else if id === 'week'}
+          {@const weekDays = store.stats?.days?.slice(-7) ?? []}
+          {@const weekMax = Math.max(1, ...weekDays.map((d) => Math.max(d.up, d.down)))}
+          {@const weekSum = weekDays.reduce((a, d) => a + d.up + d.down, 0)}
           <div class="tile-head">
             <Icon name="chart" size={13} />
             <span class="label">近 7 天流量</span>
+            <span class="spacer"></span>
+            {#if hoverWeekDay !== null && weekDays[hoverWeekDay]}
+              {@const hd = weekDays[hoverWeekDay]}
+              <span class="week-tip num">{hd.date.slice(5)} · ↑ {formatBytes(hd.up)} · ↓ {formatBytes(hd.down)}</span>
+            {:else if weekDays.length}
+              <span class="muted small num">峰值 {formatBytes(weekMax)}</span>
+            {/if}
           </div>
-          {#if store.stats?.days?.length}
-            <div class="week-chart">
-              {#each store.stats.days.slice(-7) as day}
-                <div class="week-bar">
-                  <div class="bar-up" style={`height: ${Math.min(100, (day.up / Math.max(1, ...store.stats.days.map(d => d.up + d.down))) * 100)}%`}></div>
-                  <div class="bar-down" style={`height: ${Math.min(100, (day.down / Math.max(1, ...store.stats.days.map(d => d.up + d.down))) * 100)}%`}></div>
-                  <span class="week-label">{day.date.slice(5)}</span>
+          {#if weekDays.length}
+            <div class="week-chart" role="img" aria-label="近 7 天流量柱状图" onpointerleave={() => (hoverWeekDay = null)}>
+              <span class="wgrid g1" aria-hidden="true"></span>
+              <span class="wgrid g2" aria-hidden="true"></span>
+              {#each weekDays as day, i (day.date)}
+                <div
+                  class="week-bar"
+                  role="presentation"
+                  class:hovered={hoverWeekDay === i}
+                  class:dimmed={hoverWeekDay !== null && hoverWeekDay !== i}
+                  style={`--i:${i}`}
+                  onpointerenter={() => (hoverWeekDay = i)}
+                >
+                  <div class="week-cols">
+                    <div class="bar-up" style={`height: ${Math.max(2, Math.round((day.up / weekMax) * 100))}%`} title={`${day.date} 上行 ${formatBytes(day.up)}`}></div>
+                    <div class="bar-down" style={`height: ${Math.max(2, Math.round((day.down / weekMax) * 100))}%`} title={`${day.date} 下行 ${formatBytes(day.down)}`}></div>
+                  </div>
+                  <span class="week-label num">{day.date.slice(5)}</span>
                 </div>
               {/each}
+            </div>
+            <div class="week-foot muted small num">
+              <span><i class="sw up"></i>上行</span>
+              <span><i class="sw down"></i>下行</span>
+              <span class="spacer"></span>
+              <span>合计 {formatBytes(weekSum)}</span>
             </div>
           {:else}
             <div class="blank">
@@ -1253,92 +1596,167 @@
             </div>
           {/if}
         {:else if id === 'top_rank'}
+          {@const rankItems = (dashRankDim === 'nodes' ? store.stats?.nodes : store.stats?.domains)?.slice(0, 5) ?? []}
+          {@const rankPeak = Math.max(1, ...rankItems.map((r) => r.up + r.down))}
+          {@const rankAll = rankItems.reduce((a, r) => a + r.up + r.down, 0)}
           <div class="tile-head">
             <Icon name="sort" size={13} />
             <span class="label">流量排行</span>
-          </div>
-          {#if store.stats?.nodes?.length}
-            <div class="rank-list">
-              {#each store.stats.nodes.slice(0, 5) as node, i}
-                <div class="rank-item">
-                  <span class="rank-num">{i + 1}</span>
-                  <span class="rank-name ellipsis">{node.name}</span>
-                  <span class="rank-value num">{formatBytes(node.up + node.down)}</span>
-                </div>
-              {/each}
+            <span class="spacer"></span>
+            <div class="mini-pills" role="tablist" aria-label="排行维度">
+              <button type="button" role="tab" aria-selected={dashRankDim === 'nodes'} class:active={dashRankDim === 'nodes'} onclick={() => (dashRankDim = 'nodes')}>节点</button>
+              <button type="button" role="tab" aria-selected={dashRankDim === 'domains'} class:active={dashRankDim === 'domains'} onclick={() => (dashRankDim = 'domains')}>域名</button>
             </div>
+          </div>
+          {#if rankItems.length}
+            {#key dashRankDim}
+              <div class="rank-list">
+                {#each rankItems as item, i (item.name)}
+                  {@const itemBytes = item.up + item.down}
+                  {@const itemPct = Math.max(3, Math.round((itemBytes / rankPeak) * 100))}
+                  {@const share = rankAll > 0 ? Math.round((itemBytes / rankAll) * 100) : 0}
+                  <div class="rank-item" style={`--i:${i}`}>
+                    <div class="rank-top">
+                      <span class="rank-num num" class:top={i === 0}>{i + 1}</span>
+                      <span class="rank-name ellipsis" title={item.name}>
+                        {#if dashRankDim === 'nodes'}
+                          {@const fc = detectCountryCode(item.name)}
+                          {#if fc}<Flag code={fc} size={13} shape="rect" class="rank-flag" />{/if}
+                          {stripFlagEmoji(item.name)}
+                        {:else}
+                          {item.name}
+                        {/if}
+                      </span>
+                      <span class="rank-value num">{formatBytes(itemBytes)}</span>
+                      <span class="faint small num rank-share">{share}%</span>
+                    </div>
+                    <div class="rank-track" aria-hidden="true">
+                      <div class="rank-fill" style={`width:${itemPct}%`}></div>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {/key}
           {:else}
             <div class="blank">
               <span class="blank-icon"><Icon name="sort" size={22} /></span>
               <strong>暂无排行数据</strong>
-              <span class="muted small">使用代理后会自动记录节点流量。</span>
+              <span class="muted small">使用代理后会自动记录{dashRankDim === 'nodes' ? '节点' : '域名'}流量。</span>
             </div>
           {/if}
         {:else if id === 'quick_speed'}
+          {@const ms = serviceMs('google')}
+          {@const gauge = speedGauge(ms)}
+          {@const ringLen = 194.78}
+          {@const ringOffset = ringLen * (1 - gauge.pct / 100)}
           <div class="tile-head">
             <Icon name="zap" size={13} />
             <span class="label">快捷测速</span>
+            <span class="spacer"></span>
+            {#if !serviceTesting && ms !== null}
+              <span class="badge small" style={`color:${gauge.color};background:color-mix(in srgb, ${gauge.color} 14%, transparent)`}>{gauge.label}</span>
+            {/if}
           </div>
           <div class="quick-speed">
-            <div class="speed-value">
-              <span class="figure num {serviceCls('google')}">{serviceText('google')}</span>
-              <span class="muted small">当前节点延迟</span>
+            <div class="gauge-box">
+              <svg class="gauge-svg" class:spinning={serviceTesting} viewBox="0 0 76 76" aria-hidden="true">
+                <circle class="gauge-bg" cx="38" cy="38" r="31" />
+                <circle
+                  class="gauge-fg"
+                  cx="38"
+                  cy="38"
+                  r="31"
+                  style={`stroke:${serviceTesting ? 'var(--primary)' : gauge.color};stroke-dasharray:${ringLen};stroke-dashoffset:${serviceTesting ? ringLen * 0.72 : ringOffset}`}
+                />
+              </svg>
+              <div class="gauge-center">
+                <strong class="num" style={`color:${gauge.color}`}>
+                  {#if ms === null}—{:else if ms < 0}超时{:else}{ms}{/if}
+                </strong>
+                {#if ms !== null && ms >= 0}<small class="muted">ms</small>{/if}
+              </div>
             </div>
+            {#if currentNode}
+              <span class="speed-node muted small ellipsis" title={currentNode}>
+                {#if detectCountryCode(currentNode)}
+                  <Flag code={detectCountryCode(currentNode)} size={13} shape="rect" />
+                {/if}
+                <span class="ellipsis">{stripFlagEmoji(currentNode)}</span>
+              </span>
+            {/if}
             <button
               type="button"
-              class="sm"
+              class="btn-tonal sm"
               disabled={serviceTesting || !kernelRunning || !probeTarget}
               onclick={runServiceTest}
             >
               <Icon name="refresh" size={13} class={serviceTesting ? 'spin' : ''} />
-              {serviceTesting ? '测速中' : '重新测速'}
+              {serviceTesting ? '测速中…' : '重新测速'}
             </button>
           </div>
         {:else if id === 'kernel_info'}
           <div class="tile-head">
             <Icon name="chip" size={13} />
             <span class="label">内核与版本</span>
+            <span class="spacer"></span>
+            <span class="badge {stateCls}"><span class="dot {stateCls}" class:pulse={stateCls === 'ok'}></span>{kernelRunning ? '运行中' : '已停止'}</span>
           </div>
-          <div class="kernel-info">
-            <div class="info-row">
-              <span class="muted small">当前版本</span>
-              <strong>{store.info?.kernel_version ?? '—'}</strong>
+          <div class="kernel-grid">
+            <div class="subcard k-cell">
+              <span class="muted small">版本</span>
+              <strong class="num ellipsis">{store.info?.kernel_version ?? '—'}</strong>
             </div>
-            <div class="info-row">
+            <div class="subcard k-cell">
               <span class="muted small">平台</span>
-              <strong>{store.info?.platform ?? '—'}</strong>
+              <strong class="ellipsis">{platformLabel(store.info?.platform)}</strong>
             </div>
-            <button type="button" class="sm" onclick={() => store.go('settings')}>
-              <Icon name="refresh" size={13} />检查更新
-            </button>
           </div>
+          <button type="button" class="btn-tonal sm full-w" onclick={() => store.go('settings')}>
+            <Icon name="refresh" size={13} />前往内核管理
+          </button>
         {:else if id === 'quick_actions'}
           <div class="tile-head">
             <Icon name="settings" size={13} />
             <span class="label">快捷操作</span>
           </div>
           <div class="quick-actions">
-            <button type="button" class="sm" onclick={refreshProfile} disabled={!activeProfile}>
-              <Icon name="refresh" size={13} />刷新订阅
+            <button type="button" class="qa-btn" onclick={refreshProfile} disabled={!activeProfile}>
+              <span class="qa-ico"><Icon name="refresh" size={13} /></span>
+              <span>刷新订阅</span>
+              <span class="spacer"></span>
+              <span class="qa-arr"><Icon name="chevron-right" size={13} /></span>
             </button>
-            <button type="button" class="sm" onclick={closeAllConnections} disabled={!kernelRunning}>
-              <Icon name="x" size={13} />断开全部连接
+            <button type="button" class="qa-btn" onclick={closeAllConnections} disabled={!kernelRunning}>
+              <span class="qa-ico"><Icon name="x" size={13} /></span>
+              <span>断开全部连接</span>
+              <span class="spacer"></span>
+              <span class="qa-arr"><Icon name="chevron-right" size={13} /></span>
             </button>
-            <button type="button" class="sm" onclick={copyProxyAddress}>
-              <Icon name="copy" size={13} />复制代理地址
+            <button type="button" class="qa-btn" onclick={copyProxyAddress}>
+              <span class="qa-ico"><Icon name="copy" size={13} /></span>
+              <span>复制代理地址</span>
+              <span class="spacer"></span>
+              <span class="qa-arr"><Icon name="chevron-right" size={13} /></span>
             </button>
           </div>
         {:else if id === 'mini_logs'}
           <div class="tile-head">
             <Icon name="logs" size={13} />
             <span class="label">实时日志</span>
+            {#if kernelRunning}
+              <span class="badge soft-ok live-pill"><span class="dot ok pulse"></span>实时</span>
+            {/if}
+            <span class="spacer"></span>
+            <button type="button" class="round-btn sm" title="打开请求日志" aria-label="打开请求日志" onclick={() => store.go('logs')}>
+              <Icon name="chevron" size={13} class="rot" />
+            </button>
           </div>
           {#if store.logs.length}
-            <div class="mini-logs">
-              {#each store.logs.slice(-8).reverse() as log}
+            <div class="mini-logs scroll">
+              {#each store.logs.slice(-8).reverse() as log, i (i)}
                 <div class="log-line">
                   <span class="log-level {log.level}">{log.level}</span>
-                  <span class="log-text ellipsis">{log.payload}</span>
+                  <span class="log-text ellipsis mono">{log.payload}</span>
                 </div>
               {/each}
             </div>
@@ -1353,21 +1771,24 @@
           <div class="tile-head">
             <Icon name="clock" size={13} />
             <span class="label">运行计时</span>
+            <span class="spacer"></span>
+            {#if kernelRunning}
+              <span class="badge soft-ok live-pill"><span class="dot ok pulse"></span>运行中</span>
+            {/if}
           </div>
           <div class="uptime-card">
-            <div class="uptime-value">
-              <strong class="figure num">{kernelRunning ? formatClock(store.metrics?.uptime_secs ?? 0) : '—'}</strong>
-            </div>
+            <strong class="uptime-clock num">{kernelRunning ? formatClock(store.metrics?.uptime_secs ?? 0) : '—'}</strong>
+            <div class="uptime-bar" class:active={kernelRunning} aria-hidden="true"></div>
             <div class="uptime-summary">
-              <div class="summary-item">
+              <div class="subcard summary-item">
                 <span class="muted small">TCP</span>
                 <strong class="num">{tcpCount}</strong>
               </div>
-              <div class="summary-item">
+              <div class="subcard summary-item">
                 <span class="muted small">UDP</span>
                 <strong class="num">{udpCount}</strong>
               </div>
-              <div class="summary-item">
+              <div class="subcard summary-item">
                 <span class="muted small">模式</span>
                 <strong>{ruleModeLabel(store.ruleMode)}</strong>
               </div>
@@ -1456,21 +1877,21 @@
     display: flex;
     align-items: center;
     gap: 10px;
+    width: 100%;
+    max-width: 1446px;
+    margin: 0 auto 12px;
     background: var(--warn-soft);
     border: 1px solid var(--warn);
     color: var(--warn);
     border-radius: var(--radius-inner);
     padding: 10px 14px;
-    margin-bottom: 12px;
     font-size: calc(12.5px * var(--ui-scale));
   }
 
-  /* The dashboard fills the window: `.page` is a flex column, the grid takes
-     the remaining height and stretches its rows, so the connection table
-     absorbs whatever is left (no black hole below). */
+  /* Tight, natural row heights (no stretched vertical voids). Row 4 fills the
+     remaining window height cleanly with matched heights for connections/groups. */
   .dash .bento {
-    flex: 1;
-    align-content: stretch;
+    align-content: start;
   }
 
   .editor-bar {
@@ -1494,10 +1915,10 @@
   /* ---- hero command card ---- */
   .hero {
     display: flex;
-    align-items: stretch;
-    gap: 12px;
+    align-items: center;
+    gap: 14px;
     flex: 1;
-    min-height: 132px;
+    min-height: 146px;
   }
 
   .hero-info {
@@ -1505,35 +1926,22 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    justify-content: space-between;
+    gap: 12px;
+    height: 100%;
   }
 
   .hero-main {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 12px;
     min-width: 0;
-  }
-
-  .flag {
-    width: 34px;
-    height: 34px;
-    border-radius: 50%;
-    background: var(--card-2);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    font-size: calc(11px * var(--ui-scale));
-    font-weight: 700;
-    letter-spacing: 0.02em;
-    color: var(--text);
-    flex: none;
   }
 
   .hero-text {
     display: flex;
     flex-direction: column;
-    gap: 1px;
+    gap: 2px;
     min-width: 0;
   }
 
@@ -1542,15 +1950,15 @@
     font-weight: 700;
     line-height: 1.15;
     color: var(--text-strong);
-    letter-spacing: -0.01em;
+    letter-spacing: -0.015em;
   }
 
   .hero-meta {
-    margin-top: auto;
+    margin-top: 2px;
     display: grid;
     grid-template-columns: repeat(3, minmax(0, auto));
     justify-content: start;
-    gap: 8px 18px;
+    gap: 8px 20px;
   }
 
   .hero-meta > div {
@@ -1573,41 +1981,35 @@
 
   .hero-ctl {
     flex: none;
-    width: 132px;
+    width: 104px;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 8px;
+    gap: 7px;
     position: relative;
   }
 
-  /* Soft tonal backlight — a surface, not a glow. */
-  .hero-ctl::before {
-    content: '';
-    position: absolute;
-    inset: -30px -40px -30px -10px;
-    background: radial-gradient(circle at 55% 45%, var(--primary-soft), transparent 68%);
-    pointer-events: none;
-  }
-
-  /* Aether Clash signature key: a rounded squircle with an inset frame
-     (the prism motif of the brand mark), not a generic round button. */
+  /* Matte flat power key — zero radial glow halo. */
   .prism {
     position: relative;
-    width: 84px;
-    height: 84px;
+    width: 78px;
+    height: 78px;
     padding: 0;
     border: none;
-    border-radius: 30px;
+    border-radius: 26px;
     background: var(--card-2);
     color: var(--muted);
-    transition: transform 0.16s ease, color 0.16s ease, background 0.16s ease;
+    transition: transform 0.14s ease, color 0.14s ease, background 0.14s ease;
   }
 
   .prism:hover:not(:disabled) {
     background: var(--card-hover);
     transform: translateY(-1px);
+  }
+
+  .prism:active:not(:disabled) {
+    transform: scale(0.97);
   }
 
   .prism:disabled {
@@ -1616,10 +2018,10 @@
 
   .prism-frame {
     position: absolute;
-    inset: 9px;
-    border-radius: 22px;
+    inset: 8px;
+    border-radius: 20px;
     border: 1.5px solid var(--line-strong);
-    transition: border-color 0.16s ease;
+    transition: border-color 0.14s ease;
   }
 
   .prism :global(.icon) {
@@ -1669,6 +2071,95 @@
     padding: 6px 10px;
   }
 
+  .modes.disabled > button:disabled {
+    opacity: 0.72;
+  }
+
+  .modes.disabled > button.active,
+  .modes.disabled > button.active:hover:not(:disabled) {
+    background: var(--primary-soft);
+    color: var(--primary);
+  }
+
+  /* Row 2 standalone outbound card (matches sysproxy / tun height cleanly). */
+  .tile.outbound-tile {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    padding: 10px var(--pad-x);
+    min-height: 58px;
+  }
+
+  .outbound-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .tile.outbound-tile .modes {
+    flex: 1;
+    min-width: 0;
+    width: auto;
+    margin-top: 0;
+  }
+
+  .tile.outbound-tile .modes > button {
+    flex: 1 1 0;
+    min-width: 0;
+    padding: 6px 8px;
+  }
+
+  .outbound-lead {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: calc(12.5px * var(--ui-scale));
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    flex: none;
+  }
+
+  .rate-stat {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .figure.rate-up {
+    color: var(--up);
+  }
+
+  .figure.rate-down {
+    color: var(--down);
+  }
+
+  .lan-ip {
+    font-size: calc(19px * var(--ui-scale));
+    font-weight: 700;
+    font-family: var(--font-mono);
+    color: var(--text-strong);
+    letter-spacing: -0.02em;
+    line-height: 1.25;
+  }
+
+  .port-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: auto;
+  }
+
+  .port-strip strong {
+    font-size: calc(12.5px * var(--ui-scale));
+    font-weight: 650;
+    color: var(--text-strong);
+  }
+
   /* ---- dual-track traffic card ----
      `lane` (not `track`): the Material switch uses `.track` and this scoped
      rule would otherwise hit the switch inside the dashboard tiles. */
@@ -1701,13 +2192,126 @@
 
   /* Wide chart pinned to the card's bottom edge (normal flow, so it can never
      paint over the figures); negative margins bleed it to the edges. */
+  .spark-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 76px;
+    width: calc(100% + 2 * var(--pad-x));
+    margin: auto calc(-1 * var(--pad-x)) calc(-1 * var(--pad-y));
+    display: flex;
+    align-items: stretch;
+    pointer-events: none;
+  }
+
+  .spark-wrap.interactive {
+    pointer-events: auto;
+    cursor: crosshair;
+  }
+
   .spark {
     display: block;
-    flex: none;
-    width: calc(100% + 2 * var(--pad-x));
-    height: 76px;
-    margin: auto calc(-1 * var(--pad-x)) calc(-1 * var(--pad-y));
+    width: 100%;
+    height: 100%;
+  }
+
+  .spark-grid {
+    stroke: var(--line-strong);
+    stroke-opacity: 0.45;
+    stroke-width: 1;
+    stroke-dasharray: 2 3;
+  }
+
+  .scrub-line {
+    position: absolute;
+    top: 4px;
+    bottom: 0;
+    width: 1px;
+    background: var(--line-strong);
     pointer-events: none;
+    transform: translateX(-0.5px);
+  }
+
+  .scrub-dot {
+    position: absolute;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    transform: translate(-50%, -50%);
+    box-shadow: 0 0 0 2px var(--card);
+    pointer-events: none;
+  }
+
+  .scrub-dot.up { background: var(--up); }
+  .scrub-dot.down { background: var(--down); }
+
+  .scrub-tip {
+    position: absolute;
+    top: 4px;
+    transform: translateX(-50%);
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--card);
+    border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow-sm);
+    font-size: calc(10.5px * var(--ui-scale));
+    font-weight: 600;
+    color: var(--text-strong);
+    white-space: nowrap;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .live-beacon {
+    position: absolute;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+  }
+
+  .live-beacon::after {
+    content: '';
+    position: absolute;
+    inset: -3px;
+    border-radius: 50%;
+    border: 1.5px solid currentColor;
+    animation: beacon-ring 2s ease-out infinite;
+  }
+
+  .live-beacon.up { background: var(--up); color: var(--up); }
+  .live-beacon.down { background: var(--down); color: var(--down); }
+
+  @keyframes beacon-ring {
+    0% { transform: scale(0.7); opacity: 0.75; }
+    100% { transform: scale(2.1); opacity: 0; }
+  }
+
+  .spark-empty {
+    position: relative;
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 var(--pad-x) 8px;
+  }
+
+  .spark-empty::before {
+    content: '';
+    position: absolute;
+    left: var(--pad-x);
+    right: var(--pad-x);
+    top: 50%;
+    border-top: 1px dashed var(--line-strong);
+    opacity: 0.55;
+  }
+
+  .spark-empty span {
+    position: relative;
+    padding: 2px 10px;
+    border-radius: 999px;
+    background: var(--card);
+    color: var(--faint);
   }
 
   /* ---- compact row tiles ---- */
@@ -1754,11 +2358,36 @@
     gap: 4px;
   }
 
+  .wave-wrap {
+    position: relative;
+    width: 100%;
+    height: 12px;
+  }
+
   .wave {
     width: 100%;
     height: 12px;
     display: block;
     overflow: visible;
+  }
+
+  .wave-tip {
+    position: absolute;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--primary);
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+  }
+
+  .wave-tip::after {
+    content: '';
+    position: absolute;
+    inset: -3px;
+    border-radius: 50%;
+    border: 1.5px solid var(--primary);
+    animation: beacon-ring 2.2s ease-out infinite;
   }
 
   .matrix {
@@ -1833,15 +2462,15 @@
     height: 100%;
     min-width: 3px;
     border-radius: 999px;
-    transition: width 0.25s ease;
+    transition: width 0.45s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 
   .membar .slice.app {
-    background: linear-gradient(90deg, var(--mem-app), color-mix(in srgb, var(--mem-app) 78%, white));
+    background: var(--mem-app);
   }
 
   .membar .slice.kernel {
-    background: linear-gradient(90deg, var(--mem-kernel), color-mix(in srgb, var(--mem-kernel) 78%, white));
+    background: var(--mem-kernel);
   }
 
   .legend {
@@ -1861,19 +2490,68 @@
   .legend .sw.app { background: var(--mem-app); }
   .legend .sw.kernel { background: var(--mem-kernel); }
 
-  /* ---- bottom half ---- */
+  /* ---- bottom half & explicit pixel height ---- */
   .tile.tall {
     grid-row: span 2;
     min-height: 260px;
   }
 
-  /* The connection table has its own minimum: `.tablebox` is `contain: size`,
-     so it contributes nothing to the row height and a card that was resized to
-     a normal height would collapse it to a couple of pixels. A fixed
-     `min-height` on the card gives the list a real viewport again, and a
-     `tall` card simply grows past it. */
+  .tile.custom-h {
+    height: var(--card-h);
+    min-height: var(--card-h);
+  }
+
+  .tile.editing.custom-h {
+    height: calc(var(--card-h) + 78px);
+    min-height: calc(var(--card-h) + 78px);
+  }
+
+  .tile.compact.custom-h {
+    align-content: center;
+  }
+
+  .tile.compact.editing {
+    align-content: start;
+  }
+
+  .tile.custom-h .groups {
+    max-height: none;
+  }
+
+  .tile.custom-h .mini-logs {
+    max-height: none;
+    flex: 1;
+  }
+
+  .tile.custom-h .week-chart {
+    flex: 1;
+    height: auto;
+    min-height: 120px;
+  }
+
+  /* Row 4: matched viewport-filling height for connections and strategy groups. */
   .tile.has-table {
-    min-height: 320px;
+    min-height: 240px;
+  }
+
+  .tile.has-table:not(.custom-h) {
+    height: clamp(240px, calc(100vh - 486px), 480px);
+  }
+
+  .tile.has-table.custom-h {
+    min-height: var(--card-h);
+  }
+
+  .tile.groups-tile:not(.custom-h) {
+    height: clamp(240px, calc(100vh - 486px), 480px);
+    min-height: 240px;
+  }
+
+  .groups-tile .groups {
+    contain: size;
+    flex: 1;
+    min-height: 0;
+    max-height: none;
   }
 
   /* Six-column layout: every tile is full width, so spanning two rows has no
@@ -1884,10 +2562,22 @@
       grid-row: auto;
     }
 
+    .tile.has-table:not(.custom-h),
+    .tile.groups-tile:not(.custom-h) {
+      height: auto;
+      min-height: 0;
+    }
+
+    .tile.has-table:not(.custom-h) .tablebox,
     .tile.tall .tablebox {
       contain: none;
       flex: none;
       height: 300px;
+    }
+
+    .groups-tile .groups {
+      contain: none;
+      max-height: 300px;
     }
   }
 
@@ -1975,6 +2665,7 @@
   }
 
   .req {
+    flex: none;
     display: flex;
     align-items: flex-start;
     gap: 8px;
@@ -2024,14 +2715,29 @@
     color: var(--muted);
   }
 
+  .exit-cell {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+    min-width: 0;
+  }
+
   .groups {
     flex: 1;
     min-height: 0;
     max-height: 300px;
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: minmax(0, 1fr);
+    grid-auto-rows: max-content;
     gap: 6px;
     align-content: start;
+  }
+
+  @container (min-width: 520px) {
+    .groups {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
   }
 
   .group {
@@ -2041,6 +2747,7 @@
     gap: 9px;
     text-align: left;
     padding: 8px 10px;
+    min-height: 48px;
     border: none;
     background: var(--card-2);
     min-width: 0;
@@ -2083,6 +2790,14 @@
     color: var(--text-strong);
   }
 
+  .group-now {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
   :global(.rot) {
     transform: rotate(-90deg);
   }
@@ -2108,6 +2823,7 @@
     cursor: grab;
     user-select: none;
     touch-action: none;
+    padding-bottom: 20px;
   }
 
   /* The scrollable areas inside a card (connection table, group list) must keep
@@ -2153,12 +2869,13 @@
 
   /* ---- Size controls ---- */
   .size-controls {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-top: 8px;
-    padding-top: 8px;
-    border-top: 1px solid var(--line);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 6px;
+    margin-top: 0;
+    padding-top: 0;
+    border-top: none;
+    z-index: 2;
   }
 
   /* Compact (row) tiles are a three-column grid: the edit strip needs its own
@@ -2168,66 +2885,50 @@
     margin-top: 0;
   }
 
-  .size-select {
-    flex: 1;
-    min-width: 0;
-    padding: 4px 8px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--line);
-    background: var(--card-2);
-    color: var(--text);
-    font-size: calc(11px * var(--ui-scale));
-    cursor: pointer;
+  .resize-badge {
+    position: absolute;
+    right: 32px;
+    bottom: 6px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--primary);
+    color: var(--on-primary);
+    font-size: calc(10.5px * var(--ui-scale));
+    font-weight: 600;
+    line-height: 1.4;
+    pointer-events: none;
+    z-index: 4;
+    box-shadow: var(--shadow-sm);
   }
 
-  .tall-toggle {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-
-  .tall-toggle input {
-    cursor: pointer;
-  }
-
-  /* Corner handle: drag horizontally for the width, down / up for double height. */
+  /* Sleek curved arc corner grip: drag horizontally for width, vertically for height. */
   .resize-handle {
     position: absolute;
-    right: 0;
-    bottom: 0;
-    width: 22px;
-    height: 22px;
+    right: 4px;
+    bottom: 4px;
+    width: 24px;
+    height: 24px;
     padding: 0;
     border: none;
-    border-radius: var(--radius-xs) 0 0 0;
-    background: var(--primary-soft);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--faint);
+    opacity: 0.78;
     cursor: nwse-resize;
     touch-action: none;
-    z-index: 3;
-  }
-
-  .resize-handle::after {
-    content: '';
-    position: absolute;
-    right: 5px;
-    bottom: 5px;
-    width: 8px;
-    height: 8px;
-    border-right: 2px solid var(--primary);
-    border-bottom: 2px solid var(--primary);
-    border-bottom-right-radius: 2px;
+    z-index: 4;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: color 0.14s ease, background 0.14s ease, opacity 0.14s ease;
   }
 
   .resize-handle:hover:not(:disabled),
-  .resize-handle:active:not(:disabled) {
-    background: var(--primary);
-  }
-
-  .resize-handle:hover:not(:disabled)::after,
-  .resize-handle:active:not(:disabled)::after {
-    border-color: var(--on-primary);
+  .resize-handle:active:not(:disabled),
+  .tile.resizing .resize-handle {
+    color: var(--primary);
+    background: var(--primary-soft);
+    opacity: 1;
   }
 
   /* ---- Card library dialog ---- */
@@ -2291,6 +2992,7 @@
   .library-content {
     padding: 16px 18px 18px;
     overflow-y: auto;
+    scrollbar-gutter: stable;
   }
 
   .library-grid {
@@ -2325,65 +3027,186 @@
     color: var(--text-strong);
   }
 
-  /* ---- DIY card styles ---- */
-  .today-stats {
+  /* ---- DIY card styles (unified minimalist + interactive charts) ---- */
+  .live-pill {
+    padding: 1px 8px;
+    font-size: calc(10.5px * var(--ui-scale));
+  }
+
+  .btn-tonal {
+    background: var(--card-2);
+    border: none;
+    color: var(--text);
+    font-weight: 550;
+  }
+
+  .btn-tonal:hover:not(:disabled) {
+    background: var(--card-hover);
+    color: var(--text-strong);
+  }
+
+  .full-w {
+    width: 100%;
+    margin-top: auto;
+  }
+
+  .sw {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    margin-right: 4px;
+    vertical-align: 0;
+  }
+  .sw.up { background: var(--up); }
+  .sw.down { background: var(--down); }
+
+  /* Today card */
+  .today-hero {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    margin-top: 8px;
+    gap: 2px;
   }
 
-  .stat-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 8px 12px;
+  .today-bar {
+    height: 7px;
+    border-radius: 999px;
     background: var(--card-2);
-    border-radius: var(--radius-sm);
+    overflow: hidden;
+    display: flex;
+    gap: 2px;
+    transform-origin: left;
+    animation: rank-grow 0.42s cubic-bezier(0.2, 0.8, 0.2, 1) both;
   }
 
-  .stat-row strong {
-    font-size: calc(14px * var(--ui-scale));
+  .t-slice {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.45s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .t-slice.up { background: var(--up); }
+  .t-slice.down { background: var(--down); }
+
+  .today-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: auto;
+  }
+
+  .today-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 8px 10px;
+  }
+
+  .today-lbl {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .today-cell strong {
+    font-size: calc(13.5px * var(--ui-scale));
+    font-weight: 650;
+  }
+
+  .today-cell strong.up { color: var(--up); }
+  .today-cell strong.down { color: var(--down); }
+
+  /* Week bar chart */
+  .week-tip {
+    font-size: calc(10.5px * var(--ui-scale));
     font-weight: 600;
     color: var(--primary);
+    background: var(--primary-soft);
+    padding: 1px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
   }
 
   .week-chart {
+    position: relative;
+    flex: 1;
     display: flex;
     align-items: flex-end;
     justify-content: space-between;
-    gap: 8px;
-    height: 120px;
-    margin-top: 12px;
-    padding: 8px;
+    gap: 6px;
+    min-height: 120px;
+    padding: 12px 8px 6px;
     background: var(--card-2);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius-inner);
   }
 
+  .wgrid {
+    position: absolute;
+    left: 10px;
+    right: 10px;
+    border-top: 1px dashed var(--line-strong);
+    opacity: 0.35;
+    pointer-events: none;
+  }
+
+  .wgrid.g1 { top: 32%; }
+  .wgrid.g2 { top: 60%; }
+
   .week-bar {
+    position: relative;
     flex: 1;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
     height: 100%;
+    padding: 4px 2px 2px;
+    border-radius: var(--radius-xs);
+    min-width: 0;
+    transition: background 0.14s ease, opacity 0.16s ease;
+  }
+
+  .week-bar.hovered {
+    background: var(--card-hover);
+  }
+
+  .week-bar.dimmed {
+    opacity: 0.45;
+  }
+
+  .week-cols {
+    flex: 1;
+    width: 100%;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    gap: 3px;
+    min-height: 0;
   }
 
   .bar-up,
   .bar-down {
-    width: 100%;
+    flex: 1;
+    max-width: 11px;
     min-height: 2px;
-    border-radius: 2px;
-    transition: height 0.3s ease;
+    border-radius: 4px 4px 1px 1px;
+    transform-origin: bottom;
+    animation: dash-bar-grow 0.46s cubic-bezier(0.2, 0.85, 0.25, 1) both;
+    animation-delay: calc(var(--i, 0) * 45ms);
+    transition: height 0.35s cubic-bezier(0.2, 0.8, 0.2, 1), filter 0.14s ease;
   }
 
-  .bar-up {
-    background: var(--primary);
+  .week-bar.hovered .bar-up,
+  .week-bar.hovered .bar-down {
+    filter: brightness(1.08);
   }
 
-  .bar-down {
-    background: var(--accent);
+  @keyframes dash-bar-grow {
+    from { transform: scaleY(0.06); opacity: 0.35; }
+    to { transform: scaleY(1); opacity: 1; }
   }
+
+  .bar-up { background: var(--up); }
+  .bar-down { background: var(--down); }
 
   .week-label {
     font-size: calc(10px * var(--ui-scale));
@@ -2391,180 +3214,377 @@
     white-space: nowrap;
   }
 
+  .week-foot {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  /* Ranking card */
+  .mini-pills {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 999px;
+    background: var(--card-2);
+  }
+
+  .mini-pills > button {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: calc(10.5px * var(--ui-scale));
+    font-weight: 600;
+  }
+
+  .mini-pills > button:hover:not(:disabled) {
+    background: transparent;
+    color: var(--text);
+  }
+
+  .mini-pills > button.active {
+    background: var(--primary);
+    color: var(--on-primary);
+  }
+
   .rank-list {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    margin-top: 8px;
+    gap: 7px;
   }
 
   .rank-item {
     display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 12px;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 8px;
     background: var(--card-2);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius-xs);
+  }
+
+  .rank-top {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
   }
 
   .rank-num {
-    width: 20px;
-    height: 20px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: var(--primary);
-    color: var(--on-primary);
-    border-radius: 50%;
+    width: 16px;
+    text-align: center;
     font-size: calc(11px * var(--ui-scale));
-    font-weight: 600;
+    font-weight: 700;
+    color: var(--muted);
+    flex: none;
+  }
+
+  .rank-num.top {
+    color: var(--primary);
   }
 
   .rank-name {
     flex: 1;
+    min-width: 0;
     font-size: calc(12px * var(--ui-scale));
-  }
-
-  .rank-value {
-    font-size: calc(12px * var(--ui-scale));
-    font-weight: 600;
-    color: var(--primary);
-  }
-
-  .quick-speed {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 12px;
-    padding: 16px;
-    margin-top: 8px;
-  }
-
-  .speed-value {
-    text-align: center;
-  }
-
-  .speed-value .figure {
-    font-size: calc(28px * var(--ui-scale));
-  }
-
-  .kernel-info {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    margin-top: 8px;
-  }
-
-  .info-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 8px 12px;
-    background: var(--card-2);
-    border-radius: var(--radius-sm);
-  }
-
-  .info-row strong {
-    font-size: calc(13px * var(--ui-scale));
-    font-weight: 600;
-  }
-
-  .quick-actions {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    margin-top: 8px;
-  }
-
-  .quick-actions button {
-    width: 100%;
-    justify-content: flex-start;
-  }
-
-  .mini-logs {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    margin-top: 8px;
-    max-height: 200px;
-    overflow-y: auto;
-  }
-
-  .log-line {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 10px;
-    background: var(--card-2);
-    border-radius: var(--radius-sm);
-    font-size: calc(11px * var(--ui-scale));
-  }
-
-  .log-level {
-    padding: 2px 6px;
-    border-radius: 3px;
-    font-size: calc(10px * var(--ui-scale));
-    font-weight: 600;
-    text-transform: uppercase;
-  }
-
-  .log-level.info {
-    background: var(--info-soft);
-    color: var(--info);
-  }
-
-  .log-level.warning {
-    background: var(--warn-soft);
-    color: var(--warn);
-  }
-
-  .log-level.error {
-    background: var(--error-soft);
-    color: var(--error);
-  }
-
-  .log-text {
-    flex: 1;
+    font-weight: 500;
     color: var(--text);
   }
 
-  .uptime-card {
+  .rank-name :global(.rank-flag) {
+    margin-right: 5px;
+    vertical-align: -1.5px;
+  }
+
+  .rank-value {
+    font-size: calc(11.5px * var(--ui-scale));
+    font-weight: 650;
+    color: var(--text-strong);
+    flex: none;
+  }
+
+  .rank-share {
+    width: 28px;
+    text-align: right;
+    flex: none;
+  }
+
+  .rank-track {
+    height: 4px;
+    border-radius: 999px;
+    background: var(--card);
+    overflow: hidden;
+  }
+
+  .rank-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--primary);
+    transform-origin: left;
+    animation: rank-grow 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+    animation-delay: calc(var(--i, 0) * 35ms);
+    transition: width 0.4s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  @keyframes rank-grow {
+    from { transform: scaleX(0); }
+    to { transform: scaleX(1); }
+  }
+
+  /* Quick speed gauge card */
+  .quick-speed {
+    flex: 1;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 12px;
-    padding: 16px;
-    margin-top: 8px;
+    justify-content: center;
+    gap: 8px;
+    padding: 4px 0 2px;
   }
 
-  .uptime-value {
-    text-align: center;
+  .gauge-box {
+    position: relative;
+    width: 78px;
+    height: 78px;
+    display: grid;
+    place-items: center;
   }
 
-  .uptime-value .figure {
-    font-size: calc(32px * var(--ui-scale));
+  .gauge-svg {
+    width: 100%;
+    height: 100%;
+    transform: rotate(-90deg);
+  }
+
+  .gauge-svg.spinning {
+    animation: spin 1.1s linear infinite;
+  }
+
+  .gauge-bg {
+    fill: none;
+    stroke: var(--card-2);
+    stroke-width: 6;
+  }
+
+  .gauge-fg {
+    fill: none;
+    stroke-width: 6;
+    stroke-linecap: round;
+    transition: stroke-dashoffset 0.55s cubic-bezier(0.2, 0.8, 0.2, 1), stroke 0.25s ease;
+  }
+
+  .gauge-center {
+    position: absolute;
+    display: flex;
+    align-items: baseline;
+    justify-content: center;
+    gap: 1px;
+  }
+
+  .gauge-center strong {
+    font-size: calc(18px * var(--ui-scale));
+    font-weight: 700;
+    line-height: 1;
+  }
+
+  .gauge-center small {
+    font-size: calc(9.5px * var(--ui-scale));
+    font-weight: 600;
+  }
+
+  .speed-node {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+  }
+
+  /* Kernel info card */
+  .kernel-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 2px;
+  }
+
+  .k-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 9px 10px;
+  }
+
+  .k-cell strong {
+    font-size: calc(13px * var(--ui-scale));
+    font-weight: 650;
+    color: var(--text-strong);
+  }
+
+  /* Quick actions card */
+  .quick-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex: 1;
+  }
+
+  .qa-btn {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 9px;
+    padding: 8px 10px;
+    border: none;
+    border-radius: var(--radius-inner);
+    background: var(--card-2);
+    color: var(--text);
+    font-size: calc(12px * var(--ui-scale));
+    font-weight: 550;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+
+  .qa-btn:hover:not(:disabled) {
+    background: var(--card-hover);
+    color: var(--text-strong);
+  }
+
+  .qa-btn:hover:not(:disabled) .qa-arr {
+    transform: translateX(2px);
     color: var(--primary);
   }
 
-  .uptime-summary {
+  .qa-ico {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    background: var(--card);
+    color: var(--primary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+
+  .qa-arr {
+    color: var(--faint);
+    display: inline-flex;
+    transition: transform 0.14s ease, color 0.14s ease;
+  }
+
+  /* Mini logs card */
+  .mini-logs {
+    flex: 1;
     display: flex;
-    gap: 16px;
+    flex-direction: column;
+    gap: 4px;
+    min-height: 110px;
+    max-height: 220px;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+  }
+
+  .log-line {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 9px;
+    background: var(--card-2);
+    border-radius: var(--radius-xs);
+    font-size: calc(11px * var(--ui-scale));
+    animation: log-in 0.18s ease both;
+  }
+
+  @keyframes log-in {
+    from { opacity: 0; transform: translateY(-2px); }
+    to { opacity: 1; transform: none; }
+  }
+
+  .log-level {
+    flex: none;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: calc(9.5px * var(--ui-scale));
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+  }
+
+  .log-level.info { background: var(--info-soft); color: var(--info); }
+  .log-level.warning { background: var(--warn-soft); color: var(--warn); }
+  .log-level.error { background: var(--bad-soft); color: var(--bad); }
+
+  .log-text {
+    flex: 1;
+    min-width: 0;
+    color: var(--text);
+  }
+
+  /* Uptime card */
+  .uptime-card {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 4px;
+  }
+
+  .uptime-clock {
+    font-size: calc(26px * var(--ui-scale));
+    font-weight: 700;
+    color: var(--text-strong);
+    letter-spacing: -0.02em;
+    line-height: 1.1;
+  }
+
+  .uptime-bar {
+    width: 100%;
+    height: 3px;
+    border-radius: 999px;
+    background: var(--card-2);
+    overflow: hidden;
+    position: relative;
+  }
+
+  .uptime-bar.active::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    width: 38%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, transparent, var(--primary), transparent);
+    animation: uptime-sweep 2.4s ease-in-out infinite;
+  }
+
+  @keyframes uptime-sweep {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(300%); }
+  }
+
+  .uptime-summary {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
     width: 100%;
   }
 
   .summary-item {
-    flex: 1;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 4px;
-    padding: 8px;
-    background: var(--card-2);
-    border-radius: var(--radius-sm);
+    gap: 2px;
+    padding: 7px 4px;
   }
 
   .summary-item strong {
-    font-size: calc(14px * var(--ui-scale));
-    font-weight: 600;
+    font-size: calc(12.5px * var(--ui-scale));
+    font-weight: 650;
+    color: var(--text-strong);
+    white-space: nowrap;
   }
 </style>

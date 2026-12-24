@@ -33,6 +33,17 @@ impl Default for CloseAction {
     }
 }
 
+/// Persisted position and size of the main window (physical pixels).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
 /// Persisted launch behaviour.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -49,6 +60,12 @@ pub struct AppPrefs {
     pub floating_enabled: bool,
     /// Last known position of the floating ball (x, y).
     pub floating_pos: Option<(i32, i32)>,
+    /// Last known position and size of the main window (physical pixels).
+    pub main_window_bounds: Option<WindowBounds>,
+    /// Whether to check GitHub Releases for app updates automatically.
+    pub auto_check_updates: bool,
+    /// Version tag skipped by the user (suppresses startup reminder modal).
+    pub skipped_update_version: Option<String>,
 }
 
 impl Default for AppPrefs {
@@ -60,6 +77,9 @@ impl Default for AppPrefs {
             close_action: CloseAction::Ask,
             floating_enabled: false,
             floating_pos: None,
+            main_window_bounds: None,
+            auto_check_updates: true,
+            skipped_update_version: None,
         }
     }
 }
@@ -136,6 +156,13 @@ mod tests {
         let root = dir.path();
         assert!(load(root).auto_start_kernel);
 
+        let bounds = WindowBounds {
+            x: 120,
+            y: 80,
+            width: 1360,
+            height: 860,
+            maximized: true,
+        };
         let prefs = AppPrefs {
             auto_start_kernel: false,
             restore_last_mode: false,
@@ -143,6 +170,9 @@ mod tests {
             close_action: CloseAction::Tray,
             floating_enabled: true,
             floating_pos: Some((100, 200)),
+            main_window_bounds: Some(bounds),
+            auto_check_updates: false,
+            skipped_update_version: Some("0.2.0".to_string()),
         };
         save(root, &prefs).expect("save");
         let back = load(root);
@@ -152,6 +182,9 @@ mod tests {
         assert_eq!(back.close_action, CloseAction::Tray);
         assert!(back.floating_enabled);
         assert_eq!(back.floating_pos, Some((100, 200)));
+        assert_eq!(back.main_window_bounds, Some(bounds));
+        assert!(!back.auto_check_updates);
+        assert_eq!(back.skipped_update_version.as_deref(), Some("0.2.0"));
     }
 
     #[test]
@@ -194,6 +227,9 @@ mod tests {
             close_action: CloseAction::Ask,
             floating_enabled: false,
             floating_pos: None,
+            main_window_bounds: None,
+            auto_check_updates: true,
+            skipped_update_version: None,
         };
         save(dir.path(), &prefs).expect("save");
         let bytes = std::fs::read(prefs_path(dir.path())).expect("read");
@@ -222,5 +258,8 @@ mod tests {
         assert_eq!(prefs.close_action, CloseAction::Ask);
         assert!(!prefs.floating_enabled);
         assert_eq!(prefs.floating_pos, None);
+        assert_eq!(prefs.main_window_bounds, None);
+        assert!(prefs.auto_check_updates);
+        assert_eq!(prefs.skipped_update_version, None);
     }
 }

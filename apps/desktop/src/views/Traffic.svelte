@@ -3,6 +3,8 @@
   import { store } from '../lib/store.svelte';
   import { formatBytes, formatRate, formatUnixTime, smoothTraffic } from '../lib/format';
   import Icon from '../lib/Icon.svelte';
+  import Flag from '../lib/Flag.svelte';
+  import { detectCountryCode, stripFlagEmoji } from '../lib/flags';
   import type { TrafficRankEntry } from '../lib/ipc';
 
   type Dim = 'nodes' | 'domains' | 'rules';
@@ -13,10 +15,42 @@
   ];
 
   let dim = $state<Dim>('nodes');
+  let hoverIdx = $state<number | null>(null);
+  let hoverDay = $state<number | null>(null);
+  let refreshing = $state(false);
+  let resetting = $state(false);
+
+  async function doRefresh(): Promise<void> {
+    if (refreshing) return;
+    refreshing = true;
+    const minSpin = new Promise((resolve) => setTimeout(resolve, 580));
+    try {
+      await Promise.all([store.refreshStats(), minSpin]);
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  async function doReset(): Promise<void> {
+    resetting = true;
+    setTimeout(() => (resetting = false), 420);
+    await store.resetStats();
+  }
 
   let stats = $derived(store.stats);
+  let kernelUp = $derived(
+    store.status?.kernel_state === 'running' || store.status?.kernel_state === 'verifying',
+  );
   let latest = $derived(store.traffic.length ? store.traffic[store.traffic.length - 1] : null);
   let peakDown = $derived(store.traffic.length ? Math.max(...store.traffic.map((p) => p.down)) : 0);
+
+  function scrubIndex(e: PointerEvent, count: number): number | null {
+    if (count < 2) return null;
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    if (rect.width <= 0) return null;
+    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    return Math.round(ratio * (count - 1));
+  }
 
   /**
    * Catmull-Rom → cubic Bézier with control points clamped to each segment's
@@ -47,26 +81,49 @@
     const pts = store.traffic;
     const w = 100;
     const h = 40;
-    if (pts.length < 2) return { downLine: '', downArea: '', upLine: '', upArea: '' };
+    if (pts.length < 2) {
+      return {
+        downLine: '',
+        downArea: '',
+        upLine: '',
+        upArea: '',
+        downPts: [] as { x: number; y: number; raw: number }[],
+        upPts: [] as { x: number; y: number; raw: number }[],
+        maxRate: 1024,
+        hasFlow: false,
+      };
+    }
     // 5-point binomial smoothing + 30% headroom, so a lone 12 KB/s sample is a
     // soft rounded mound rather than a needle.
     const peak = pts.reduce((m, p) => Math.max(m, p.up, p.down), 0);
     const max = Math.max(1024, peak * 1.3);
     const step = w / (pts.length - 1);
-    const line = (pick: (p: (typeof pts)[number]) => number) => {
-      const values = smoothTraffic(pts.map(pick));
-      return smoothPath(
-        values.map((v, i) => ({
-          x: i * step,
-          y: h - 1.5 - Math.min(1, v / max) * (h - 9),
-        })),
-      );
+    const build = (pick: (p: (typeof pts)[number]) => number) => {
+      const raws = pts.map(pick);
+      const values = smoothTraffic(raws);
+      const coords = values.map((v, i) => ({
+        x: i * step,
+        y: h - 1.5 - Math.min(1, v / max) * (h - 9),
+        raw: raws[i],
+      }));
+      const line = smoothPath(coords);
+      return { line, area: `${line} L${w},${h} L0,${h} Z`, coords };
     };
-    const area = (l: string) => `${l} L${w},${h} L0,${h} Z`;
-    const downLine = line((p) => p.down);
-    const upLine = line((p) => p.up);
-    return { downLine, downArea: area(downLine), upLine, upArea: area(upLine) };
+    const down = build((p) => p.down);
+    const up = build((p) => p.up);
+    return {
+      downLine: down.line,
+      downArea: down.area,
+      upLine: up.line,
+      upArea: up.area,
+      downPts: down.coords,
+      upPts: up.coords,
+      maxRate: max,
+      hasFlow: peak > 0,
+    };
   });
+  let upTip = $derived(chart.upPts.length ? chart.upPts[chart.upPts.length - 1] : null);
+  let downTip = $derived(chart.downPts.length ? chart.downPts[chart.downPts.length - 1] : null);
 
   /** 7-day bar chart scale (bytes). */
   let dayMax = $derived(
@@ -101,11 +158,11 @@
       <span class="muted small">更新于 {formatUnixTime(stats.updated_at)}</span>
     {/if}
     <span class="spacer"></span>
-    <button type="button" class="round-btn" title="刷新" aria-label="刷新" onclick={() => store.refreshStats()}>
-      <Icon name="refresh" size={15} />
+    <button type="button" class="round-btn" title="刷新" aria-label="刷新" onclick={() => void doRefresh()}>
+      <Icon name="refresh" size={15} class={refreshing ? 'spin' : ''} />
     </button>
-    <button type="button" class="round-btn" title="重置统计" aria-label="重置统计" onclick={() => store.resetStats()} disabled={!!store.busy}>
-      <Icon name="trash" size={15} />
+    <button type="button" class="round-btn" title="重置统计" aria-label="重置统计" onclick={() => void doReset()} disabled={!!store.busy}>
+      <Icon name="trash" size={15} class={resetting ? 'wiggle-once' : ''} />
     </button>
   </header>
 
@@ -149,27 +206,63 @@
     <section class="panel">
       <div class="panel-title">
         <h2><Icon name="zap" size={14} />实时速率</h2>
-      </div>
-      <svg class="chart" viewBox="0 0 100 40" preserveAspectRatio="none" role="img" aria-label="实时速率趋势图">
-        <defs>
-          <linearGradient id="tDown" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" style="stop-color: var(--down); stop-opacity: 0.30" />
-            <stop offset="100%" style="stop-color: var(--down); stop-opacity: 0" />
-          </linearGradient>
-          <linearGradient id="tUp" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" style="stop-color: var(--up); stop-opacity: 0.28" />
-            <stop offset="100%" style="stop-color: var(--up); stop-opacity: 0" />
-          </linearGradient>
-        </defs>
-        {#if chart.downLine}
-          <path d={chart.downArea} fill="url(#tDown)" />
-          <path d={chart.upArea} fill="url(#tUp)" />
-          <path d={chart.downLine} fill="none" style="stroke: var(--down)" stroke-width="0.9" vector-effect="non-scaling-stroke" />
-          <path d={chart.upLine} fill="none" style="stroke: var(--up)" stroke-width="0.9" vector-effect="non-scaling-stroke" />
-        {:else}
-          <text x="50" y="22" text-anchor="middle" style="fill: var(--faint)" font-size="3.2">启动内核后显示实时速率</text>
+        {#if kernelUp}
+          <span class="badge soft-ok live-pill"><span class="dot ok pulse"></span>实时</span>
         {/if}
-      </svg>
+        <span class="spacer"></span>
+        {#if chart.downLine}
+          <span class="muted small num">量程 {formatRate(chart.maxRate)}</span>
+        {/if}
+      </div>
+      <div
+        class="chart-wrap"
+        class:interactive={!!chart.downLine}
+        role="presentation"
+        onpointermove={(e) => (hoverIdx = scrubIndex(e, chart.downPts.length))}
+        onpointerleave={() => (hoverIdx = null)}
+      >
+        {#if chart.downLine}
+          <svg class="chart" viewBox="0 0 100 40" preserveAspectRatio="none" role="img" aria-label="实时速率趋势图">
+            <defs>
+              <linearGradient id="tDown" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" style="stop-color: var(--down); stop-opacity: 0.30" />
+                <stop offset="100%" style="stop-color: var(--down); stop-opacity: 0" />
+              </linearGradient>
+              <linearGradient id="tUp" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" style="stop-color: var(--up); stop-opacity: 0.28" />
+                <stop offset="100%" style="stop-color: var(--up); stop-opacity: 0" />
+              </linearGradient>
+            </defs>
+            <line x1="0" y1="10" x2="100" y2="10" class="chart-grid" vector-effect="non-scaling-stroke" />
+            <line x1="0" y1="20" x2="100" y2="20" class="chart-grid" vector-effect="non-scaling-stroke" />
+            <line x1="0" y1="30" x2="100" y2="30" class="chart-grid" vector-effect="non-scaling-stroke" />
+            <path d={chart.downArea} fill="url(#tDown)" />
+            <path d={chart.upArea} fill="url(#tUp)" />
+            <path d={chart.downLine} fill="none" style="stroke: var(--down)" stroke-width="1.4" vector-effect="non-scaling-stroke" />
+            <path d={chart.upLine} fill="none" style="stroke: var(--up)" stroke-width="1.3" vector-effect="non-scaling-stroke" />
+          </svg>
+          {#if !chart.hasFlow}
+            <div class="idle-overlay muted small">
+              <span class="dot ok pulse"></span>
+              <span>实时监控中 · 产生流量后自动绘制波动</span>
+            </div>
+          {/if}
+          {#if hoverIdx !== null && chart.upPts[hoverIdx] && chart.downPts[hoverIdx]}
+            {@const u = chart.upPts[hoverIdx]}
+            {@const d = chart.downPts[hoverIdx]}
+            {@const tipLeft = Math.min(82, Math.max(18, u.x))}
+            <span class="scrub-line" style={`left:${u.x}%`}></span>
+            <span class="scrub-dot up" style={`left:${u.x}%;top:${(u.y / 40) * 100}%`}></span>
+            <span class="scrub-dot down" style={`left:${d.x}%;top:${(d.y / 40) * 100}%`}></span>
+            <span class="scrub-tip num" style={`left:${tipLeft}%`}>↑ {formatRate(u.raw)} · ↓ {formatRate(d.raw)}</span>
+          {:else if kernelUp && upTip && downTip}
+            <span class="live-beacon up" style={`left:${upTip.x}%;top:${(upTip.y / 40) * 100}%`}></span>
+            <span class="live-beacon down" style={`left:${downTip.x}%;top:${(downTip.y / 40) * 100}%`}></span>
+          {/if}
+        {:else}
+          <span class="muted small">{kernelUp ? '正在采集实时速率样本…' : '启动内核后显示实时速率'}</span>
+        {/if}
+      </div>
       <div class="legend muted small">
         <span><i class="swatch up"></i>上行</span>
         <span><i class="swatch down"></i>下行</span>
@@ -180,12 +273,28 @@
       <div class="panel-title">
         <h2><Icon name="layers" size={14} />近 7 天</h2>
         <span class="spacer"></span>
-        <span class="muted small">每日上行 / 下行</span>
+        {#if hoverDay !== null && stats?.days[hoverDay]}
+          {@const d = stats.days[hoverDay]}
+          <span class="day-tip num">
+            {d.date} · ↑ {formatBytes(d.up)} · ↓ {formatBytes(d.down)}
+          </span>
+        {:else}
+          <span class="muted small num">峰值 {formatBytes(dayMax)}</span>
+        {/if}
       </div>
       {#if stats && stats.days.length}
-        <div class="bars" role="img" aria-label="近 7 天每日流量柱状图">
-          {#each stats.days as d (d.date)}
-            <div class="day">
+        <div class="bars" role="img" aria-label="近 7 天每日流量柱状图" onpointerleave={() => (hoverDay = null)}>
+          <span class="bar-grid g1" aria-hidden="true"></span>
+          <span class="bar-grid g2" aria-hidden="true"></span>
+          {#each stats.days as d, i (d.date)}
+            <div
+              class="day"
+              role="presentation"
+              class:hovered={hoverDay === i}
+              class:dimmed={hoverDay !== null && hoverDay !== i}
+              style={`--i:${i}`}
+              onpointerenter={() => (hoverDay = i)}
+            >
               <div class="cols">
                 <span
                   class="col up"
@@ -202,7 +311,7 @@
             </div>
           {/each}
         </div>
-        <p class="hint">合计 {formatBytes(stats.days.reduce((a, d) => a + d.up + d.down, 0))}</p>
+        <p class="hint">合计 {formatBytes(stats.days.reduce((a, d) => a + d.up + d.down, 0))} · 悬停柱条查看明细</p>
       {:else}
         <p class="hint" style="margin-top:0">还没有按天累计的数据。</p>
       {/if}
@@ -225,26 +334,36 @@
     {#if !ranking.length}
       <p class="hint" style="margin-top:0">{DIMS.find((d) => d.id === dim)?.empty}</p>
     {:else}
-      <div class="rank-list">
-        {#each ranking.slice(0, 12) as r, i (r.name)}
-          <div class="rank-row">
-            <span class="idx num muted small">{i + 1}</span>
-            <span class="name ellipsis" title={r.name}>{r.name}</span>
-            <span class="muted small num count">{r.count} 次</span>
-            <span class="tot num">{formatBytes(r.up + r.down)}</span>
-            <div class="track" aria-hidden="true">
-              <div class="fill" style={`width:${pct(r.up + r.down)}`}></div>
+      {#key dim}
+        <div class="rank-list">
+          {#each ranking.slice(0, 12) as r, i (r.name)}
+            <div class="rank-row" style={`--i:${i}`}>
+              <span class="idx num muted small">{i + 1}</span>
+              <span class="name ellipsis" title={r.name}>
+                {#if dim === 'nodes'}
+                  {@const flagCode = detectCountryCode(r.name)}
+                  {#if flagCode}<Flag code={flagCode} size={14} shape="rect" class="rank-flag" />{/if}
+                  {stripFlagEmoji(r.name)}
+                {:else}
+                  {r.name}
+                {/if}
+              </span>
+              <span class="muted small num count">{r.count} 次</span>
+              <span class="tot num">{formatBytes(r.up + r.down)}</span>
+              <div class="track" aria-hidden="true">
+                <div class="fill" style={`width:${pct(r.up + r.down)}`}></div>
+              </div>
+              <span class="sub muted small num">
+                <Icon name="upload" size={10} />{formatBytes(r.up)}
+                <Icon name="download" size={10} />{formatBytes(r.down)}
+                {#if rankTotal > 0}
+                  · {Math.round(((r.up + r.down) / rankTotal) * 100)}%
+                {/if}
+              </span>
             </div>
-            <span class="sub muted small num">
-              <Icon name="upload" size={10} />{formatBytes(r.up)}
-              <Icon name="download" size={10} />{formatBytes(r.down)}
-              {#if rankTotal > 0}
-                · {Math.round(((r.up + r.down) / rankTotal) * 100)}%
-              {/if}
-            </span>
-          </div>
-        {/each}
-      </div>
+          {/each}
+        </div>
+      {/key}
     {/if}
   </section>
 </div>
@@ -265,6 +384,7 @@
     flex-direction: column;
     gap: 4px;
     min-width: 0;
+    box-shadow: var(--tile-shadow);
   }
 
   .kpi strong {
@@ -289,12 +409,116 @@
     gap: 12px;
   }
 
-  .chart {
+  .live-pill {
+    padding: 1px 8px;
+    font-size: calc(10.5px * var(--ui-scale));
+  }
+
+  .chart-wrap {
+    position: relative;
     width: 100%;
-    height: 132px;
+    height: 138px;
     background: var(--card-2);
     border-radius: var(--radius-inner);
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .chart-wrap.interactive {
+    cursor: crosshair;
+  }
+
+  .chart {
+    width: 100%;
+    height: 100%;
     display: block;
+  }
+
+  .chart-grid {
+    stroke: var(--line-strong);
+    stroke-opacity: 0.45;
+    stroke-width: 1;
+    stroke-dasharray: 2 3;
+  }
+
+  .idle-overlay {
+    position: absolute;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow-sm);
+    pointer-events: none;
+  }
+
+  .scrub-line {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: var(--line-strong);
+    transform: translateX(-0.5px);
+    pointer-events: none;
+  }
+
+  .scrub-dot {
+    position: absolute;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    transform: translate(-50%, -50%);
+    box-shadow: 0 0 0 2px var(--card);
+    pointer-events: none;
+  }
+
+  .scrub-dot.up { background: var(--up); }
+  .scrub-dot.down { background: var(--down); }
+
+  .scrub-tip {
+    position: absolute;
+    top: 8px;
+    transform: translateX(-50%);
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--card);
+    border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow-sm);
+    font-size: calc(11px * var(--ui-scale));
+    font-weight: 600;
+    color: var(--text-strong);
+    white-space: nowrap;
+    pointer-events: none;
+  }
+
+  .live-beacon {
+    position: absolute;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+  }
+
+  .live-beacon::after {
+    content: '';
+    position: absolute;
+    inset: -3px;
+    border-radius: 50%;
+    border: 1.5px solid currentColor;
+    animation: beacon-ring 2s ease-out infinite;
+  }
+
+  .live-beacon.up { background: var(--up); color: var(--up); }
+  .live-beacon.down { background: var(--down); color: var(--down); }
+
+  @keyframes beacon-ring {
+    0% { transform: scale(0.7); opacity: 0.75; }
+    100% { transform: scale(2.2); opacity: 0; }
   }
 
   .legend {
@@ -314,16 +538,42 @@
   .swatch.up { background: var(--up); }
   .swatch.down { background: var(--down); }
 
-  /* ---- 7-day bars ---- */
-  .bars {
-    display: flex;
-    align-items: flex-end;
-    gap: 8px;
-    height: 132px;
-    padding-top: 6px;
+  .day-tip {
+    font-size: calc(11px * var(--ui-scale));
+    font-weight: 600;
+    color: var(--primary);
+    background: var(--primary-soft);
+    padding: 2px 9px;
+    border-radius: 999px;
+    white-space: nowrap;
   }
 
+  /* ---- 7-day bars ---- */
+  .bars {
+    position: relative;
+    display: flex;
+    align-items: flex-end;
+    gap: 6px;
+    height: 138px;
+    padding: 12px 10px 8px;
+    background: var(--card-2);
+    border-radius: var(--radius-inner);
+  }
+
+  .bar-grid {
+    position: absolute;
+    left: 10px;
+    right: 10px;
+    border-top: 1px dashed var(--line-strong);
+    opacity: 0.35;
+    pointer-events: none;
+  }
+
+  .bar-grid.g1 { top: 32%; }
+  .bar-grid.g2 { top: 60%; }
+
   .day {
+    position: relative;
     flex: 1;
     min-width: 0;
     display: flex;
@@ -331,6 +581,17 @@
     align-items: center;
     gap: 6px;
     height: 100%;
+    padding: 4px 2px 2px;
+    border-radius: var(--radius-xs);
+    transition: background 0.14s ease, opacity 0.16s ease;
+  }
+
+  .day.hovered {
+    background: var(--card-hover);
+  }
+
+  .day.dimmed {
+    opacity: 0.45;
   }
 
   .cols {
@@ -346,8 +607,21 @@
   .col {
     flex: 1;
     max-width: 12px;
-    border-radius: 3px 3px 0 0;
+    border-radius: 4px 4px 1px 1px;
     min-height: 2px;
+    transform-origin: bottom;
+    animation: bar-grow 0.48s cubic-bezier(0.2, 0.85, 0.25, 1) both;
+    animation-delay: calc(var(--i, 0) * 45ms);
+    transition: height 0.35s cubic-bezier(0.2, 0.8, 0.2, 1), filter 0.14s ease;
+  }
+
+  .day.hovered .col {
+    filter: brightness(1.08);
+  }
+
+  @keyframes bar-grow {
+    from { transform: scaleY(0.05); opacity: 0.35; }
+    to { transform: scaleY(1); opacity: 1; }
   }
 
   .col.up { background: var(--up); }
@@ -388,6 +662,11 @@
     min-width: 0;
   }
 
+  .rank-row .name :global(.rank-flag) {
+    margin-right: 6px;
+    vertical-align: -1.5px;
+  }
+
   .rank-row .tot {
     text-align: right;
     color: var(--text-strong);
@@ -405,6 +684,15 @@
     height: 100%;
     background: var(--primary);
     border-radius: 999px;
+    transform-origin: left;
+    animation: fill-grow 0.38s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+    animation-delay: calc(var(--i, 0) * 28ms);
+    transition: width 0.4s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  @keyframes fill-grow {
+    from { transform: scaleX(0); }
+    to { transform: scaleX(1); }
   }
 
   .rank-row .sub {

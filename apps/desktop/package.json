@@ -8,7 +8,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test tests/outbound.test.mjs tests/theme.test.mjs tests/format.test.mjs tests/proxy-switch.test.mjs",
+    "test": "node --test tests/outbound.test.mjs tests/theme.test.mjs tests/format.test.mjs tests/proxy-switch.test.mjs tests/flags.test.mjs tests/profile-filter.test.mjs",
     "check": "svelte-check --tsconfig ./tsconfig.json"
   },
   "dependencies": {

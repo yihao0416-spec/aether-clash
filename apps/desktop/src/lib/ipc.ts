@@ -103,7 +103,14 @@ export interface LocalSourceLink {
   applied_digest: string | null;
   imported_at: number;
   synced_at: number;
+  adopted?: boolean;
 }
+
+export {
+  isPendingDiscovered,
+  isDuplicateOfMine,
+  partitionProfiles,
+} from './profile-filter';
 
 export interface LocalImportReport {
   profile_id: string;
@@ -310,6 +317,8 @@ export interface AppPrefs {
   close_action: CloseAction;
   floating_enabled: boolean;
   floating_pos: [number, number] | null;
+  auto_check_updates: boolean;
+  skipped_update_version: string | null;
 }
 
 /** What happens when the main window is closed. */
@@ -326,6 +335,8 @@ export function appPrefsSet(patch: {
   closeAction?: CloseAction;
   floatingEnabled?: boolean;
   floatingPos?: [number, number];
+  autoCheckUpdates?: boolean;
+  skippedUpdateVersion?: string;
 }): Promise<AppPrefs> {
   return invoke<AppPrefs>('app_prefs_set', {
     autoStartKernel: patch.autoStartKernel ?? null,
@@ -333,6 +344,8 @@ export function appPrefsSet(patch: {
     closeAction: patch.closeAction ?? null,
     floatingEnabled: patch.floatingEnabled ?? null,
     floatingPos: patch.floatingPos ?? null,
+    autoCheckUpdates: patch.autoCheckUpdates ?? null,
+    skippedUpdateVersion: patch.skippedUpdateVersion ?? null,
   });
 }
 
@@ -404,6 +417,60 @@ export function kernelCheckUpdate(): Promise<KernelUpdateInfo> {
 
 export function kernelUpdate(): Promise<KernelUpdateInfo> {
   return invoke<KernelUpdateInfo>('kernel_update');
+}
+
+// ---------------------------------------------------------------------------
+// App self-update (GitHub Releases)
+// ---------------------------------------------------------------------------
+
+export interface AppUpdateHighlights {
+  purpose: string;
+  features: string[];
+  fixes: string[];
+  improvements: string[];
+}
+
+export interface AppUpdateSnapshot {
+  currentVersion: string;
+  status: 'idle' | 'checking' | 'up_to_date' | 'available' | 'downloading' | 'ready' | 'applying' | 'error';
+  latestVersion: string;
+  tag: string;
+  publishedAt: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  assetName: string;
+  downloadUrl: string;
+  expectedSha256: string;
+  verifiedSha256: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  canAutoUpdate: boolean;
+  autoUpdateBlockedReason: string;
+  error: string;
+  checkedAt: string;
+  message: string;
+  highlights: AppUpdateHighlights | null;
+}
+
+export function appUpdateStatus(): Promise<AppUpdateSnapshot> {
+  return invoke<AppUpdateSnapshot>('app_update_status');
+}
+
+export function appUpdateCheck(): Promise<AppUpdateSnapshot> {
+  return invoke<AppUpdateSnapshot>('app_update_check');
+}
+
+export function appUpdateDownload(): Promise<AppUpdateSnapshot> {
+  return invoke<AppUpdateSnapshot>('app_update_download');
+}
+
+export function appUpdateApply(): Promise<AppUpdateSnapshot> {
+  return invoke<AppUpdateSnapshot>('app_update_apply');
+}
+
+export function openExternalUrl(url: string): Promise<void> {
+  return invoke<void>('open_external_url', { url });
 }
 
 // ---------------------------------------------------------------------------
@@ -486,6 +553,10 @@ export function refreshProfile(id: string): Promise<UpdateReport> {
   return invoke<UpdateReport>('refresh_profile', { id });
 }
 
+export function refreshProfileMetadata(id: string): Promise<boolean> {
+  return invoke<boolean>('refresh_profile_metadata', { id });
+}
+
 /** Scan installed VPN clients and import every detected profile as pending. */
 export function scanVpnProfiles(): Promise<VpnScanReport> {
   return invoke<VpnScanReport>('scan_vpn_profiles');
@@ -494,6 +565,11 @@ export function scanVpnProfiles(): Promise<VpnScanReport> {
 /** Re-read a profile's linked VPN config file; changed content becomes pending. */
 export function syncLocalFile(id: string): Promise<LocalImportReport> {
   return invoke<LocalImportReport>('sync_local_file', { id });
+}
+
+/** Move a discovered local VPN profile into `我的订阅` without restarting the kernel. */
+export function adoptLocalProfile(id: string): Promise<void> {
+  return invoke<void>('adopt_local_profile', { id });
 }
 
 export function readOverride(id: string): Promise<string | null> {

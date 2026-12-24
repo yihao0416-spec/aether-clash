@@ -4,14 +4,24 @@
   import { store } from '../lib/store.svelte';
   import { formatBytes, formatDuration } from '../lib/format';
   import Icon from '../lib/Icon.svelte';
+  import Flag from '../lib/Flag.svelte';
+  import Select from '../lib/Select.svelte';
+  import { detectCountryCode, stripFlagEmoji } from '../lib/flags';
   import type { ConnectionEntry, SystemConnection } from '../lib/ipc';
 
-  let sub = $state<'conns' | 'logs'>('conns');
+  const LOG_LEVEL_OPTIONS = [
+    { value: 'all', label: '全部级别' },
+    { value: 'error', label: 'Error' },
+    { value: 'warning', label: 'Warning' },
+    { value: 'info', label: 'Info' },
+  ];
+
+  let view = $state<'system' | 'kernel' | 'logs'>('system');
   let connFilter = $state('');
-  let source = $state<'system' | 'kernel'>('system');
   let systemConnections = $state<SystemConnection[]>([]);
   let systemConnectionError = $state<string | null>(null);
   let systemConnectionsLoading = $state(false);
+  let refreshing = $state(false);
   let logPaused = $state(false);
   let logLevel = $state<'all' | 'error' | 'warning' | 'info'>('all');
   let logBox = $state<HTMLDivElement | undefined>(undefined);
@@ -43,7 +53,7 @@
     const q = connFilter.trim().toLowerCase();
     if (!q) return systemConnections;
     return systemConnections.filter((c) =>
-      [c.localIp, c.localPort, c.remoteIp, c.remotePort, c.processId]
+      [c.localIp, c.localPort, c.remoteIp, c.remotePort, c.processId, c.processName ?? '']
         .some((value) => String(value).toLowerCase().includes(q)),
     );
   });
@@ -84,7 +94,7 @@
   }
 
   async function refreshConnections(): Promise<void> {
-    if (source === 'system') {
+    if (view === 'system') {
       if (systemConnectionsLoading) return;
       systemConnectionsLoading = true;
       try {
@@ -98,11 +108,13 @@
       }
       return;
     }
-    if (!kernelUp) {
-      store.connections = [];
-      return;
+    if (view === 'kernel') {
+      if (!kernelUp) {
+        store.connections = [];
+        return;
+      }
+      await store.refreshConnections();
     }
-    await store.refreshConnections();
   }
 
   async function refreshLogs(): Promise<void> {
@@ -124,11 +136,39 @@
     }
   }
 
+  async function manualRefreshConns(): Promise<void> {
+    if (refreshing) return;
+    refreshing = true;
+    const minSpin = new Promise((resolve) => setTimeout(resolve, 580));
+    try {
+      await Promise.all([refreshConnections(), minSpin]);
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  async function manualRefreshLogs(): Promise<void> {
+    if (refreshing) return;
+    refreshing = true;
+    const minSpin = new Promise((resolve) => setTimeout(resolve, 580));
+    try {
+      await Promise.all([refreshLogs(), minSpin]);
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function switchView(next: 'system' | 'kernel' | 'logs'): void {
+    view = next;
+    if (next === 'logs') void refreshLogs();
+    else void refreshConnections();
+  }
+
   onMount(() => {
     void refreshConnections();
     void refreshLogs();
     const connTimer = setInterval(() => {
-      void refreshConnections();
+      if (view !== 'logs') void refreshConnections();
     }, 2000);
     const logTimer = setInterval(() => {
       if (kernelUp && !logPaused) void refreshLogs();
@@ -143,62 +183,91 @@
 <div class="page">
   <header class="page-head">
     <h1>请求</h1>
-    <div class="pills" role="tablist" aria-label="连接与日志">
-      <button type="button" role="tab" aria-selected={sub === 'conns'} class={sub === 'conns' ? 'active' : ''} onclick={() => { sub = 'conns'; void refreshConnections(); }}>
-        TCP 连接
-        <span class="badge small">{source === 'system' ? systemConnections.length : store.connections.length}</span>
+    <div class="pills" role="tablist" aria-label="请求视图">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={view === 'system'}
+        class={view === 'system' ? 'active' : ''}
+        onclick={() => switchView('system')}
+      >
+        本机 TCP
+        <span class="badge small num">{systemConnections.length}</span>
       </button>
-      <button type="button" role="tab" aria-selected={sub === 'logs'} class={sub === 'logs' ? 'active' : ''} onclick={() => (sub = 'logs')}>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={view === 'kernel'}
+        class={view === 'kernel' ? 'active' : ''}
+        disabled={!kernelUp}
+        onclick={() => switchView('kernel')}
+      >
+        内核连接
+        <span class="badge small num">{store.connections.length}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={view === 'logs'}
+        class={view === 'logs' ? 'active' : ''}
+        onclick={() => switchView('logs')}
+      >
         内核日志
-        <span class="badge small">{store.logs.length}</span>
-        {#if errorCount}<span class="badge small bad">{errorCount}</span>{/if}
+        <span class="badge small num">{store.logs.length}</span>
+        {#if errorCount}<span class="badge small bad num">{errorCount}</span>{/if}
       </button>
     </div>
     <span class="spacer"></span>
-    {#if sub === 'logs' && !kernelUp}
-      <span class="badge warn"><Icon name="alert" size={11} />内核未运行</span>
+    {#if view === 'logs' && !kernelUp}
+      <span class="badge soft-warn"><Icon name="alert" size={11} />内核未运行</span>
     {/if}
   </header>
 
-  {#if sub === 'conns'}
-    <section class="panel">
-      <div class="row wrap">
-        <div class="pills" role="group" aria-label="连接来源">
-          <button type="button" class:active={source === 'system'} onclick={() => { source = 'system'; void refreshConnections(); }}>
-            本机 TCP <span class="badge small">{systemConnections.length}</span>
-          </button>
-          <button type="button" class:active={source === 'kernel'} onclick={() => { source = 'kernel'; void refreshConnections(); }} disabled={!kernelUp}>
-            内核连接 <span class="badge small">{store.connections.length}</span>
-          </button>
-        </div>
+  <section class="panel view-card">
+    {#if view !== 'logs'}
+      <div class="toolbar row wrap">
         <div class="stats">
-          <span class="badge"><Icon name="plug" size={11} />{source === 'system' ? systemConnections.length : store.connections.length} 条</span>
-          {#if source === 'kernel'}
-            <span class="badge accent"><Icon name="upload" size={11} />{formatBytes(totalUp)}</span>
-            <span class="badge ok"><Icon name="download" size={11} />{formatBytes(totalDown)}</span>
+          <span class="badge num"><Icon name="plug" size={11} />{view === 'system' ? systemConnections.length : store.connections.length} 条</span>
+          {#if view === 'kernel'}
+            <span class="badge soft-accent num"><Icon name="upload" size={11} />{formatBytes(totalUp)}</span>
+            <span class="badge soft-ok num"><Icon name="download" size={11} />{formatBytes(totalDown)}</span>
           {/if}
         </div>
         <span class="spacer"></span>
         <div class="search">
           <Icon name="search" size={14} />
-          <input placeholder={source === 'system' ? '搜索本地 / 远程 IP / PID…' : '搜索主机 / IP / 规则…'} bind:value={connFilter} aria-label="搜索连接" />
+          <input
+            placeholder={view === 'system' ? '搜索进程 / IP / PID…' : '搜索主机 / IP / 规则…'}
+            bind:value={connFilter}
+            aria-label="搜索连接"
+          />
+          {#if connFilter}
+            <button type="button" class="round-btn sm" title="清空搜索" aria-label="清空搜索" onclick={() => (connFilter = '')}>
+              <Icon name="x" size={12} />
+            </button>
+          {/if}
         </div>
-        <button type="button" onclick={refreshConnections} disabled={systemConnectionsLoading || (source === 'kernel' && !kernelUp)}>
-          <Icon name="refresh" size={14} class={systemConnectionsLoading ? 'spin' : ''} />刷新
+        <button
+          type="button"
+          class="sm"
+          onclick={() => void manualRefreshConns()}
+          disabled={systemConnectionsLoading || refreshing || (view === 'kernel' && !kernelUp)}
+        >
+          <Icon name="refresh" size={13} class={systemConnectionsLoading || refreshing ? 'spin' : ''} />刷新
         </button>
-        {#if source === 'kernel'}
-          <button type="button" class="danger" onclick={disconnectAll} disabled={!kernelUp || !store.connections.length}>
-            <Icon name="x" size={14} />断开全部
+        {#if view === 'kernel'}
+          <button type="button" class="danger sm" onclick={disconnectAll} disabled={!kernelUp || !store.connections.length}>
+            <Icon name="x" size={13} />断开全部
           </button>
         {/if}
       </div>
 
-      {#if source === 'system' && systemConnectionError}
+      {#if view === 'system' && systemConnectionError}
         <p class="empty err">读取本机 TCP 连接失败：{systemConnectionError}</p>
-      {:else if source === 'system' && !filteredSystemConnections.length}
+      {:else if view === 'system' && !filteredSystemConnections.length}
         <p class="empty">{systemConnectionsLoading ? '正在读取本机 TCP 连接…' : systemConnections.length ? '没有匹配的 TCP 连接。' : '当前没有已建立的 TCP 连接。'}</p>
-      {:else if source === 'system'}
-        <div class="scroll table-wrap">
+      {:else if view === 'system'}
+        <div class="table-wrap scroll">
           <table>
             <thead>
               <tr><th>进程</th><th>目标</th><th>协议</th><th>本机端点</th><th>规则 / 出口</th><th>流量</th><th>来源</th></tr>
@@ -207,7 +276,12 @@
               {#each filteredSystemConnections as connection (`${connection.processId}-${connection.localIp}-${connection.localPort}-${connection.remoteIp}-${connection.remotePort}`)}
                 {@const matched = kernelMatch(connection)}
                 <tr>
-                  <td><strong>{connection.processName ?? 'PID ' + connection.processId}</strong><span class="muted small">PID {connection.processId}</span></td>
+                  <td>
+                    <div class="proc-cell">
+                      <strong>{connection.processName ?? 'PID ' + connection.processId}</strong>
+                      <span class="muted small num">PID {connection.processId}</span>
+                    </div>
+                  </td>
                   <td class="host mono">{connection.remoteIp.includes(':') ? '[' + connection.remoteIp + ']' : connection.remoteIp}:{connection.remotePort}</td>
                   <td><span class="badge small">{connection.protocol ?? 'TCP'}</span></td>
                   <td class="host mono">{connection.localIp.includes(':') ? '[' + connection.localIp + ']' : connection.localIp}:{connection.localPort}</td>
@@ -227,7 +301,7 @@
       {:else if !filteredConns.length}
         <p class="empty">{store.connections.length ? '没有匹配的连接。' : '当前没有活动连接。'}</p>
       {:else}
-        <div class="scroll table-wrap">
+        <div class="table-wrap scroll">
           <table>
             <thead>
               <tr>
@@ -250,7 +324,18 @@
                     {#if c.rule}<span class="badge small">{c.rule}</span>{/if}
                     {#if c.rulePayload}<span class="muted small"> {c.rulePayload}</span>{/if}
                   </td>
-                  <td class="chain mono">{(c.chains ?? []).join(' ← ') || '—'}</td>
+                  <td class="chain mono">
+                    {#if c.chains?.length}
+                      {@const last = c.chains[c.chains.length - 1]}
+                      {@const flagCode = detectCountryCode(last)}
+                      <span class="exit-chain">
+                        {#if flagCode}<Flag code={flagCode} size={13} shape="rect" />{/if}
+                        <span class="ellipsis">{c.chains.map((ch) => stripFlagEmoji(ch)).join(' ← ')}</span>
+                      </span>
+                    {:else}
+                      —
+                    {/if}
+                  </td>
                   <td class="num">{formatBytes(c.upload ?? 0)}</td>
                   <td class="num">{formatBytes(c.download ?? 0)}</td>
                   <td class="num">{connAge(c)}</td>
@@ -260,23 +345,24 @@
           </table>
         </div>
       {/if}
-    </section>
-  {:else}
-    <section class="panel">
-      <div class="row wrap">
+    {:else}
+      <div class="toolbar row wrap">
         <span class="muted small">已脱敏 · 最近 {filteredLogs.length} 条</span>
         <span class="spacer"></span>
-        <select bind:value={logLevel} aria-label="日志级别">
-          <option value="all">全部级别</option>
-          <option value="error">error</option>
-          <option value="warning">warning</option>
-          <option value="info">info</option>
-        </select>
-        <button type="button" class:active={logPaused} onclick={() => (logPaused = !logPaused)}>
+        <div class="level-select">
+          <Select
+            ariaLabel="日志级别"
+            size="sm"
+            value={logLevel}
+            options={LOG_LEVEL_OPTIONS}
+            onchange={(next) => (logLevel = next as typeof logLevel)}
+          />
+        </div>
+        <button type="button" class="sm" class:active={logPaused} onclick={() => (logPaused = !logPaused)}>
           <Icon name={logPaused ? 'play' : 'pause'} size={13} />{logPaused ? '继续滚动' : '暂停滚动'}
         </button>
-        <button type="button" onclick={refreshLogs} disabled={!kernelUp}>
-          <Icon name="refresh" size={14} />刷新
+        <button type="button" class="sm" onclick={() => void manualRefreshLogs()} disabled={!kernelUp || refreshing}>
+          <Icon name="refresh" size={13} class={refreshing ? 'spin' : ''} />刷新
         </button>
       </div>
 
@@ -294,11 +380,24 @@
           {/each}
         </div>
       {/if}
-    </section>
-  {/if}
+    {/if}
+  </section>
 </div>
 
 <style>
+  .view-card {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: 14px 16px 16px;
+  }
+
+  .toolbar {
+    gap: 8px;
+  }
+
   .stats {
     display: flex;
     gap: 6px;
@@ -308,34 +407,63 @@
   .search {
     display: flex;
     align-items: center;
-    gap: 7px;
-    background: var(--panel-2);
-    border: 1px solid var(--line-strong);
-    border-radius: var(--radius-sm);
-    padding: 0 10px;
-    min-width: 200px;
+    gap: 8px;
+    min-height: 32px;
+    background: var(--card-2);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 0 8px 0 11px;
+    min-width: 220px;
     color: var(--muted);
+    transition: border-color 0.14s ease, box-shadow 0.14s ease;
   }
 
   .search input {
     border: none;
     background: transparent;
-    padding: 7px 0;
+    padding: 5px 0;
     flex: 1;
     box-shadow: none;
     min-width: 0;
+    font-size: calc(12px * var(--ui-scale));
   }
 
   .search:focus-within {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 3px var(--accent-soft);
+    border-color: var(--primary-ring);
+    box-shadow: 0 0 0 3px var(--primary-soft);
+  }
+
+  .level-select {
+    width: 118px;
+  }
+
+  .proc-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .proc-cell strong {
+    font-weight: 600;
+    color: var(--text-strong);
   }
 
   .table-wrap {
-    max-height: 440px;
-    margin-top: 12px;
+    max-height: calc(100vh - 210px);
+    min-height: 340px;
     border: var(--border-width) solid var(--border-color);
     border-radius: var(--radius-sm);
+    overflow-y: scroll;
+    scrollbar-gutter: stable;
+  }
+
+  .exit-chain {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+    min-width: 0;
   }
 
   .host {
@@ -362,22 +490,28 @@
   /* Terminal surface stays dark in both schemes on purpose (log level colours
      are tuned for it); only the border follows the theme border setting. */
   .logbox {
-    margin-top: 12px;
-    height: 460px;
-    background: #05080f;
+    height: calc(100vh - 210px);
+    min-height: 360px;
+    background: #12141b;
     border: var(--border-width) solid var(--border-color);
-    border-radius: var(--radius-sm);
-    padding: 10px 12px;
+    border-radius: var(--radius-inner);
+    padding: 12px 14px;
     font-size: calc(11.5px * var(--ui-scale));
     line-height: 1.75;
-    overflow-y: auto;
+    overflow-y: scroll;
+    scrollbar-gutter: stable;
     color: #e2e8f0;
+  }
+
+  :global(html[data-theme='light']) .logbox {
+    background: #181b24;
   }
 
   .logline {
     display: flex;
     align-items: flex-start;
     gap: 8px;
+    padding: 2px 0;
     white-space: pre-wrap;
     word-break: break-all;
   }
