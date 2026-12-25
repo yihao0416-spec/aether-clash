@@ -1,5 +1,4 @@
 name: Release Aether Clash Desktop
-
 on:
   push:
     tags:
@@ -7,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0)'
+        description: 'Release tag (e.g. v0.1.2)'
         required: true
         type: string
 
@@ -23,10 +22,64 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Resolve version, tag, and checkout exact tag commit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rawTag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag }}".Trim()
+          } else {
+            "${{ github.ref_name }}".Trim()
+          }
+          $m = [regex]::Match($rawTag, '^(?i:v)?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$')
+          if (-not $m.Success) { throw "Invalid release tag '$rawTag' (expected vX.Y.Z or X.Y.Z)" }
+          $ver = $m.Groups[1].Value
+          $tag = "v$ver"
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            git fetch --force --no-tags origin ('refs/tags/{0}:refs/tags/{0}' -f $tag)
+            if ($LASTEXITCODE -ne 0) { throw "git fetch tag $tag failed (exit $LASTEXITCODE)" }
+            git checkout --detach $tag
+            if ($LASTEXITCODE -ne 0) { throw "git checkout $tag failed (exit $LASTEXITCODE)" }
+            $tagRef = 'refs/tags/' + $tag
+          } else {
+            $tagRef = "${{ github.ref }}"
+            if ($tagRef -notmatch '^refs/tags/') { throw "Push ref '$tagRef' is not a tag ref" }
+            git fetch --force --no-tags origin ("{0}:{0}" -f $tagRef)
+            if ($LASTEXITCODE -ne 0) { throw "git fetch tag ref $tagRef failed (exit $LASTEXITCODE)" }
+          }
+
+          $headSha = (& git rev-parse HEAD)
+          if ($LASTEXITCODE -ne 0) { throw 'git rev-parse HEAD failed' }
+          $tagSha = (& git rev-parse ('{0}^{{commit}}' -f $tagRef))
+          if ($LASTEXITCODE -ne 0) { throw 'git rev-parse tag commit failed' }
+          if ($headSha.Trim() -ne $tagSha.Trim()) {
+            throw "HEAD ($headSha) does not match tag ref $tagRef commit ($tagSha)"
+          }
+          Write-Host "Resolved tag $tag -> commit $($headSha.Trim()) (version $ver)"
+
+          # Fail fast if the release tag version does not match Cargo.toml [workspace.package] version.
+          $ct = [IO.File]::ReadAllText((Join-Path $PWD 'Cargo.toml'))
+          $wsM = [regex]::Match($ct, '(?ms)^\[workspace\.package\](?:\r?\n(?!\[)[^\r\n]*)*')
+          $wsV = [regex]::Match($wsM.Value, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value.Trim()
+          if ($wsV -ne $ver) {
+            throw "Release tag $tag (version $ver) does not match Cargo.toml workspace version $wsV"
+          }
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: '9.15.9'
+          run_install: false
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -34,119 +87,255 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Resolve version and tag
-        shell: pwsh
-        run: |
-          $rawTag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            "${{ inputs.tag }}".Trim()
-          } else {
-            "${{ github.ref_name }}".Trim()
-          }
-          if (-not $rawTag.StartsWith('v')) { $rawTag = "v$rawTag" }
-          $ver = $rawTag.TrimStart('v', 'V')
-          "RELEASE_TAG=$rawTag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "Tag: $rawTag, Version: $ver"
-
       - name: Sync version into manifests
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $ver = $env:RELEASE_VERSION
-          $cargoToml = Get-Content 'Cargo.toml' -Raw
-          if ($cargoToml -notmatch "(?m)^version = `"$([regex]::Escape($ver))`"") {
-            $cargoToml -replace '(?m)^version = "[^"]+"', "version = `"$ver`"" |
-              Set-Content 'Cargo.toml' -Encoding utf8 -NoNewline
-            cargo update --workspace --offline
-          }
-          $tauri = Get-Content 'apps/desktop/src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json
-          if ($tauri.version -ne $ver) {
-            $tauri.version = $ver
-            $tauri | ConvertTo-Json -Depth 10 | Set-Content 'apps/desktop/src-tauri/tauri.conf.json' -Encoding utf8
-          }
-          $pkg = Get-Content 'apps/desktop/package.json' -Raw | ConvertFrom-Json
-          if ($pkg.version -ne $ver) {
-            $pkg.version = $ver
-            $pkg | ConvertTo-Json -Depth 10 | Set-Content 'apps/desktop/package.json' -Encoding utf8
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+          $cargoTomlPath = Join-Path $PWD 'Cargo.toml'
+          $cargoToml = [IO.File]::ReadAllText($cargoTomlPath)
+          $wsPattern = '(?ms)(\[workspace\.package\](?:\r?\n(?!\[)[^\r\n]*)*)'
+          $wsMatch = [regex]::Match($cargoToml, $wsPattern)
+          if (-not $wsMatch.Success) { throw 'Cargo.toml missing [workspace.package]' }
+          $wsSection = $wsMatch.Groups[1].Value
+          if ($wsSection -notmatch '(?m)^version\s*=\s*"') { throw '[workspace.package] missing version' }
+          $newWsSection = [regex]::Replace($wsSection, '(?m)^version\s*=\s*"[^"]+"', ('version = "{0}"' -f $ver), 1)
+          $cargoToml = $cargoToml.Substring(0, $wsMatch.Groups[1].Index) + $newWsSection + $cargoToml.Substring($wsMatch.Groups[1].Index + $wsMatch.Groups[1].Length)
+          [IO.File]::WriteAllText($cargoTomlPath, $cargoToml, $utf8NoBom)
+
+          # Update ONLY the 4 workspace package version fields in Cargo.lock (never cargo update --offline).
+          $lockPath = Join-Path $PWD 'Cargo.lock'
+          $pkgPattern = '(?m)(^name = "(?:aether-core|aether-sys|aether-service|aether-clash-desktop)"\r?\nversion = ")[^"]+(")'
+          $script:lockCount = 0
+          $outLock = [regex]::Replace([IO.File]::ReadAllText($lockPath), $pkgPattern, [System.Text.RegularExpressions.MatchEvaluator]{
+            param($match)
+            $script:lockCount = $script:lockCount + 1
+            return $match.Groups[1].Value + $ver + $match.Groups[2].Value
+          })
+          if ($script:lockCount -ne 4) { throw "Expected to update 4 aether-* package versions in Cargo.lock, updated $($script:lockCount)" }
+          [IO.File]::WriteAllText($lockPath, $outLock, $utf8NoBom)
+
+          foreach ($jsonRel in @('apps/desktop/src-tauri/tauri.conf.json', 'apps/desktop/package.json')) {
+            $jp = Join-Path $PWD $jsonRel
+            $txt = [IO.File]::ReadAllText($jp)
+            if ($txt -notmatch '"version"\s*:\s*"[^"]+"') { throw "Missing version field in $jsonRel" }
+            $newTxt = [regex]::Replace($txt, '("version"\s*:\s*")[^"]+(")', [System.Text.RegularExpressions.MatchEvaluator]{
+              param($match)
+              return $match.Groups[1].Value + $ver + $match.Groups[2].Value
+            }, 1)
+            [IO.File]::WriteAllText($jp, $newTxt, $utf8NoBom)
+            $check = [IO.File]::ReadAllText($jp) | ConvertFrom-Json
+            if ($check.version -ne $ver) { throw "Failed to set version in $jsonRel" }
           }
 
-      - name: Check, test, and build frontend
+      - name: Install, check, and test frontend (lockfile-enforced)
         working-directory: apps/desktop
         shell: pwsh
         run: |
-          if (Test-Path package-lock.json) { npm ci } else { npm install --no-audit --no-fund }
-          npm run check
-          npm test
-          npm run build
+          $ErrorActionPreference = 'Stop'
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw "pnpm install --frozen-lockfile failed (exit $LASTEXITCODE)" }
+          pnpm run check
+          if ($LASTEXITCODE -ne 0) { throw "pnpm run check failed (exit $LASTEXITCODE)" }
+          pnpm test
+          if ($LASTEXITCODE -ne 0) { throw "pnpm test failed (exit $LASTEXITCODE)" }
+          git diff --exit-code -- pnpm-lock.yaml
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm-lock.yaml was modified during install/test' }
 
-      - name: Run Rust unit tests
+      - name: Run Rust unit tests (locked)
+        shell: pwsh
         run: |
-          cargo test --locked -p aether-core
-          cargo test --locked -p aether-sys
-          cargo test --locked -p aether-clash-desktop -- kernel::tests prefs::tests tun_config::tests workflow::tests app_update::tests kernel_update::tests
+          $ErrorActionPreference = 'Stop'
+          # Compare Cargo.lock before vs after cargo test (Sync version step intentionally updated package versions).
+          $lockBefore = (Get-FileHash -LiteralPath (Join-Path $PWD 'Cargo.lock') -Algorithm SHA256).Hash
+          cargo test --locked --workspace
+          if ($LASTEXITCODE -ne 0) { throw "cargo test --locked --workspace failed (exit $LASTEXITCODE)" }
+          $lockAfter = (Get-FileHash -LiteralPath (Join-Path $PWD 'Cargo.lock') -Algorithm SHA256).Hash
+          if ($lockBefore -ne $lockAfter) { throw 'Cargo.lock was modified by cargo test --locked' }
 
       - name: Ensure NSIS is available
         shell: pwsh
         run: |
-          if ((Get-Command makensis -ErrorAction SilentlyContinue) -or (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
-            Write-Host "NSIS is already installed."
+          $ErrorActionPreference = 'Stop'
+          $portableMakensis = Join-Path $PWD 'target\installer-tools\nsis\makensis.exe'
+          $hasNsis = (Test-Path -LiteralPath $portableMakensis -PathType Leaf) -or
+                     [bool](Get-Command makensis -ErrorAction SilentlyContinue) -or
+                     (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe') -or
+                     (Test-Path 'C:\Program Files\NSIS\makensis.exe')
+          if ($hasNsis) {
+            Write-Host 'NSIS is already available.'
           } else {
             choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install nsis failed (exit $LASTEXITCODE)" }
+            if (-not (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe') -and -not (Test-Path 'C:\Program Files\NSIS\makensis.exe') -and -not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+              throw 'NSIS installation completed but makensis.exe was not found'
+            }
           }
 
-      - name: Fetch pinned mihomo kernel
+      - name: Fetch pinned mihomo kernel and Geo databases
         shell: pwsh
-        run: .\scripts\fetch-core.ps1 -Platform windows-x86_64
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cacheDir = Join-Path $PWD 'target\release-cache'
+          & "$PWD\scripts\fetch-core.ps1" -Platform 'windows-x86_64' -DestRoot (Join-Path $PWD 'data') -CacheDir (Join-Path $cacheDir 'core') -RequireBinaryPin
+          if ($LASTEXITCODE -ne 0) { throw "fetch-core.ps1 failed (exit $LASTEXITCODE)" }
+          & "$PWD\scripts\fetch-geo.ps1" -DestDir (Join-Path $PWD 'data') -CacheDir (Join-Path $cacheDir 'geo')
+          if ($LASTEXITCODE -ne 0) { throw "fetch-geo.ps1 failed (exit $LASTEXITCODE)" }
 
       - name: Build and package release artifacts
         shell: pwsh
-        run: .\scripts\package-release.ps1 -Tag $env:RELEASE_TAG -Repo "${{ github.repository }}" -FromTargetRelease
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repoSlug = "${{ github.repository }}"
+          & "$PWD\scripts\package-release.ps1" -Tag $env:RELEASE_TAG -Repo $repoSlug -FromTargetRelease -SkipPublishCopy
+          if ($LASTEXITCODE -ne 0) { throw "package-release.ps1 failed (exit $LASTEXITCODE)" }
 
-      - name: Verify embedded frontend assets
+      - name: Verify release artifacts manifest, hashes, GeoDBs and imports
         shell: pwsh
         run: |
-          $distIndex = "apps\desktop\dist\index.html"
-          $exe = "release-artifacts\AetherClash-win-x64\AetherClash.exe"
-          $html = Get-Content -LiteralPath $distIndex -Raw
-          $assets = [regex]::Matches($html, 'assets/[A-Za-z0-9._-]+\.(?:js|css)') | ForEach-Object { $_.Value } | Sort-Object -Unique
+          $ErrorActionPreference = 'Stop'
+          . "$PWD\scripts\release-pe-lib.ps1"
+          $outDir = Join-Path $PWD 'release-artifacts'
+          $stage = Join-Path $outDir 'AetherClash-win-x64'
+          $ver = $env:RELEASE_VERSION
+          $tag = $env:RELEASE_TAG
+          $zipPath = Join-Path $outDir 'AetherClash-win-x64.zip'
+          $setupPath = Join-Path $outDir "AetherClash-$ver-setup.exe"
+          $latestPath = Join-Path $outDir 'latest.json'
+          $sumsPath = Join-Path $outDir 'SHA256SUMS.txt'
+
+          foreach ($p in @($zipPath, $setupPath, $latestPath, $sumsPath)) {
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item -LiteralPath $p).Length -le 0) {
+              throw "Missing or empty release artifact: $p"
+            }
+          }
+
+          $html = Get-Content -LiteralPath 'apps\desktop\dist\index.html' -Raw
+          $assets = @([regex]::Matches($html, 'assets/[A-Za-z0-9._-]+\.(?:js|css)') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+          if ($assets.Count -eq 0) { throw 'No frontend assets found in dist/index.html' }
+          $exe = Join-Path $stage 'AetherClash.exe'
           foreach ($asset in $assets) {
             $fn = Split-Path -Leaf $asset
-            if (-not (Select-String -Path $exe -Pattern $fn -SimpleMatch -Quiet)) {
+            $haystack = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
+            if ($haystack.IndexOf($fn, [StringComparison]::Ordinal) -lt 0) {
               throw "Missing embedded asset in ${exe}: $fn"
             }
           }
           Write-Host "Verified embedded assets: $($assets -join ', ')"
+
+          Assert-NoVcRuntimeImports (Join-Path $stage 'AetherClash.exe')
+          Assert-NoVcRuntimeImports (Join-Path $stage 'aether-service.exe')
+
+          $geoNames = @('geoip.metadb', 'geoip.dat', 'geosite.dat', 'Country.mmdb', 'ASN.mmdb')
+          foreach ($gn in $geoNames) {
+            $gp = Join-Path $stage "data\$gn"
+            if (-not (Test-Path -LiteralPath $gp -PathType Leaf) -or (Get-Item -LiteralPath $gp).Length -lt 1048576) {
+              throw "Missing staged Geo database: $gp"
+            }
+          }
+          $coresLock = Get-Content 'cores.lock.json' -Raw | ConvertFrom-Json
+          $coreExe = Join-Path $stage "data\cores\$($coresLock.version)\mihomo.exe"
+          if (-not (Test-Path -LiteralPath $coreExe -PathType Leaf)) { throw "Missing bundled core: $coreExe" }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $zipNames = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+            foreach ($gn in $geoNames) {
+              if ($zipNames -cnotcontains "data/$gn") { throw "Zip is missing data/$gn" }
+            }
+            if ($zipNames -notcontains "data/cores/$($coresLock.version)/mihomo.exe") { throw 'Zip is missing bundled mihomo.exe' }
+            if ($zipNames -cnotcontains 'AetherClash.exe') { throw 'Zip root must contain AetherClash.exe' }
+          } finally {
+            $zip.Dispose()
+          }
+
+          $latest = [IO.File]::ReadAllText($latestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+          if ($latest.version -ne $ver -or $latest.tag -ne $tag) { throw "latest.json version/tag mismatch: $($latest.version) / $($latest.tag)" }
+          if ($latest.sha256 -ne (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant() -or [int64]$latest.size -ne (Get-Item $zipPath).Length) {
+            throw 'latest.json zip hash/size mismatch'
+          }
+          if ($latest.installerSha256 -ne (Get-FileHash $setupPath -Algorithm SHA256).Hash.ToLowerInvariant() -or [int64]$latest.installerSize -ne (Get-Item $setupPath).Length) {
+            throw 'latest.json installer hash/size mismatch'
+          }
+          if (-not $latest.highlights -or [string]::IsNullOrWhiteSpace([string]$latest.highlights.purpose) -or
+              @($latest.highlights.features).Count -eq 0 -or @($latest.highlights.fixes).Count -eq 0) {
+            throw 'latest.json highlights were empty or missing expected release-notes sections'
+          }
+          $expectedStageFiles = @(
+            'AetherClash.exe', 'aether-service.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.md',
+            'data/geoip.metadb', 'data/geoip.dat', 'data/geosite.dat', 'data/Country.mmdb', 'data/ASN.mmdb',
+            "data/cores/$($coresLock.version)/mihomo.exe", "data/cores/$($coresLock.version)/manifest.json"
+          )
+          $actualStageFiles = @(Get-ChildItem -LiteralPath $stage -Recurse -File | ForEach-Object {
+            $_.FullName.Substring($stage.Length + 1).Replace([char]92, '/')
+          })
+          if ($actualStageFiles.Count -ne $expectedStageFiles.Count) {
+            throw "Staged file count mismatch (expected $($expectedStageFiles.Count), got $($actualStageFiles.Count))"
+          }
+          foreach ($rel in $expectedStageFiles) {
+            if ($actualStageFiles -cnotcontains $rel) { throw "Stage is missing expected file: $rel" }
+            if ($zipNames -cnotcontains $rel) { throw "Zip is missing expected file: $rel" }
+          }
+          $zipFileEntries = @($zipNames | Where-Object { -not $_.EndsWith('/') })
+          if ($zipFileEntries.Count -ne $expectedStageFiles.Count -or $zipFileEntries.Count -ne $actualStageFiles.Count) {
+            throw "Zip file entry count mismatch: expected $($expectedStageFiles.Count), got $($zipFileEntries.Count)"
+          }
+          $sumMap = @{}
+          foreach ($line in (Get-Content -LiteralPath $sumsPath)) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $m = [regex]::Match($line, '^([0-9a-fA-F]{64})\s+\*?(\S+)$')
+            if (-not $m.Success) { throw "Malformed SHA256SUMS.txt line: $line" }
+            $sumMap[$m.Groups[2].Value] = $m.Groups[1].Value.ToLowerInvariant()
+          }
+          foreach ($f in @((Split-Path -Leaf $zipPath), (Split-Path -Leaf $setupPath), 'latest.json')) {
+            $fp = Join-Path $outDir $f
+            if ($sumMap[$f] -ne (Get-FileHash $fp -Algorithm SHA256).Hash.ToLowerInvariant()) {
+              throw "SHA256SUMS.txt does not match actual hash of $f"
+            }
+          }
+          Write-Host 'Release manifest, SHA256SUMS, Geo databases and PE imports verified.'
 
       - name: Create or update GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $tag = $env:RELEASE_TAG
           $ver = $env:RELEASE_VERSION
           $setupExe = "release-artifacts/AetherClash-$ver-setup.exe"
+          $zipFile = 'release-artifacts/AetherClash-win-x64.zip'
+          $latestFile = 'release-artifacts/latest.json'
+          $sumsFile = 'release-artifacts/SHA256SUMS.txt'
           $notesFile = "release-notes/$tag.md"
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag `
-              $setupExe `
-              release-artifacts/AetherClash-win-x64.zip `
-              release-artifacts/latest.json `
-              release-artifacts/SHA256SUMS.txt `
-              --clobber
-          } elseif (Test-Path -LiteralPath $notesFile) {
-            gh release create $tag `
-              $setupExe `
-              release-artifacts/AetherClash-win-x64.zip `
-              release-artifacts/latest.json `
-              release-artifacts/SHA256SUMS.txt `
-              --title "Aether Clash $tag" `
-              --notes-file $notesFile
-          } else {
-            gh release create $tag `
-              $setupExe `
-              release-artifacts/AetherClash-win-x64.zip `
-              release-artifacts/latest.json `
-              release-artifacts/SHA256SUMS.txt `
-              --title "Aether Clash $tag" `
-              --generate-notes
+          foreach ($f in @($setupExe, $zipFile, $latestFile, $sumsFile)) {
+            if (-not (Test-Path -LiteralPath $f -PathType Leaf) -or (Get-Item -LiteralPath $f).Length -eq 0) {
+              throw "Refusing release upload: missing/empty file $f"
+            }
           }
+          $expectedNames = @('AetherClash-win-x64.zip', "AetherClash-$ver-setup.exe", 'latest.json', 'SHA256SUMS.txt')
+
+          gh release view $tag *> $null
+          $viewExit = $LASTEXITCODE
+          if ($viewExit -eq 0) {
+            gh release upload $tag $setupExe $zipFile $latestFile $sumsFile --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed (exit $LASTEXITCODE)" }
+          } elseif (Test-Path -LiteralPath $notesFile -PathType Leaf) {
+            gh release create $tag $setupExe $zipFile $latestFile $sumsFile --title "Aether Clash $tag" --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed (exit $LASTEXITCODE)" }
+          } else {
+            gh release create $tag $setupExe $zipFile $latestFile $sumsFile --title "Aether Clash $tag" --generate-notes
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed (exit $LASTEXITCODE)" }
+          }
+
+          $remoteAssets = @(gh release view $tag --json assets --jq '.assets[].name')
+          if ($LASTEXITCODE -ne 0) { throw "gh release view --json assets failed (exit $LASTEXITCODE)" }
+          foreach ($name in $expectedNames) {
+            if ($remoteAssets -notcontains $name) {
+              throw "Release $tag is missing expected uploaded asset '$name'. Found: $($remoteAssets -join ', ')"
+            }
+          }
+          Write-Host "Verified all 4 assets are present on GitHub Release ${tag}: $($remoteAssets -join ', ')"
