@@ -27,8 +27,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: apps/desktop/package-lock.json
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -54,19 +52,28 @@ jobs:
         shell: pwsh
         run: |
           $ver = $env:RELEASE_VERSION
-          (Get-Content 'Cargo.toml' -Raw) -replace '(?m)^version = "[^"]+"', "version = `"$ver`"" |
-            Set-Content 'Cargo.toml' -Encoding utf8 -NoNewline
+          $cargoToml = Get-Content 'Cargo.toml' -Raw
+          if ($cargoToml -notmatch "(?m)^version = `"$([regex]::Escape($ver))`"") {
+            $cargoToml -replace '(?m)^version = "[^"]+"', "version = `"$ver`"" |
+              Set-Content 'Cargo.toml' -Encoding utf8 -NoNewline
+            cargo update --workspace --offline
+          }
           $tauri = Get-Content 'apps/desktop/src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json
-          $tauri.version = $ver
-          $tauri | ConvertTo-Json -Depth 10 | Set-Content 'apps/desktop/src-tauri/tauri.conf.json' -Encoding utf8
+          if ($tauri.version -ne $ver) {
+            $tauri.version = $ver
+            $tauri | ConvertTo-Json -Depth 10 | Set-Content 'apps/desktop/src-tauri/tauri.conf.json' -Encoding utf8
+          }
           $pkg = Get-Content 'apps/desktop/package.json' -Raw | ConvertFrom-Json
-          $pkg.version = $ver
-          $pkg | ConvertTo-Json -Depth 10 | Set-Content 'apps/desktop/package.json' -Encoding utf8
+          if ($pkg.version -ne $ver) {
+            $pkg.version = $ver
+            $pkg | ConvertTo-Json -Depth 10 | Set-Content 'apps/desktop/package.json' -Encoding utf8
+          }
 
       - name: Check, test, and build frontend
         working-directory: apps/desktop
+        shell: pwsh
         run: |
-          npm ci
+          if (Test-Path package-lock.json) { npm ci } else { npm install --no-audit --no-fund }
           npm run check
           npm test
           npm run build
@@ -94,7 +101,7 @@ jobs:
           foreach ($asset in $assets) {
             $fn = Split-Path -Leaf $asset
             if (-not (Select-String -Path $exe -Pattern $fn -SimpleMatch -Quiet)) {
-              throw "Missing embedded asset in $exe: $fn"
+              throw "Missing embedded asset in ${exe}: $fn"
             }
           }
           Write-Host "Verified embedded assets: $($assets -join ', ')"

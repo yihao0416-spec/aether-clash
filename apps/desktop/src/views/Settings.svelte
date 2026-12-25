@@ -153,6 +153,16 @@
   }
 
   async function uninstallService(): Promise<void> {
+    const confirmed = await store.confirm({
+      title: '卸载内置 TUN 服务',
+      message: '确定卸载内置 TUN 后台服务吗？',
+      detail: '卸载时会请求管理员权限，并自动关闭虚拟网卡、切换回直连模式。后续再次开启虚拟网卡时可重新安装。',
+      confirmText: '确认卸载',
+      cancelText: '取消',
+      tone: 'warn',
+      icon: 'shield',
+    });
+    if (!confirmed) return;
     // Removing the helper tears the TUN kernel down and rebuilds the session:
     // it is a kernel / proxy state change, so it goes through the exclusive
     // gate (no second operation while one is waiting for an administrator

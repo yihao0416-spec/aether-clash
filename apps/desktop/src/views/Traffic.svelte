@@ -32,6 +32,16 @@
   }
 
   async function doReset(): Promise<void> {
+    const confirmed = await store.confirm({
+      title: '重置流量统计',
+      message: '确定清空全部历史流量统计吗？',
+      detail: '今日流量、历史累计、近 7 天趋势及节点、域名、规则排行记录将被清空且无法恢复。',
+      confirmText: '清空统计',
+      cancelText: '取消',
+      tone: 'danger',
+      icon: 'trash',
+    });
+    if (!confirmed) return;
     resetting = true;
     setTimeout(() => (resetting = false), 420);
     await store.resetStats();

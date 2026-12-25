@@ -37,6 +37,26 @@ export interface Toast {
   id: number;
 }
 
+export type ConfirmTone = 'danger' | 'warn' | 'primary';
+
+export interface ConfirmOptions {
+  title: string;
+  message: string;
+  detail?: string;
+  confirmText?: string;
+  cancelText?: string;
+  tone?: ConfirmTone;
+  icon?: string;
+}
+
+export interface ConfirmDialogState extends ConfirmOptions {
+  id: number;
+  tone: ConfirmTone;
+  icon: string;
+  confirmText: string;
+  cancelText: string;
+}
+
 export type Tab = 'dashboard' | 'proxies' | 'profiles' | 'traffic' | 'logs' | 'settings';
 
 /**
@@ -204,6 +224,9 @@ class AppStore {
    */
   backendSwitching = $state(false);
   toast = $state<Toast | null>(null);
+  confirmDialog = $state<ConfirmDialogState | null>(null);
+  private confirmSeq = 0;
+  private confirmResolver: ((ok: boolean) => void) | null = null;
   health = $state<string | null>(null);
   traffic = $state<TrafficPoint[]>([]);
   logs = $state<LogLine[]>([]);
@@ -495,6 +518,7 @@ class AppStore {
   go(tab: Tab, focusGroup?: string): void {
     // Navigating is a page-level action: drawers, popovers and dashboard edit
     // mode never survive switching to another menu item.
+    if (this.confirmDialog) this.resolveConfirm(false);
     this.drawer = null;
     this.appearanceOpen = false;
     if (tab !== 'dashboard') {
@@ -506,6 +530,34 @@ class AppStore {
     this.tab = tab;
     // Only meaningful for the 代理 page; never leak a stale target elsewhere.
     this.focusGroup = tab === 'proxies' ? (focusGroup ?? null) : null;
+  }
+
+  confirm(opts: ConfirmOptions): Promise<boolean> {
+    if (this.confirmResolver) {
+      const prev = this.confirmResolver;
+      this.confirmResolver = null;
+      prev(false);
+    }
+    const tone: ConfirmTone = opts.tone ?? 'primary';
+    const icon = opts.icon ?? (tone === 'danger' ? 'trash' : tone === 'warn' ? 'alert' : 'info');
+    this.confirmDialog = {
+      id: ++this.confirmSeq,
+      ...opts,
+      tone,
+      icon,
+      confirmText: opts.confirmText ?? '确定',
+      cancelText: opts.cancelText ?? '取消',
+    };
+    return new Promise<boolean>((resolve) => {
+      this.confirmResolver = resolve;
+    });
+  }
+
+  resolveConfirm(ok: boolean): void {
+    const resolver = this.confirmResolver;
+    this.confirmResolver = null;
+    this.confirmDialog = null;
+    resolver?.(ok);
   }
 
   /** Open the right-hand slide-over from the dashboard. */

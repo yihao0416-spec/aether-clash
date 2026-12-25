@@ -17,6 +17,7 @@
   import { formatRate } from './lib/format';
   import Icon from './lib/Icon.svelte';
   import UpdateModal from './lib/UpdateModal.svelte';
+  import ConfirmModal from './lib/ConfirmModal.svelte';
   import brandIcon from './assets/brand-icon.png';
   import * as api from './lib/ipc';
   import * as win from './lib/window';
@@ -191,7 +192,24 @@
     // Always re-read: the backend is the authority (a failed toggle keeps it).
     await store.refreshPrefs();
   }
+  function onWindowKeydown(e: KeyboardEvent): void {
+    if (e.key !== 'Escape') return;
+    if (store.confirmDialog || store.updateModalOpen) return;
+    if (closeAsk) {
+      if (!closeBusy) {
+        e.preventDefault();
+        closeAsk = false;
+      }
+      return;
+    }
+    if (store.appearanceOpen) {
+      e.preventDefault();
+      store.appearanceOpen = false;
+    }
+  }
 </script>
+
+<svelte:window onkeydown={onWindowKeydown} />
 
 <div class="frame">
   <!-- Borderless title bar: brand, status capsule (click → traffic page) and
@@ -498,42 +516,70 @@
       type="button"
       class="close-backdrop"
       aria-label="取消关闭"
+      tabindex="-1"
       transition:fade={{ duration: 160 }}
-      onclick={() => (closeAsk = false)}
+      onclick={() => {
+        if (!closeBusy) closeAsk = false;
+      }}
     ></button>
-    <dialog
+    <div
       class="close-dialog"
-      open
+      role="dialog"
+      aria-modal="true"
       aria-label="关闭 Aether Clash"
+      tabindex="-1"
       in:scale={{ start: 0.94, duration: 200, easing: cubicOut }}
-      out:fade={{ duration: 120 }}
+      out:fade={{ duration: 130 }}
     >
-      <div class="row">
-        <h2>关闭 Aether Clash</h2>
+      <button
+        type="button"
+        class="close-x"
+        title="关闭（Esc）"
+        aria-label="取消关闭"
+        disabled={closeBusy}
+        onclick={() => (closeAsk = false)}
+      >
+        <Icon name="close" size={15} />
+      </button>
+      <div class="close-hero">
+        <span class="close-ico" aria-hidden="true">
+          <Icon name="power" size={19} stroke={2} />
+        </span>
+        <div class="close-titles">
+          <h2>关闭 Aether Clash</h2>
+          <p class="muted small">最小化到托盘会保持后台运行；直接退出会还原系统代理并停止内核。</p>
+        </div>
       </div>
-      <p class="muted small" style="margin:0">
-        最小化到托盘后，内核与代理会继续在后台运行；直接退出则还原系统代理并停止内核。
-      </p>
+      <div class="remember-row">
+        <div class="remember-text">
+          <strong>记住选择，下次不再提示</strong>
+          <span class="faint small">可在「设置 → 启动与系统代理」中修改</span>
+        </div>
+        <label class="switch" aria-label="记住我的选择，不再提示">
+          <input type="checkbox" bind:checked={closeRemember} />
+          <span class="track"></span>
+        </label>
+      </div>
       <div class="close-actions">
-        <button type="button" class="primary" disabled={closeBusy} onclick={closeToTray}>
-          <Icon name="minimize" size={14} />最小化到托盘
-        </button>
-        <button type="button" class="danger" disabled={closeBusy} onclick={quitApp}>
-          <Icon name="power" size={14} />直接退出
-        </button>
-        <button type="button" class="ghost" disabled={closeBusy} onclick={() => (closeAsk = false)}>
+        <button type="button" class="pill-cancel" disabled={closeBusy} onclick={() => (closeAsk = false)}>
           取消
         </button>
+        <button type="button" class="pill-danger" disabled={closeBusy} onclick={quitApp}>
+          <Icon name="power" size={14} />直接退出
+        </button>
+        <button type="button" class="pill-primary" disabled={closeBusy} onclick={closeToTray}>
+          <Icon name="minimize" size={14} />最小化到托盘
+        </button>
       </div>
-      <label class="remember">
-        <input type="checkbox" bind:checked={closeRemember} />
-        <span>记住我的选择，不再提示（可在「设置 → 启动与系统代理」中修改）</span>
-      </label>
-    </dialog>
+    </div>
   {/if}
 
   {#if store.updateModalOpen}
     <UpdateModal />
+  {/if}
+
+  {#if store.confirmDialog}
+    <ConfirmModal />
   {/if}
 
   {#if store.toast}
@@ -995,10 +1041,11 @@
     max-height: calc(100vh - 56px);
     overflow-y: auto;
     scrollbar-gutter: stable;
-    background: var(--card);
+    background: color-mix(in srgb, var(--card) 92%, transparent);
+    backdrop-filter: blur(18px) saturate(1.2);
     color: var(--text);
     border: 1px solid var(--line-strong);
-    border-radius: var(--radius-card);
+    border-radius: 20px;
     padding: 16px;
     box-shadow: var(--shadow);
     z-index: var(--z-popover-panel);
@@ -1022,7 +1069,8 @@
   .close-backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.45);
+    background: rgba(8, 10, 18, 0.52);
+    backdrop-filter: blur(5px);
     border: none;
     border-radius: 0;
     z-index: var(--z-modal-backdrop);
@@ -1034,7 +1082,16 @@
      click-catcher (same reason as `.appearance-backdrop`). */
   .frame > button.close-backdrop:hover:not(:disabled),
   .frame > button.close-backdrop:active:not(:disabled) {
-    background: rgba(0, 0, 0, 0.45);
+    background: rgba(8, 10, 18, 0.52);
+    border-color: transparent;
+    transform: none;
+    filter: none;
+  }
+
+  :global(html[data-theme='light']) .close-backdrop,
+  :global(html[data-theme='light']) .frame > button.close-backdrop:hover:not(:disabled),
+  :global(html[data-theme='light']) .frame > button.close-backdrop:active:not(:disabled) {
+    background: rgba(20, 26, 48, 0.28);
     border-color: transparent;
     transform: none;
     filter: none;
@@ -1046,48 +1103,149 @@
     left: 50%;
     transform: translate(-50%, -50%);
     margin: 0;
-    width: 420px;
-    max-width: calc(100vw - 32px);
-    background: var(--card);
+    width: min(432px, calc(100vw - 32px));
+    background: color-mix(in srgb, var(--card) 94%, transparent);
+    backdrop-filter: blur(18px) saturate(1.2);
     color: var(--text);
     border: 1px solid var(--line-strong);
-    border-radius: var(--radius-card);
-    padding: 18px;
+    border-radius: 22px;
+    padding: 20px 20px 18px;
     box-shadow: var(--shadow);
     z-index: var(--z-modal);
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 14px;
+    outline: none;
   }
 
-  .close-dialog h2 {
+  .close-x {
+    position: absolute;
+    top: 14px;
+    right: 14px;
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    border: none;
+    border-radius: 999px;
+    background: var(--card-2);
+    color: var(--muted);
+  }
+
+  .close-x:hover:not(:disabled) {
+    background: var(--card-hover);
+    color: var(--text);
+  }
+
+  .close-hero {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding-right: 34px;
+  }
+
+  .close-ico {
+    width: 42px;
+    height: 42px;
+    border-radius: 14px;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--primary-soft);
+    color: var(--primary);
+  }
+
+  .close-titles {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .close-titles h2 {
     margin: 0;
-    font-size: calc(15px * var(--ui-scale));
+    font-size: calc(15.5px * var(--ui-scale));
+    font-weight: 650;
     color: var(--text-strong);
+  }
+
+  .close-titles p {
+    margin: 0;
+    line-height: 1.45;
+  }
+
+  .remember-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: 14px;
+    background: var(--card-2);
+    border: 1px solid var(--line);
+  }
+
+  .remember-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .remember-text strong {
+    font-size: calc(12.5px * var(--ui-scale));
+    font-weight: 600;
+    color: var(--text);
   }
 
   .close-actions {
     display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-
-  .close-actions > button {
-    flex: 1 1 auto;
-  }
-
-  .remember {
-    display: flex;
     align-items: center;
+    justify-content: flex-end;
     gap: 8px;
-    font-size: calc(11.5px * var(--ui-scale));
-    color: var(--muted);
-    cursor: pointer;
-    user-select: none;
+    flex-wrap: wrap;
+    padding-top: 2px;
   }
 
-  .remember input {
-    cursor: pointer;
+  .close-actions .pill-cancel,
+  .close-actions .pill-danger,
+  .close-actions .pill-primary {
+    height: 36px;
+    padding: 0 15px;
+    border: none;
+    border-radius: 999px;
+    font-size: calc(12.5px * var(--ui-scale));
+    font-weight: 600;
+  }
+
+  .close-actions .pill-cancel {
+    background: var(--card-2);
+    color: var(--text);
+    margin-right: auto;
+  }
+
+  .close-actions .pill-cancel:hover:not(:disabled) {
+    background: var(--card-hover);
+  }
+
+  .close-actions .pill-danger {
+    background: var(--bad-soft);
+    color: var(--bad);
+  }
+
+  .close-actions .pill-danger:hover:not(:disabled) {
+    background: #e5484d;
+    color: #ffffff;
+  }
+
+  .close-actions .pill-primary {
+    background: var(--primary);
+    color: var(--on-primary);
+  }
+
+  .close-actions .pill-primary:hover:not(:disabled) {
+    background: var(--primary-container);
+    color: var(--on-primary-container);
   }
 
   .field.row {

@@ -104,6 +104,7 @@
   }
 
   function onWindowKeydown(e: KeyboardEvent): void {
+    if (store.confirmDialog) return;
     if (e.key !== 'Escape') return;
     if (addMenuOpen) {
       e.preventDefault();
@@ -399,8 +400,29 @@
     }
   }
 
-  async function remove(id: string, name: string): Promise<void> {
-    if (!confirm(`删除订阅「${name}」？其版本历史也会被删除。`)) return;
+  async function remove(id: string, name: string, discovered = false): Promise<void> {
+    const confirmed = await store.confirm(
+      discovered
+        ? {
+            title: '移除发现的配置',
+            message: `确定移除「${name}」吗？`,
+            detail: '仅清除 Aether Clash 内的待同步副本与历史版本，不会影响原 VPN 客户端文件。',
+            confirmText: '确认移除',
+            cancelText: '取消',
+            tone: 'danger',
+            icon: 'trash',
+          }
+        : {
+            title: '删除订阅',
+            message: `确定删除订阅「${name}」吗？`,
+            detail: '删除后无法恢复，该订阅的历史版本与自定义覆写也会一并清除。',
+            confirmText: '确认删除',
+            cancelText: '取消',
+            tone: 'danger',
+            icon: 'trash',
+          },
+    );
+    if (!confirmed) return;
     const ok = await store.runExclusiveVoid('删除订阅', () => api.removeProfile(id));
     if (ok) {
       store.notify('ok', `已删除 ${name}`);
@@ -820,7 +842,7 @@
                     class="icon-act del"
                     title={`移除 ${p.meta.name}`}
                     aria-label={`移除 ${p.meta.name}`}
-                    onclick={() => remove(p.meta.id, p.meta.name)}
+                    onclick={() => remove(p.meta.id, p.meta.name, true)}
                     disabled={!!store.busy}
                   >
                     <Icon name="trash" size={13} />
@@ -1487,7 +1509,7 @@
     border: none;
     border-radius: 0;
     background: rgba(8, 10, 18, 0.54);
-    backdrop-filter: blur(4px);
+    backdrop-filter: blur(5px);
     z-index: var(--z-modal-backdrop);
     cursor: default;
     animation: fade-in 0.16s ease both;
@@ -1496,12 +1518,18 @@
   .modal-backdrop:hover:not(:disabled),
   .modal-backdrop:active:not(:disabled) {
     background: rgba(8, 10, 18, 0.54);
+    border-color: transparent;
+    transform: none;
+    filter: none;
   }
 
   :global(html[data-theme='light']) .modal-backdrop,
   :global(html[data-theme='light']) .modal-backdrop:hover:not(:disabled),
   :global(html[data-theme='light']) .modal-backdrop:active:not(:disabled) {
     background: rgba(20, 26, 48, 0.28);
+    border-color: transparent;
+    transform: none;
+    filter: none;
   }
 
   @keyframes fade-in {
@@ -1523,8 +1551,9 @@
     flex-direction: column;
     gap: 14px;
     padding: 18px 18px 16px;
-    border-radius: 20px;
-    background: var(--card);
+    border-radius: 22px;
+    background: color-mix(in srgb, var(--card) 94%, transparent);
+    backdrop-filter: blur(18px) saturate(1.2);
     border: 1px solid var(--line-strong);
     box-shadow: var(--shadow);
     outline: none;

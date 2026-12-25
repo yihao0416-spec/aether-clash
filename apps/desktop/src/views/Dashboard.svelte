@@ -1,5 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
+  import { fade, scale } from 'svelte/transition';
+  import { cubicOut } from 'svelte/easing';
   import {
     store,
     kernelStateLabel,
@@ -772,6 +774,29 @@
     store.dashLibraryOpen = false;
   }
 
+  async function confirmResetDashLayout(): Promise<void> {
+    const confirmed = await store.confirm({
+      title: '恢复默认布局',
+      message: '确定恢复仪表盘默认布局吗？',
+      detail: '当前自定义的卡片顺序、显隐与尺寸设置都会被重置。',
+      confirmText: '恢复默认',
+      cancelText: '取消',
+      tone: 'warn',
+      icon: 'reset',
+    });
+    if (!confirmed) return;
+    store.resetDashLayout();
+    store.notify('ok', '已恢复默认仪表盘布局');
+  }
+
+  function onWindowKeydown(e: KeyboardEvent): void {
+    if (store.confirmDialog) return;
+    if (e.key === 'Escape' && store.dashLibraryOpen) {
+      e.preventDefault();
+      closeLibrary();
+    }
+  }
+
   function getCardDescription(id: string): string {
     const descriptions: Record<string, string> = {
       status: '连接指挥：状态、出口 IP 与电源键',
@@ -823,6 +848,8 @@
   }
 </script>
 
+<svelte:window onkeydown={onWindowKeydown} />
+
 {#if store.health}
   <div class="banner" role="alert">
     <Icon name="alert" size={16} />
@@ -837,7 +864,7 @@
     <h1>仪表盘</h1>
     <span class="spacer"></span>
     {#if store.dashEditing}
-      <button type="button" class="round-btn" title="恢复默认布局" aria-label="恢复默认布局" onclick={() => store.resetDashLayout()}>
+      <button type="button" class="round-btn" title="恢复默认布局" aria-label="恢复默认布局" onclick={() => void confirmResetDashLayout()}>
         <Icon name="reset" size={15} />
       </button>
       <button type="button" class="round-btn on" title="完成编辑" aria-label="完成编辑" onclick={() => (store.dashEditing = false)}>
@@ -1821,14 +1848,27 @@
       type="button"
       class="library-backdrop"
       aria-label="关闭卡片库"
+      tabindex="-1"
+      transition:fade={{ duration: 160 }}
       onclick={closeLibrary}
     ></button>
-    <dialog class="library-dialog" open aria-label="卡片库">
+    <div
+      class="library-dialog"
+      role="dialog"
+      aria-modal="true"
+      aria-label="卡片库"
+      tabindex="-1"
+      in:scale={{ start: 0.94, duration: 200, easing: cubicOut }}
+      out:fade={{ duration: 130 }}
+    >
       <div class="library-header">
+        <span class="library-ico" aria-hidden="true">
+          <Icon name="dashboard" size={16} />
+        </span>
         <h2>卡片库</h2>
         <span class="spacer"></span>
-        <button type="button" class="round-btn sm" aria-label="关闭卡片库" onclick={closeLibrary}>
-          <Icon name="close" size={14} />
+        <button type="button" class="library-close" title="关闭（Esc）" aria-label="关闭卡片库" onclick={closeLibrary}>
+          <Icon name="close" size={15} />
         </button>
       </div>
       <div class="library-content">
@@ -1842,7 +1882,7 @@
                 <strong>{card.label}</strong>
                 <span class="muted small">{getCardDescription(card.id)}</span>
               </div>
-              <button type="button" class="sm" onclick={() => store.addDashCard(card.id)}>
+              <button type="button" class="library-add sm" onclick={() => store.addDashCard(card.id)}>
                 <Icon name="plus" size={12} />添加
               </button>
             </div>
@@ -1851,7 +1891,7 @@
           {/each}
         </div>
       </div>
-    </dialog>
+    </div>
   {/if}
 
   <!-- Label that follows the pointer while a card is being dragged. -->
@@ -2935,7 +2975,8 @@
   .library-backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.5);
+    background: rgba(8, 10, 18, 0.52);
+    backdrop-filter: blur(5px);
     border: none;
     border-radius: 0;
     padding: 0;
@@ -2947,14 +2988,21 @@
      click-catcher (same reason as `.appearance-backdrop` in App.svelte). */
   .dash > button.library-backdrop:hover:not(:disabled),
   .dash > button.library-backdrop:active:not(:disabled) {
-    background: rgba(0, 0, 0, 0.5);
+    background: rgba(8, 10, 18, 0.52);
     border-color: transparent;
     transform: none;
     filter: none;
   }
 
-  /* Native <dialog open> (implicit role=dialog, no a11y warning) with the UA
-     chrome reset so it renders as a card. */
+  :global(html[data-theme='light']) .library-backdrop,
+  :global(html[data-theme='light']) .dash > button.library-backdrop:hover:not(:disabled),
+  :global(html[data-theme='light']) .dash > button.library-backdrop:active:not(:disabled) {
+    background: rgba(20, 26, 48, 0.28);
+    border-color: transparent;
+    transform: none;
+    filter: none;
+  }
+
   .library-dialog {
     position: fixed;
     top: 50%;
@@ -2966,26 +3014,55 @@
     max-height: calc(100vh - 64px);
     display: flex;
     flex-direction: column;
-    background: var(--card);
+    background: color-mix(in srgb, var(--card) 94%, transparent);
+    backdrop-filter: blur(18px) saturate(1.2);
     color: var(--text);
     border: 1px solid var(--line-strong);
-    border-radius: var(--radius-card);
+    border-radius: 22px;
     box-shadow: var(--shadow);
     z-index: var(--z-library-panel);
+    outline: none;
   }
 
   .library-header {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 14px 18px;
+    gap: 10px;
+    padding: 16px 18px 14px;
     border-bottom: 1px solid var(--line);
+  }
+
+  .library-ico {
+    width: 30px;
+    height: 30px;
+    border-radius: 10px;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--primary-soft);
+    color: var(--primary);
+  }
+
+  .library-close {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    border: none;
+    border-radius: 999px;
+    background: var(--card-2);
+    color: var(--muted);
+  }
+
+  .library-close:hover:not(:disabled) {
+    background: var(--card-hover);
+    color: var(--text);
   }
 
   .library-header h2 {
     margin: 0;
     font-size: calc(15px * var(--ui-scale));
-    font-weight: 600;
+    font-weight: 650;
     color: var(--text-strong);
   }
 
@@ -3007,10 +3084,24 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 10px 12px;
+    padding: 11px 12px;
     background: var(--card-2);
-    border-radius: var(--radius-inner);
+    border-radius: 14px;
     border: 1px solid var(--line);
+  }
+
+  .library-add {
+    border-radius: 999px;
+    border: none;
+    background: var(--primary-soft);
+    color: var(--primary);
+    font-weight: 600;
+    padding: 5px 11px;
+  }
+
+  .library-add:hover:not(:disabled) {
+    background: var(--primary);
+    color: var(--on-primary);
   }
 
   .library-item-info {

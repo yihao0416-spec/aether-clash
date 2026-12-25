@@ -53,6 +53,7 @@
   }
 
   function onKeydown(e: KeyboardEvent): void {
+    if (store.confirmDialog) return;
     if (e.key === 'Escape' && !isApplying) {
       e.preventDefault();
       close();
