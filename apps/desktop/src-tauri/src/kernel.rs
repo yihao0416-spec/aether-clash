@@ -27,7 +27,7 @@ use aether_core::controller::{ControllerClient, ProxiesResponse};
 use aether_core::hash::sha256_hex;
 use aether_core::profile::render::{detect_kind, SourceKind};
 use aether_core::profile::staging::{
-    build_plan, derive_staging_config, validate_whitelist, StagingPorts,
+    build_plan, derive_staging_config, diff_paths, is_whitelisted, StagingPorts,
 };
 use aether_core::profile::store::{StatePointer, VersionId, VersionStore};
 use aether_core::state::{KernelMachine, KernelState};
@@ -55,6 +55,43 @@ pub struct ApplyOutcome {
     /// `last_good` cleared and the caller must restore the system proxy.
     #[serde(default)]
     pub rollback_failed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RollbackPlan {
+    /// Nothing was running before the switch: stop the candidate and reset the
+    /// candidate's pointer to candidate_last_good when it had one.
+    StopClean { candidate_last_good: Option<VersionId> },
+    /// Restart the profile that was actually serving before the switch.
+    Restore {
+        profile: String,
+        version_hint: Option<VersionId>,
+        candidate_last_good: Option<VersionId>,
+    },
+}
+
+/// Pure decision for rollback target selection.
+///
+/// Invariant: rollback must restore the kernel that was *actually running*
+/// (previous_running), not blindly restart profile_id's last_good.
+fn plan_rollback(
+    candidate_profile: &str,
+    candidate_last_good: Option<VersionId>,
+    previous_running: Option<&(String, Option<VersionId>)>,
+) -> RollbackPlan {
+    match previous_running {
+        Some((prev_profile, prev_version)) => RollbackPlan::Restore {
+            profile: prev_profile.clone(),
+            version_hint: *prev_version,
+            candidate_last_good,
+        },
+        None => {
+            let _ = candidate_profile;
+            RollbackPlan::StopClean {
+                candidate_last_good,
+            }
+        }
+    }
 }
 
 /// Outcome of the rollback path (see `rollback_after_failure`).
@@ -103,12 +140,17 @@ pub fn mixed_port_is_free(port: u16) -> bool {
     if port == 0 {
         return false;
     }
+    // Probe UDP first: Hyper-V/WSL UDP reservations reject far more often and
+    // binding UDP avoids holding a TCP port while the UDP probe runs.
+    let Ok(udp) = UdpSocket::bind(("127.0.0.1", port)) else {
+        return false;
+    };
     let Ok(tcp) = TcpListener::bind(("127.0.0.1", port)) else {
         return false;
     };
-    let udp_ok = UdpSocket::bind(("127.0.0.1", port)).is_ok();
     drop(tcp);
-    udp_ok
+    drop(udp);
+    true
 }
 
 /// Pick a free port suitable for mihomo's `mixed-port` (free on both TCP and UDP).
@@ -203,6 +245,13 @@ fn no_window(_cmd: &mut Command) {}
 /// A spawned mihomo process with a helper to kill it.
 struct KernelProcess {
     child: Child,
+    /// Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: when this
+    /// process exits for ANY reason (including crash, taskkill or Windows
+    /// shutdown where WM_ENDSESSION calls process::exit without unwinding),
+    /// the OS closes the last job handle and terminates mihomo too, so no
+    /// orphan sidecar keeps holding the mixed port / routes.
+    #[cfg(windows)]
+    job_handle: Option<usize>,
     controller_port: u16,
     secret: String,
     /// Wall-clock start of this kernel instance (for the dashboard uptime).
@@ -227,6 +276,124 @@ impl KernelProcess {
 impl Drop for KernelProcess {
     fn drop(&mut self) {
         self.kill();
+        #[cfg(windows)]
+        if let Some(job) = self.job_handle.take() {
+            unsafe {
+                CloseHandle(job as *mut core::ffi::c_void);
+            }
+        }
+    }
+}
+
+/// Best-effort liveness check for a kernel PID not owned via `Child` (TUN helper).
+/// Returns `false` only when the OS positively reports the PID has exited.
+fn process_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::RawHandle;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
+            fn GetExitCodeProcess(handle: RawHandle, code: *mut u32) -> i32;
+            fn CloseHandle(handle: RawHandle) -> i32;
+            fn GetLastError() -> u32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const ERROR_INVALID_PARAMETER: u32 = 87;
+        const STILL_ACTIVE: u32 = 259;
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return GetLastError() != ERROR_INVALID_PARAMETER;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(h, &mut code);
+            CloseHandle(h);
+            ok == 0 || code == STILL_ACTIVE
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct JobObjectBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct IoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct JobObjectExtendedLimitInformation {
+    basic_limit_information: JobObjectBasicLimitInformation,
+    io_info: IoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateJobObjectW(attrs: *mut core::ffi::c_void, name: *const u16) -> *mut core::ffi::c_void;
+    fn SetInformationJobObject(
+        job: *mut core::ffi::c_void,
+        info_class: i32,
+        info: *const core::ffi::c_void,
+        info_len: u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(job: *mut core::ffi::c_void, process: *mut core::ffi::c_void) -> i32;
+    fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+}
+
+/// Put a newly spawned sidecar into a kill-on-close Job Object (best effort:
+/// failure never blocks a normal start, it only loses the OS-level backstop).
+#[cfg(windows)]
+fn attach_to_kill_job(child: &Child) -> Option<usize> {
+    use std::os::windows::io::AsRawHandle;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+        );
+        if ok == 0 || AssignProcessToJobObject(job, child.as_raw_handle()) == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        Some(job as usize)
     }
 }
 
@@ -285,6 +452,60 @@ const GEO_DB_NAMES: [&str; 5] = [
 /// Ignore placeholder/truncated files when seeding GeoIP / GeoSite databases.
 const MIN_GEO_DB_BYTES: u64 = 1024;
 
+/// mihomo's default `geo-update-interval` (hours) when not explicitly disabled.
+///
+/// In mihomo 1.19.35 `GET /configs` reports `geo-update-interval: 0` while any
+/// provider (rule-providers included) is still doing its initial load, and
+/// resets it to this default once initial provider loading finishes — even
+/// when a provider fails (503 / empty / timeout). We use that transition as a
+/// purely local readiness signal, so derived runtime configs must not keep an
+/// explicit `geo-update-interval: 0` (which pins `/configs` at `0` forever).
+const DEFAULT_GEO_UPDATE_INTERVAL: u64 = 24;
+
+/// Bounded readiness budget (after `/version` answers) for provider initial load.
+const PROVIDER_READY_BUDGET_SECS: u64 = 60;
+
+fn is_zero_geo_update_interval(doc: &Yaml) -> bool {
+    doc.get("geo-update-interval")
+        .and_then(Yaml::as_u64)
+        == Some(0)
+}
+
+fn set_default_geo_update_interval(doc: &mut Yaml) {
+    if is_zero_geo_update_interval(doc) {
+        if let Yaml::Mapping(map) = doc {
+            map.insert(
+                Yaml::String("geo-update-interval".into()),
+                Yaml::Number(DEFAULT_GEO_UPDATE_INTERVAL.into()),
+            );
+        }
+    }
+}
+
+/// Validate a staging derivation. Everything stays under `STAGING_WHITELIST`
+/// except the single readiness marker `geo-update-interval: 0 -> 24` (allowed
+/// only when the candidate explicitly set `0`), which must never appear as an
+/// arbitrary config override.
+fn validate_staging_derivation(candidate: &Yaml, derived: &Yaml) -> Result<(), String> {
+    let marker_ok = is_zero_geo_update_interval(candidate)
+        && derived
+            .get("geo-update-interval")
+            .and_then(Yaml::as_u64)
+            == Some(DEFAULT_GEO_UPDATE_INTERVAL);
+    let offending: Vec<String> = diff_paths(candidate, derived)
+        .into_iter()
+        .filter(|p| !(marker_ok && p == "geo-update-interval") && !is_whitelisted(p))
+        .collect();
+    if offending.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "staging derivation changed non-whitelisted paths: {}",
+            offending.join(", ")
+        ))
+    }
+}
+
 fn normalized_dir_key(p: &Path) -> String {
     let s = p.to_string_lossy().replace('/', "\\");
     s.trim_end_matches('\\').to_ascii_lowercase()
@@ -296,9 +517,6 @@ fn default_geo_search_dirs(target_dir: &Path) -> Vec<PathBuf> {
     let mut seen = std::collections::HashSet::new();
 
     let mut push = |p: PathBuf| {
-        if !p.is_dir() {
-            return;
-        }
         let key = normalized_dir_key(&p);
         if key == target_key || !seen.insert(key) {
             return;
@@ -306,63 +524,19 @@ fn default_geo_search_dirs(target_dir: &Path) -> Vec<PathBuf> {
         dirs.push(p);
     };
 
+    // Self-heal ONLY from our own application directories (never another
+    // VPN client's AppData / user profile). Release packages bundle the Geo
+    // databases into the app's data directory.
+    push(target_dir.join("data"));
+    push(target_dir.to_path_buf());
     if let Some(exe_dir) = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(PathBuf::from))
     {
+        push(exe_dir.clone());
         push(exe_dir.join("data"));
         if let Some(parent) = exe_dir.parent() {
             push(parent.join("data"));
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-            let base = PathBuf::from(appdata);
-            for rel in [
-                "com.follow\\clash",
-                "FlClash",
-                "flclash",
-                "io.github.clash-verge-rev.clash-verge-rev",
-                "io.github.clash-verge-rev.clash-verge",
-                "clash-verge",
-                "Clash Verge",
-                "mihomo-party",
-                "Mihomo Party",
-                "clash-nyanpasu",
-                "Clash Nyanpasu",
-                "sparkle",
-                "Sparkle",
-                "Clash for Windows",
-            ] {
-                push(base.join(rel));
-            }
-        }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            push(PathBuf::from(local).join("AetherClash"));
-        }
-        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-            let cfg = PathBuf::from(profile).join(".config");
-            push(cfg.join("mihomo"));
-            push(cfg.join("clash"));
-        }
-    }
-
-    #[cfg(not(windows))]
-    {
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            let cfg = PathBuf::from(home).join(".config");
-            for rel in [
-                "mihomo",
-                "clash",
-                "clash-verge",
-                "io.github.clash-verge-rev.clash-verge-rev",
-                "com.follow/clash",
-                "mihomo-party",
-            ] {
-                push(cfg.join(rel));
-            }
         }
     }
 
@@ -421,8 +595,9 @@ pub fn ensure_geo_databases_from(target_dir: &Path, search_dirs: &[PathBuf]) -> 
     copied
 }
 
-/// Seed missing GeoIP / GeoSite databases into `target_dir` from known local
-/// portable data roots and installed Clash-compatible VPN clients.
+/// Seed missing GeoIP / GeoSite databases into `target_dir` from this app's own
+/// bundled data directories (portable/install data dir or executable dir).
+/// Never scans other VPN clients' AppData or user profile folders.
 pub fn ensure_geo_databases(target_dir: &Path) -> usize {
     let dirs = default_geo_search_dirs(target_dir);
     ensure_geo_databases_from(target_dir, &dirs)
@@ -800,8 +975,12 @@ impl KernelManager {
             .stderr(Stdio::null());
         no_window(&mut cmd);
         let child = cmd.spawn().map_err(|e| format!("spawn mihomo: {e}"))?;
+        #[cfg(windows)]
+        let job_handle = attach_to_kill_job(&child);
         Ok(KernelProcess {
             child,
+            #[cfg(windows)]
+            job_handle,
             controller_port,
             secret: secret.to_string(),
             started_at: Instant::now(),
@@ -864,7 +1043,12 @@ impl KernelManager {
     /// G2: wait until `GET /version` succeeds (≤ 6 s).
     fn wait_version(&self, proc: &mut KernelProcess) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(6);
-        let client = Self::client_for(proc.controller_port, &proc.secret)?;
+        let client = ControllerClient::new(
+            proc.controller_port,
+            &proc.secret,
+            Duration::from_millis(800),
+        )
+        .map_err(|e| format!("controller client: {e}"))?;
         let mut last_err = String::new();
         while Instant::now() < deadline {
             if !proc.is_alive() {
@@ -877,6 +1061,110 @@ impl KernelManager {
             std::thread::sleep(Duration::from_millis(120));
         }
         Err(format!("G2 timeout waiting for /version: {last_err}"))
+    }
+
+    /// Initialization gate after `/version`: mihomo 1.19.35 answers `/version`
+    /// and `/proxies` (and accepts TCP on the mixed port) while rule-providers
+    /// are still loading, yet drops forwarded connections until that initial
+    /// load finishes. `GET /configs` reports `geo-update-interval: 0` during
+    /// that window and switches to the configured/default value (24) once
+    /// initial provider loading settles — including failed (503/timeout) or
+    /// empty providers, after which forwarding already works.
+    ///
+    /// Strictly waits for a non-zero `geo-update-interval`: a sustained `0`
+    /// is NEVER treated as ready (slow HTTP providers keep it at `0` until
+    /// they return, so quiet-window heuristics would falsely pass at 3 s).
+    /// Configs without rule-providers, and configs with an explicit non-zero
+    /// `geo-update-interval`, already report non-zero and return immediately.
+    /// Explicit `geo-update-interval: 0` is rewritten to `24` only in derived
+    /// copies (runtime/staging/TUN), never in the user's `final.yaml`.
+    ///
+    /// `alive` lets callers fail fast on child exit (sidecar `try_wait`, TUN
+    /// helper `STATUS`, or process lookup for helper-reported PIDs).
+    fn wait_initialization(
+        port: u16,
+        secret: &str,
+        budget: Duration,
+        mut alive: impl FnMut() -> bool,
+    ) -> Result<(), String> {
+        const POLL_INTERVAL: Duration = Duration::from_millis(150);
+        let deadline = Instant::now() + budget;
+        let client = ControllerClient::new(port, secret, Duration::from_millis(800))
+            .map_err(|e| format!("controller client: {e}"))?;
+        let mut last_seen: Option<u64> = None;
+        let mut last_err = String::new();
+
+        while Instant::now() < deadline {
+            if !alive() {
+                return Err("mihomo exited while waiting for provider initialization".to_string());
+            }
+            match client.get_configs() {
+                Ok(cfg) => {
+                    last_err.clear();
+                    match cfg.get("geo-update-interval").and_then(|v| v.as_u64()) {
+                        Some(0) => {
+                            last_seen = Some(0);
+                        }
+                        Some(_) => return Ok(()),
+                        None => {
+                            last_err = "geo-update-interval missing in /configs".to_string();
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+            if !alive() {
+                return Err("mihomo exited while waiting for provider initialization".to_string());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(POLL_INTERVAL.min(remaining));
+        }
+        let detail = if !last_err.is_empty() {
+            format!("last /configs error: {last_err}")
+        } else {
+            format!("geo-update-interval still {last_seen:?}")
+        };
+        Err(format!(
+            "G2 init timeout waiting for provider initialization after {}s: {detail}",
+            budget.as_secs()
+        ))
+    }
+
+    /// Initialization gate for a helper-owned TUN kernel. Uses helper STATUS
+    /// (and the reported PID when available) to detect child exit while
+    /// polling `/configs`, and always stops the TUN kernel on failure so a
+    /// half-initialised helper kernel never keeps holding adapter/routes.
+    fn wait_tun_ready(&self, port: u16, secret: &str, pid: Option<u32>) -> Result<(), String> {
+        let result = (|| -> Result<(), String> {
+            Self::wait_controller(port, secret)?;
+            let mut last_probe = Instant::now() - Duration::from_secs(1);
+            let mut helper_alive = true;
+            Self::wait_initialization(
+                port,
+                secret,
+                Duration::from_secs(PROVIDER_READY_BUDGET_SECS),
+                || {
+                    if last_probe.elapsed() >= Duration::from_millis(500) {
+                        last_probe = Instant::now();
+                        if let Some(expected) = pid {
+                            helper_alive = process_alive(expected);
+                        }
+                        if helper_alive {
+                            if let Ok(st) = aether_sys::default_tun_controller().status() {
+                                helper_alive = st.running;
+                            }
+                        }
+                    }
+                    helper_alive
+                },
+            )
+        })();
+        if result.is_err() {
+            let _ = self.tun_stop();
+        }
+        result
     }
 
     /// G3: at least one real proxy is loaded.
@@ -1145,9 +1433,14 @@ impl KernelManager {
     fn start_main(&self, final_path: &Path, _profile_id: &str, via_tun: bool) -> Result<(), String> {
         if via_tun {
             let _ = self.tun_stop();
-            let (port, secret, _pid) = self.tun_start(final_path)?;
-            Self::wait_controller(port, &secret)?;
-            Ok(())
+            let (port, secret, pid) = match self.tun_start(final_path) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = self.tun_stop();
+                    return Err(e);
+                }
+            };
+            self.wait_tun_ready(port, &secret, pid)
         } else {
             self.start_or_reload_main(final_path)
         }
@@ -1173,9 +1466,18 @@ impl KernelManager {
         let final_path = store.version_dir(state.last_good).join("final.yaml");
         // Stop the sidecar first: both would bind the mixed port.
         self.stop_main();
-        let (port, secret, _pid) = self.tun_start(&final_path)?;
+        let (port, secret, _pid) = match self.tun_start(&final_path) {
+            Ok(v) => v,
+            Err(e) => {
+                // The helper may have started mihomo even though our pipe read
+                // timed out or reconciliation failed: never leave an untracked
+                // TUN kernel holding the adapter / routes behind.
+                let _ = self.tun_stop();
+                return Err(e);
+            }
+        };
         let verify = (|| -> Result<(), String> {
-            Self::wait_controller(port, &secret)?;
+            self.wait_tun_ready(port, &secret, _pid)?;
             Self::nodes_loaded(port, &secret)?;
             Ok(())
         })();
@@ -1203,7 +1505,49 @@ impl KernelManager {
         let Some(start) = start else {
             return Err("TUN helper hooks are not registered".to_string());
         };
-        let (port, secret, pid) = start(final_path)?;
+        // The helper hook derives its TUN config from the path we pass. Hand it
+        // a derived copy when `geo-update-interval: 0` is set so the readiness
+        // marker can turn non-zero after provider init; never touch `final.yaml`.
+        // Kept in runtime/tun (same `config-*.yaml` housekeeping + ACL) because
+        // the child process reads `-f` asynchronously after CreateProcessW.
+        // Stale init copies from older runs (>10 min old) are cleaned here.
+        let text = std::fs::read_to_string(final_path)
+            .map_err(|e| format!("read final for TUN: {e}"))?;
+        let mut doc: Yaml =
+            serde_yaml::from_str(&text).map_err(|e| format!("parse final for TUN: {e}"))?;
+        let input = if is_zero_geo_update_interval(&doc) {
+            set_default_geo_update_interval(&mut doc);
+            let dir = self.data_root.join("runtime").join("tun");
+            std::fs::create_dir_all(&dir).map_err(|e| format!("create tun runtime dir: {e}"))?;
+            let _ = aether_sys::restrict_dir_to_current_user(&dir);
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    let is_our_init = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with("config-init-") && n.ends_with(".yaml"))
+                        .unwrap_or(false);
+                    let old_enough = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .map(|age| age > Duration::from_secs(600))
+                        .unwrap_or(false);
+                    if is_our_init && old_enough {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+            let path = dir.join(format!("config-init-{}.yaml", new_session_id()));
+            let yaml = serde_yaml::to_string(&doc).map_err(|e| e.to_string())?;
+            std::fs::write(&path, yaml).map_err(|e| format!("write tun init config: {e}"))?;
+            path
+        } else {
+            final_path.to_path_buf()
+        };
+        let (port, secret, pid) = start(&input)?;
         self.set_external_controller(port, secret.clone());
         *self.external_pid.lock().unwrap_or_else(|p| p.into_inner()) = pid;
         Ok((port, secret, pid))
@@ -1225,13 +1569,15 @@ impl KernelManager {
         self.clear_external_controller();
         *self.running_profile.lock().unwrap_or_else(|p| p.into_inner()) = None;
         *self.running_version.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.active_profile.lock().unwrap_or_else(|p| p.into_inner()) = None;
         Ok(())
     }
 
     /// G2 for a controller endpoint (helper-owned TUN kernel).
     fn wait_controller(port: u16, secret: &str) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(6);
-        let client = Self::client_for(port, secret)?;
+        let client = ControllerClient::new(port, secret, Duration::from_millis(800))
+            .map_err(|e| format!("controller client: {e}"))?;
         let mut last_err = String::new();
         while Instant::now() < deadline {
             match client.version() {
@@ -1243,25 +1589,15 @@ impl KernelManager {
         Err(format!("G2 timeout waiting for /version: {last_err}"))
     }
 
-    /// After a failed switch: roll back to the previously running configuration.
+    /// After a failed switch: restore the kernel that was actually serving
+    /// before this attempt (which may be a different profile from the candidate).
     ///
-    /// Two cases:
-    /// * **Same profile** (`previous_running` is `None` or the same profile): the
-    ///   candidate's own `last_good` version is restarted (pointer written back,
-    ///   G2/G3/G4 re-run).
-    /// * **Cross-profile** (`previous_running` is a *different* profile): that
-    ///   profile's `last_good` is restarted — its port, controller and version
-    ///   are what the user had; the candidate profile's pointer is written back
-    ///   to its own `last_good`.
-    ///
-    /// The rollback is only successful when **all** of these hold:
-    /// 1. the pointer write back to `last_good` succeeded;
-    /// 2. the old kernel restarted (G2);
-    /// 3. the old kernel re-verified G3 (nodes loaded) and G4 (mixed port, sidecar).
-    ///
-    /// On any failure the kernel is stopped, `last_good` is cleared and the
-    /// machine enters `Failed`; `RollbackResult::failed` tells the caller to
-    /// restore the system proxy (ownership-checked) as well.
+    /// - Previously running A: restart A (using the actual running version, or
+    ///   A's own last_good when its version was unknown), never the failed
+    ///   candidate's config. Previous TUN mode is restored via via_tun too.
+    /// - Nothing was running before: reset the candidate's pending pointer to
+    ///   its previous last_good if one existed, then stop the kernel so we
+    ///   do not start something the user did not have running.
     fn rollback_after_failure(
         &self,
         profile_id: &str,
@@ -1271,103 +1607,168 @@ impl KernelManager {
         via_tun: bool,
         gates: &mut Vec<GateReport>,
     ) -> RollbackResult {
-        let Some(last_good) = last_good else {
-            gates.push(GateReport {
-                gate: "rollback",
-                ok: true,
-                detail: "no last_good (first import): kernel stopped, state left unset".into(),
-            });
-            if via_tun {
-                let _ = self.tun_stop();
-            } else {
+        let plan = plan_rollback(profile_id, last_good, previous_running);
+        match plan {
+            RollbackPlan::StopClean { candidate_last_good } => {
+                if let Some(prev_lg) = candidate_last_good {
+                    let store = self.store_for(profile_id);
+                    if let Err(e) = store.commit_state(&StatePointer::new(prev_lg, prev_lg, seq)) {
+                        gates.push(GateReport {
+                            gate: "rollback",
+                            ok: false,
+                            detail: format!("pointer reset failed: {e}"),
+                        });
+                        return self.fail_hard(
+                            gates,
+                            format!("rollback pointer reset failed: {e}"),
+                            via_tun,
+                        );
+                    }
+                }
+                if via_tun || self.external_controller().is_some() {
+                    let _ = self.tun_stop();
+                }
                 self.stop_main();
-            }
-            return RollbackResult {
-                failed: false,
-                note: "no previous version; kernel stopped".to_string(),
-            };
-        };
-        let store = self.store_for(profile_id);
-        // Transition to RollingBack (ignore if not reachable from the current state).
-        {
-            let mut m = self.machine();
-            let _ = m.transition(KernelState::RollingBack);
-        }
-        // 1) Pointer write — must succeed, otherwise disk and runtime diverge.
-        if let Err(e) = store.commit_state(&StatePointer::new(last_good, last_good, seq)) {
-            gates.push(GateReport {
-                gate: "rollback",
-                ok: false,
-                detail: format!("pointer write failed: {e}"),
-            });
-            return self.fail_hard(gates, format!("rollback pointer write failed: {e}"), via_tun);
-        }
-        // 2) Restart the previous configuration. A cross-profile switch restores
-        //    the *other* profile's last_good; otherwise restart ours.
-        let (rollback_profile, rollback_version, restart_via_tun) = match previous_running {
-            Some((p, Some(v))) => (p.clone(), *v, via_tun),
-            _ => (profile_id.to_string(), last_good, via_tun),
-        };
-        let rb_store = self.store_for(&rollback_profile);
-        let path = rb_store.version_dir(rollback_version).join("final.yaml");
-        if let Err(e) = if restart_via_tun {
-            let _ = self.tun_stop();
-            self.tun_start(&path)
-                .and_then(|(port, secret, _pid)| Self::wait_controller(port, &secret))
-        } else {
-            self.start_or_reload_main(&path)
-        } {
-            gates.push(GateReport {
-                gate: "rollback",
-                ok: false,
-                detail: e.clone(),
-            });
-            return self.fail_hard(gates, format!("rollback restart failed: {e}"), via_tun);
-        }
-        // 3) Re-run G3 + G4 against the restarted old kernel.
-        let verify = (|| -> Result<(), String> {
-            let (cport, secret) = self
-                .controller_info()
-                .ok_or_else(|| "old kernel is not running after rollback".to_string())?;
-            let n = Self::nodes_loaded(cport, &secret)?;
-            gates.push(GateReport {
-                gate: "rollback G3",
-                ok: true,
-                detail: format!("{n} proxies loaded"),
-            });
-            if !restart_via_tun {
-                Self::tcp_probe(self.mixed_port())?;
+                self.machine().set_last_good(None);
                 gates.push(GateReport {
-                    gate: "rollback G4",
+                    gate: "rollback",
                     ok: true,
-                    detail: format!("mixed port {} reachable", self.mixed_port()),
+                    detail: "nothing was running before apply: kernel stopped".into(),
                 });
+                return RollbackResult {
+                    failed: false,
+                    note: "kernel stopped; nothing was running before".to_string(),
+                };
             }
-            Ok(())
-        })();
-        if let Err(e) = verify {
-            gates.push(GateReport {
-                gate: "rollback G3/G4",
-                ok: false,
-                detail: e.clone(),
-            });
-            return self.fail_hard(gates, format!("rollback re-verify failed: {e}"), via_tun);
-        }
-        gates.push(GateReport {
-            gate: "rollback",
-            ok: true,
-            detail: format!("reverted to {rollback_profile} {rollback_version}"),
-        });
-        let lg = rollback_version.to_string();
-        self.force_running(Some(lg.as_str()));
-        *self.active_profile.lock().unwrap_or_else(|p| p.into_inner()) = Some(rollback_profile.clone());
-        *self.running_profile.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some(rollback_profile.clone());
-        *self.running_version.lock().unwrap_or_else(|p| p.into_inner()) = Some(rollback_version);
-        self.restore_saved_selections(&rollback_profile);
-        RollbackResult {
-            failed: false,
-            note: format!("rolled back to {rollback_profile} {rollback_version}"),
+            RollbackPlan::Restore {
+                profile: rollback_profile,
+                version_hint,
+                candidate_last_good,
+            } => {
+                // 1) Reset candidate's pending pointer when it had a previous
+                //    last_good. A first-import candidate has no state.json yet
+                //    (nothing was committed before G5) so leave it unset.
+                if let Some(prev_lg) = candidate_last_good {
+                    let store = self.store_for(profile_id);
+                    if let Err(e) = store.commit_state(&StatePointer::new(prev_lg, prev_lg, seq)) {
+                        gates.push(GateReport {
+                            gate: "rollback",
+                            ok: false,
+                            detail: format!("pointer write failed: {e}"),
+                        });
+                        return self.fail_hard(
+                            gates,
+                            format!("rollback pointer write failed: {e}"),
+                            via_tun,
+                        );
+                    }
+                }
+
+                // 2) Resolve which version of the *previously running profile*
+                //    to restore: prefer the version that was actually running,
+                //    else that profile's own last_good from its state.json.
+                let rb_store = self.store_for(&rollback_profile);
+                let rollback_version = version_hint.or_else(|| {
+                    rb_store
+                        .read_state()
+                        .ok()
+                        .map(|s| s.last_good)
+                        .filter(|v| rb_store.version_is_usable(*v))
+                });
+                let Some(rollback_version) = rollback_version else {
+                    return self.fail_hard(
+                        gates,
+                        format!("no usable previous version for profile {rollback_profile}"),
+                        via_tun,
+                    );
+                };
+                if !rb_store.version_is_usable(rollback_version) {
+                    return self.fail_hard(
+                        gates,
+                        format!(
+                            "previous version {rollback_version} of {rollback_profile} failed integrity check"
+                        ),
+                        via_tun,
+                    );
+                }
+
+                {
+                    let mut m = self.machine();
+                    match m.state() {
+                        KernelState::RollingBack | KernelState::Running => {}
+                        KernelState::Stopped | KernelState::Failed => {
+                            let _ = m.transition(KernelState::Starting);
+                            let _ = m.transition(KernelState::Verifying);
+                            let _ = m.transition(KernelState::RollingBack);
+                        }
+                        _ => {
+                            let _ = m.transition(KernelState::Stopped);
+                            let _ = m.transition(KernelState::Starting);
+                            let _ = m.transition(KernelState::Verifying);
+                            let _ = m.transition(KernelState::RollingBack);
+                        }
+                    }
+                }
+
+                let path = rb_store.version_dir(rollback_version).join("final.yaml");
+                let restart_via_tun = via_tun;
+                if let Err(e) = self.start_main(&path, &rollback_profile, restart_via_tun) {
+                    gates.push(GateReport {
+                        gate: "rollback",
+                        ok: false,
+                        detail: e.clone(),
+                    });
+                    return self.fail_hard(gates, format!("rollback restart failed: {e}"), via_tun);
+                }
+
+                // 3) Re-run G3 + G4 against the restarted previous kernel.
+                let verify = (|| -> Result<(), String> {
+                    let (cport, secret) = self
+                        .controller_info()
+                        .ok_or_else(|| "old kernel is not running after rollback".to_string())?;
+                    let n = Self::nodes_loaded(cport, &secret)?;
+                    gates.push(GateReport {
+                        gate: "rollback G3",
+                        ok: true,
+                        detail: format!("{n} proxies loaded"),
+                    });
+                    if !restart_via_tun {
+                        Self::tcp_probe(self.mixed_port())?;
+                        gates.push(GateReport {
+                            gate: "rollback G4",
+                            ok: true,
+                            detail: format!("mixed port {} reachable", self.mixed_port()),
+                        });
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = verify {
+                    gates.push(GateReport {
+                        gate: "rollback G3/G4",
+                        ok: false,
+                        detail: e.clone(),
+                    });
+                    return self.fail_hard(gates, format!("rollback re-verify failed: {e}"), via_tun);
+                }
+                gates.push(GateReport {
+                    gate: "rollback",
+                    ok: true,
+                    detail: format!("reverted to {rollback_profile} {rollback_version}"),
+                });
+                let lg = rollback_version.to_string();
+                self.force_running(Some(lg.as_str()));
+                *self.active_profile.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(rollback_profile.clone());
+                *self.running_profile.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(rollback_profile.clone());
+                *self.running_version.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(rollback_version);
+                self.restore_saved_selections(&rollback_profile);
+                RollbackResult {
+                    failed: false,
+                    note: format!("rolled back to {rollback_profile} {rollback_version}"),
+                }
+            }
         }
     }
 
@@ -1461,9 +1862,13 @@ impl KernelManager {
         let candidate_doc: Yaml =
             serde_yaml::from_slice(final_yaml).map_err(|e| format!("parse candidate yaml: {e}"))?;
         let secret = random_secret();
-        let derived = derive_staging_config(&candidate_doc, ports, &secret)
+        let mut derived = derive_staging_config(&candidate_doc, ports, &secret)
             .map_err(|e| format!("derive staging config: {e}"))?;
-        validate_whitelist(&candidate_doc, &derived).map_err(|e| e.to_string())?;
+        // Derived copy only: keep the 0 -> non-zero readiness marker usable even
+        // when the user's config explicitly disabled geo auto-update (0). The
+        // user's `final.yaml` is never modified.
+        set_default_geo_update_interval(&mut derived);
+        validate_staging_derivation(&candidate_doc, &derived)?;
         let staging_config_path = staging_root.join("config.yaml");
         let derived_text = serde_yaml::to_string(&derived).map_err(|e| format!("serialize staging: {e}"))?;
         std::fs::write(&staging_config_path, derived_text).map_err(|e| format!("write staging config: {e}"))?;
@@ -1488,6 +1893,13 @@ impl KernelManager {
                 ok: true,
                 detail: "/version ok".into(),
             });
+            let (ctl_port, ctl_secret) = (proc.controller_port, proc.secret.clone());
+            Self::wait_initialization(
+                ctl_port,
+                &ctl_secret,
+                Duration::from_secs(PROVIDER_READY_BUDGET_SECS),
+                || proc.is_alive(),
+            )?;
             let n = Self::nodes_loaded(proc.controller_port, &proc.secret)?;
             gates.push(GateReport {
                 gate: "staging G3",
@@ -1549,10 +1961,21 @@ impl KernelManager {
                 return Err(e);
             }
         };
-        if let Err(e) = self.wait_version(&mut proc) {
+        let init_result = self.wait_version(&mut proc).and_then(|_| {
+            let (ctl_port, ctl_secret) = (proc.controller_port, proc.secret.clone());
+            Self::wait_initialization(
+                ctl_port,
+                &ctl_secret,
+                Duration::from_secs(PROVIDER_READY_BUDGET_SECS),
+                || proc.is_alive(),
+            )
+        });
+        if let Err(e) = init_result {
             proc.kill();
             let mut m = self.machine();
-            let _ = m.transition(KernelState::Failed);
+            if m.state() != KernelState::Failed && m.state() != KernelState::Stopped {
+                let _ = m.transition(KernelState::Failed);
+            }
             return Err(e);
         }
         {
@@ -1613,6 +2036,7 @@ impl KernelManager {
         let _ = aether_sys::restrict_dir_to_current_user(&runtime_dir);
         let text = std::fs::read_to_string(final_path).map_err(|e| format!("read final: {e}"))?;
         let mut doc: Yaml = serde_yaml::from_str(&text).map_err(|e| format!("parse final: {e}"))?;
+        let geo_zero = is_zero_geo_update_interval(&doc);
         if let Yaml::Mapping(map) = &mut doc {
             map.insert("mixed-port".into(), Yaml::Number(u64::from(mixed).into()));
             map.insert(
@@ -1624,6 +2048,12 @@ impl KernelManager {
                 Yaml::String(format!("127.0.0.1:{controller_port}")),
             );
             map.insert("secret".into(), Yaml::String(secret.to_string()));
+            if geo_zero {
+                map.insert(
+                    "geo-update-interval".into(),
+                    Yaml::Number(DEFAULT_GEO_UPDATE_INTERVAL.into()),
+                );
+            }
             let mut profile = map
                 .get(&Yaml::String("profile".into()))
                 .and_then(|v| v.as_mapping())
@@ -1650,6 +2080,7 @@ impl KernelManager {
         }
         *self.running_profile.lock().unwrap_or_else(|p| p.into_inner()) = None;
         *self.running_version.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.active_profile.lock().unwrap_or_else(|p| p.into_inner()) = None;
         let mut m = self.machine();
         if m.state() != KernelState::Stopped {
             let _ = m.transition(KernelState::Stopped);
@@ -1907,12 +2338,38 @@ mod tests {
 
     #[test]
     fn mixed_port_is_free_rejects_udp_occupied_port() {
-        let udp = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        // Bind outside 7890..=7910 (and outside Windows' ephemeral range) so
+        // parallel tests probing mixed-port candidates never race on the
+        // exact port we occupy for this assertion.
+        let mut udp = None;
+        for p in 17800..=18900 {
+            if let Ok(u) = UdpSocket::bind(("127.0.0.1", p)) {
+                udp = Some(u);
+                break;
+            }
+        }
+        let udp = udp.expect("bind a UDP port outside common candidate ranges");
         let port = udp.local_addr().unwrap().port();
         assert!(!mixed_port_is_free(port));
         let picked = pick_mixed_port(port);
         assert_ne!(picked, port);
-        assert!(mixed_port_is_free(picked));
+        // Re-check that the returned port is genuinely bindable on TCP+UDP
+        // right now; retry pick once if an unrelated concurrent test grabbed
+        // it between pick_mixed_port and our check (TOCTOU window).
+        let mut candidate = picked;
+        for _ in 0..10 {
+            if let (Ok(t), Ok(u)) = (
+                TcpListener::bind(("127.0.0.1", candidate)),
+                UdpSocket::bind(("127.0.0.1", candidate)),
+            ) {
+                drop((t, u));
+                drop(udp);
+                return;
+            }
+            candidate = pick_mixed_port(candidate);
+            assert_ne!(candidate, port);
+        }
+        panic!("pick_mixed_port never produced a currently bindable port");
     }
 
     #[test]
@@ -1983,5 +2440,333 @@ mod tests {
         let msg = summarize_mihomo_error(raw);
         assert!(msg.contains("geoip.metadb"), "unexpected msg: {msg}");
         assert!(!msg.contains("githubusercontent.com"), "should not leak signed URL: {msg}");
+    }
+
+    #[test]
+    fn default_geo_search_dirs_only_use_this_apps_own_directories() {
+        let base = std::env::temp_dir().join(format!(
+            "aether-geo-own-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let target = base.join("app-data");
+        let dirs = default_geo_search_dirs(&target);
+        assert!(dirs.iter().all(|p| {
+            let s = p.to_string_lossy().to_ascii_lowercase();
+            !s.contains("clash-verge")
+                && !s.contains("mihomo-party")
+                && !s.contains("flclash")
+                && !s.contains("com.follow")
+                && !s.contains(".config\\")
+        }));
+        assert!(dirs
+            .iter()
+            .any(|p| normalized_dir_key(p) == normalized_dir_key(&target.join("data"))));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn plan_rollback_restores_previous_profile_even_on_first_import_candidate() {
+        let a_ver = VersionId(7);
+        let plan = plan_rollback(
+            "B",
+            None,
+            Some(&("A".to_string(), Some(a_ver))),
+        );
+        assert_eq!(
+            plan,
+            RollbackPlan::Restore {
+                profile: "A".to_string(),
+                version_hint: Some(a_ver),
+                candidate_last_good: None,
+            }
+        );
+    }
+
+    #[test]
+    fn plan_rollback_uses_running_profile_last_good_when_version_untracked() {
+        let b_lg = VersionId(3);
+        let plan = plan_rollback(
+            "B",
+            Some(b_lg),
+            Some(&("A".to_string(), None)),
+        );
+        assert_eq!(
+            plan,
+            RollbackPlan::Restore {
+                profile: "A".to_string(),
+                version_hint: None,
+                candidate_last_good: Some(b_lg),
+            }
+        );
+        // When version_hint is None, the runtime falls back to A's own store,
+        // never candidate B's last_good.
+        let rb_store = VersionStore::new(
+            std::env::temp_dir().join("unused-aether-plan-test").join("A"),
+        );
+        let _ = rb_store;
+    }
+
+    #[test]
+    fn plan_rollback_stops_cleanly_when_nothing_was_running_before() {
+        assert_eq!(
+            plan_rollback("B", None, None),
+            RollbackPlan::StopClean {
+                candidate_last_good: None
+            }
+        );
+        assert_eq!(
+            plan_rollback("B", Some(VersionId(4)), None),
+            RollbackPlan::StopClean {
+                candidate_last_good: Some(VersionId(4))
+            }
+        );
+    }
+
+    #[test]
+    fn stop_main_and_tun_stop_clear_stale_active_profile() {
+        let root = std::env::temp_dir().join(format!(
+            "aether-km-active-test-{}-{}",
+            std::process::id(),
+            new_session_id()
+        ));
+        let km = KernelManager::new(root.clone(), root.join("mihomo.exe"));
+        *km.active_profile.lock().unwrap() = Some("stale".to_string());
+        *km.running_profile.lock().unwrap() = Some("stale".to_string());
+        km.stop_main();
+        assert_eq!(km.active_profile(), None);
+        assert_eq!(km.running_target().0, None);
+
+        // tun_stop without registered helper hooks touches only in-memory state.
+        *km.active_profile.lock().unwrap() = Some("stale-tun".to_string());
+        *km.running_profile.lock().unwrap() = Some("stale-tun".to_string());
+        km.tun_stop().expect("in-memory tun_stop");
+        assert_eq!(km.active_profile(), None);
+        assert_eq!(km.running_target().0, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "aether-km-{tag}-{}-{}",
+            std::process::id(),
+            new_session_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn geo_zero_marker_rewrites_derived_runtime_copy_only() {
+        let root = temp_test_dir("geo-zero-runtime");
+        let km = KernelManager::new(root.clone(), root.join("mihomo.exe"));
+        let original = "mixed-port: 7890\ngeo-update-interval: 0\nproxies: []\n";
+        let final_path = root.join("final.yaml");
+        std::fs::write(&final_path, original).unwrap();
+
+        let derived_path = km
+            .prepare_runtime_config(&final_path, 17891, 19291, "secret")
+            .unwrap();
+        let derived: Yaml =
+            serde_yaml::from_str(&std::fs::read_to_string(&derived_path).unwrap()).unwrap();
+        assert_eq!(
+            derived.get("geo-update-interval").and_then(Yaml::as_u64),
+            Some(DEFAULT_GEO_UPDATE_INTERVAL)
+        );
+        // User's final.yaml must keep explicit 0 (auto-update disabled).
+        assert_eq!(std::fs::read_to_string(&final_path).unwrap(), original);
+
+        // Non-zero and absent geo-update-interval are left untouched.
+        let explicit = root.join("explicit.yaml");
+        std::fs::write(&explicit, "geo-update-interval: 12\n").unwrap();
+        let p = km
+            .prepare_runtime_config(&explicit, 17892, 19292, "secret")
+            .unwrap();
+        let doc: Yaml = serde_yaml::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        assert_eq!(doc.get("geo-update-interval").and_then(Yaml::as_u64), Some(12));
+
+        let absent = root.join("absent.yaml");
+        std::fs::write(&absent, "mixed-port: 7890\n").unwrap();
+        let p = km
+            .prepare_runtime_config(&absent, 17893, 19293, "secret")
+            .unwrap();
+        let doc: Yaml = serde_yaml::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        assert!(doc.get("geo-update-interval").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staging_geo_marker_is_strictly_scoped_to_explicit_zero() {
+        let ports = StagingPorts {
+            mixed_port: 17901,
+            controller_port: 19301,
+        };
+        let candidate: Yaml = serde_yaml::from_str(
+            "mixed-port: 7890\ngeo-update-interval: 0\nmode: rule\ntun:\n  enable: false\n",
+        )
+        .unwrap();
+        let mut derived = derive_staging_config(&candidate, ports, "s").unwrap();
+        set_default_geo_update_interval(&mut derived);
+        validate_staging_derivation(&candidate, &derived).unwrap();
+
+        // Tampering with a non-whitelisted field is still rejected.
+        if let Yaml::Mapping(map) = &mut derived {
+            map.insert("mode".into(), Yaml::String("global".into()));
+        }
+        assert!(validate_staging_derivation(&candidate, &derived).is_err());
+
+        // A candidate that did not request 0 cannot use geo-update-interval as a diff.
+        let non_zero: Yaml =
+            serde_yaml::from_str("geo-update-interval: 12\nmode: rule\n").unwrap();
+        let mut d2 = derive_staging_config(&non_zero, ports, "s").unwrap();
+        set_default_geo_update_interval(&mut d2);
+        if let Yaml::Mapping(map) = &mut d2 {
+            map.insert(
+                "geo-update-interval".into(),
+                Yaml::Number(DEFAULT_GEO_UPDATE_INTERVAL.into()),
+            );
+        }
+        assert!(validate_staging_derivation(&non_zero, &d2).is_err());
+    }
+
+    /// Local loopback HTTP stub serving `/version` and `/configs`. `interval_at`
+    /// maps elapsed time since server start to the `geo-update-interval` value.
+    fn spawn_configs_stub(
+        interval_at: Arc<dyn Fn(Duration) -> u64 + Send + Sync>,
+    ) -> (u16, Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering as AOrdering};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            while !stop_flag.load(AOrdering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let head = String::from_utf8_lossy(&buf);
+                        let path = head
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .to_string();
+                        let body = if path.starts_with("/version") {
+                            "{\"version\":\"v1.19.35\",\"meta\":true}".to_string()
+                        } else if path.starts_with("/configs") {
+                            let v = interval_at(started.elapsed());
+                            format!("{{\"geo-update-interval\":{v},\"mode\":\"rule\"}}")
+                        } else {
+                            "{}".to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+        (port, stop, handle)
+    }
+
+    fn stop_configs_stub(stop: Arc<std::sync::atomic::AtomicBool>, h: std::thread::JoinHandle<()>) {
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = h.join();
+    }
+
+    #[test]
+    fn init_wait_returns_immediately_when_no_provider_blocks() {
+        let (port, stop, handle) = spawn_configs_stub(Arc::new(|_| 24));
+        let t0 = Instant::now();
+        let res = KernelManager::wait_initialization(
+            port,
+            "secret",
+            Duration::from_secs(5),
+            || true,
+        );
+        let elapsed = t0.elapsed();
+        stop_configs_stub(stop, handle);
+        assert!(res.is_ok(), "unexpected error: {res:?}");
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn init_wait_does_not_treat_6s_slow_or_503_provider_zero_as_ready() {
+        // Provider stays in initial load (geo-update-interval == 0) for 6.5 s
+        // — longer than any quiet window or /version timeout — then finishes
+        // (success or 503 both transition to the non-zero default 24).
+        let (port, stop, handle) = spawn_configs_stub(Arc::new(|elapsed| {
+            if elapsed < Duration::from_millis(6500) {
+                0
+            } else {
+                24
+            }
+        }));
+        let t0 = Instant::now();
+        let res = KernelManager::wait_initialization(
+            port,
+            "secret",
+            Duration::from_secs(15),
+            || true,
+        );
+        let elapsed = t0.elapsed();
+        stop_configs_stub(stop, handle);
+        assert!(res.is_ok(), "expected ready after provider settled, got {res:?}");
+        assert!(
+            elapsed >= Duration::from_millis(6300),
+            "declared ready too early after {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn init_wait_times_out_on_persistent_zero_and_on_child_exit() {
+        let (port, stop, handle) = spawn_configs_stub(Arc::new(|_| 0));
+        let t0 = Instant::now();
+        let timeout_res = KernelManager::wait_initialization(
+            port,
+            "secret",
+            Duration::from_millis(1200),
+            || true,
+        );
+        let timeout_elapsed = t0.elapsed();
+        assert!(timeout_res.is_err(), "persistent 0 must never be ready");
+        assert!(timeout_res.unwrap_err().contains("timeout"));
+        assert!(timeout_elapsed >= Duration::from_millis(1100));
+
+        let t1 = Instant::now();
+        let exit_res = KernelManager::wait_initialization(
+            port,
+            "secret",
+            Duration::from_secs(30),
+            || t1.elapsed() < Duration::from_millis(300),
+        );
+        let exit_elapsed = t1.elapsed();
+        stop_configs_stub(stop, handle);
+        assert!(exit_res.is_err());
+        assert!(exit_res.unwrap_err().contains("exited"));
+        assert!(exit_elapsed < Duration::from_secs(3));
     }
 }

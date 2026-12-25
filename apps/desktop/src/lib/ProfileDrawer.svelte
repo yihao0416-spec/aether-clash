@@ -6,12 +6,12 @@
   import * as api from './ipc';
   import { partitionProfiles } from './ipc';
   import { store } from './store.svelte';
+  import { isKernelTransitioning, isProfileServing, isProxyEngaged, kernelStatusText, pickDisplayProfile } from './profile-lifecycle';
   import {
     formatBytes,
     formatAgo,
     formatUnixTime,
     daysUntil,
-    slugifyId,
     quotaPercent,
     quotaBarWidth,
     formatQuotaPercent,
@@ -45,7 +45,22 @@
   let partitioned = $derived(partitionProfiles(store.profiles));
   let myProfiles = $derived(partitioned.mine);
   let discoveredProfiles = $derived(partitioned.discovered);
-  let active = $derived(myProfiles.find((p) => p.meta.active) ?? myProfiles[0] ?? null);
+  let active = $derived(pickDisplayProfile(myProfiles));
+  let activeServing = $derived(active ? isProfileServing(active, store.status) : false);
+  let proxyEngaged = $derived(isProxyEngaged(store.status));
+  let activeSubtitle = $derived(
+    !active
+      ? ''
+      : activeServing
+        ? proxyEngaged
+          ? '当前机场信息 · 代理运行中'
+          : '当前机场信息 · 内核运行中（直连）'
+        : active.meta.active
+          ? isKernelTransitioning(store.status)
+            ? `当前选中的订阅 · ${kernelStatusText(store.status)}`
+            : '当前选中的订阅 · 内核未运行'
+          : '订阅预览（尚未启用）',
+  );
   let activeQuota = $derived(quotaOf(active?.meta.userinfo ?? null));
   let catalogStats = $derived.by(() => {
     let groups = 0;
@@ -101,33 +116,10 @@
     if (busyId || !!store.busy) return;
     busyId = id;
     try {
-      await api.adoptLocalProfile(id);
-      store.notify('ok', `已将「${name}」同步到我的订阅`);
-      await store.refreshProfiles();
-    } catch (e) {
-      store.notify('err', `同步失败：${e instanceof Error ? e.message : String(e)}`);
+      await store.profileActions.adoptById(id, name);
     } finally {
       busyId = null;
     }
-  }
-
-  function reportResult(r: Awaited<ReturnType<typeof api.refreshProfile>>, okText: string, failText: string): void {
-    store.lastReport = r;
-    if (r.outcome.ok) store.notify('ok', okText);
-    else store.notify('err', `${failText}：${r.error ?? '未知错误'}`);
-  }
-
-  async function reloadProfile(id: string): Promise<Awaited<ReturnType<typeof api.refreshProfile>> | null> {
-    const p = store.profiles.find((x) => x.meta.id === id);
-    if (p?.local_source) {
-      const sync = await api.syncLocalFile(id);
-      if (sync.error) {
-        store.notify('err', `读取本地文件失败：${sync.error}`);
-        return null;
-      }
-      return await api.reapplyProfile(id);
-    }
-    return await api.refreshProfile(id);
   }
 
   async function refreshActive(): Promise<void> {
@@ -135,59 +127,38 @@
     refreshingActive = true;
     const minSpin = new Promise((resolve) => setTimeout(resolve, 580));
     try {
-      const r = await store.runExclusive('刷新订阅', () => reloadProfile(active!.meta.id));
-      await minSpin;
-      if (r) {
-        reportResult(r, '订阅已刷新', '刷新失败');
-        await store.refreshProfiles();
-        await store.refreshStatus();
-      }
+      await Promise.all([store.profileActions.refreshProfileContent(active.meta.id), minSpin]);
     } finally {
       refreshingActive = false;
     }
   }
 
   async function activate(id: string): Promise<void> {
-    if (busyId || !!store.busy) return;
-    const target = myProfiles.find((p) => p.meta.id === id);
-    if (target?.meta.active) return;
+    if (busyId || !!store.busy || store.backendSwitching) return;
     busyId = id;
     try {
-      const r = await store.runExclusive('切换订阅', () => api.switchProfile(id));
-      if (r) {
-        reportResult(r, '已切换并应用订阅', '切换失败');
-        await store.refreshProfiles();
-        await store.refreshStatus();
-      }
+      await store.profileActions.switchProfileById(id);
     } finally {
       busyId = null;
     }
   }
 
   async function importUrl(): Promise<void> {
+    if (submitting || !!store.busy) return;
     const name = urlName.trim();
     const url = urlValue.trim();
     if (!url) {
       store.notify('err', '请输入订阅链接');
       return;
     }
-    if (submitting) return;
     submitting = true;
     try {
-      const id = slugifyId(name || 'sub');
-      await api.saveProfile(id, name, url, null);
-      const r = await store.runExclusive('订阅导入', () => api.refreshProfile(id));
-      if (!r) return;
-      reportResult(r, '订阅导入成功', '订阅导入失败');
-      if (r.outcome.ok) {
+      const ok = await store.profileActions.importUrlProfile({ name, url, userAgent: '' });
+      if (ok) {
         urlName = '';
         urlValue = '';
         importOpen = false;
       }
-      await store.refreshProfiles();
-      await store.refreshStatus();
-    } catch (e) {
-      store.notify('err', `订阅导入失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       submitting = false;
     }
@@ -202,7 +173,7 @@
 </script>
 
 {#if view === 'info'}
-  <Drawer title={active?.meta.name ?? '机场信息'} subtitle={active ? '当前机场信息' : ''} {onclose}>
+  <Drawer title={active?.meta.name ?? '机场信息'} subtitle={activeSubtitle} {onclose}>
     {#snippet actions()}
       <button
         type="button"
@@ -239,7 +210,15 @@
       {@const remainBytes = activeQuota && activeQuota.total > 0 ? Math.max(0, activeQuota.total - activeQuota.used) : 0}
       <section class="info-hero">
         <div class="info-tags">
-          <span class="badge soft-ok"><span class="dot ok"></span>当前生效</span>
+          {#if activeServing && proxyEngaged}
+            <span class="badge soft-ok"><span class="dot ok"></span>代理运行中</span>
+          {:else if activeServing}
+            <span class="badge soft-warn"><span class="dot warn"></span>内核直连运行 · 未开代理</span>
+          {:else if active.meta.active}
+            <span class="badge soft-warn">当前配置 · {isKernelTransitioning(store.status) ? kernelStatusText(store.status) : '内核未运行'}</span>
+          {:else}
+            <span class="badge">配置预览（未启用）</span>
+          {/if}
           <span class="badge">{active.meta.url ? '远程订阅' : active.local_source ? '本机同步' : '本地配置'}</span>
           {#if expDate}
             <span class="exp-pill num" class:expired={activeQuota?.days === 0}>{expDate}</span>
@@ -439,7 +418,7 @@
           }}
         />
         <div class="row">
-          <span class="muted small">拉取校验后立即生效</span>
+          <span class="muted small">拉取校验后应用（直连模式需开启系统代理）</span>
           <span class="spacer"></span>
           {#if importOpen && myProfiles.length}
             <button type="button" class="ghost sm" onclick={() => (importOpen = false)}>取消</button>
@@ -447,10 +426,10 @@
           <button
             type="button"
             class="pill-primary sm-pill"
-            disabled={submitting || !urlValue.trim()}
+            disabled={submitting || !!store.busy || !urlValue.trim()}
             onclick={() => void importUrl()}
           >
-            <Icon name="download" size={13} />{submitting ? '导入中…' : '导入并生效'}
+            <Icon name="download" size={13} />{submitting ? '导入中…' : '导入并应用'}
           </button>
         </div>
       </section>
@@ -502,10 +481,12 @@
                 <span class="sw-check spinning" aria-hidden="true">
                   <Icon name="refresh" size={13} class="spin" />
                 </span>
-              {:else if p.meta.active}
+              {:else if isProfileServing(p, store.status)}
                 <span class="sw-check" aria-hidden="true">
                   <Icon name="check" size={13} stroke={2.4} class="pop-once" />
                 </span>
+              {:else if p.meta.active}
+                <span class="badge tiny">未运行</span>
               {/if}
             </div>
           </button>

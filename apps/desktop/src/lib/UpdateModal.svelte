@@ -49,7 +49,7 @@
 
   function close(): void {
     if (isApplying) return;
-    store.updateModalOpen = false;
+    store.closeAppUpdateModal();
   }
 
   function onKeydown(e: KeyboardEvent): void {

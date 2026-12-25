@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "notes": [
+    "Release bundle supply-chain pins. Every bundled binary and Geo database must match these digests.",
+    "core.asset and core.archive_sha256 must also match cores.lock.json (verified at build time).",
+    "geo files are fetched from commit-pinned https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/<commit>/<source> URLs (never a moving branch or latest tag).",
+    "Update these pins only after verifying a new upstream release/commit and updating THIRD-PARTY-NOTICES.md.",
+    "MaxMind GeoLite EULA (applies to ASN.mmdb and GeoLite2 data in Country/GeoIP files) requires replacing old GeoLite versions within 30 days of a new upstream release; refresh the geo commit + sha256 pins and THIRD-PARTY-NOTICES.md regularly and before each public release."
+  ],
+  "core": {
+    "platform": "windows-x86_64",
+    "binary": "mihomo.exe",
+    "asset": "mihomo-windows-amd64-compatible-v1.19.35.zip",
+    "archive_sha256": "ef7dd4dfd66a3c0f89325b6a69a946ca0962f5419c2e35df70d64647cde5dc6a",
+    "binary_sha256": "c9fd94ddd922bbf0151d046f3b3db4f4be02da9f8bfc32cf288acde0cd507f27",
+    "binary_size": 61241856
+  },
+  "geo": {
+    "repository": "MetaCubeX/meta-rules-dat",
+    "branch": "release",
+    "commit": "0e965f09d1cf93ef249de5ac9e5ddc0668388409",
+    "files": [
+      {
+        "name": "geoip.metadb",
+        "source": "geoip.metadb",
+        "size": 8595934,
+        "sha256": "dcb23b25de6160f033c0cab357e9d611fca1fd635a174e5466e84463a0d536a1"
+      },
+      {
+        "name": "geoip.dat",
+        "source": "geoip.dat",
+        "size": 16857557,
+        "sha256": "ee2eef2e340ee28729eb2a81929e20fc4662a98151f893f1a04bf4b275606ffc"
+      },
+      {
+        "name": "geosite.dat",
+        "source": "geosite.dat",
+        "size": 4395398,
+        "sha256": "d2102ff074f10e8ebdd5d53e34af7c75a72cb1226ae041427e129c43f49eae67"
+      },
+      {
+        "name": "Country.mmdb",
+        "source": "country.mmdb",
+        "size": 7663924,
+        "sha256": "fded1433834a974a398e7c8f2841246df152badbbb69264e4c14b24b98a63a66"
+      },
+      {
+        "name": "ASN.mmdb",
+        "source": "GeoLite2-ASN.mmdb",
+        "size": 9094343,
+        "sha256": "397f7c0549849a70463779c0710aa17c098ab705d98d0231f97e4cf4127a88c8"
+      }
+    ]
+  }
+}

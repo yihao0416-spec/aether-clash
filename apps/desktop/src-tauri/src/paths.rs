@@ -87,17 +87,29 @@ pub fn version_dir_name(tag: &str) -> String {
     }
 }
 
+/// Marker file written inside `<data_root>/cores/<version>/` when an installed
+/// kernel failed to start / take over and must never be selected again.
+pub const KERNEL_QUARANTINE_MARKER: &str = ".aether-quarantined";
+
+/// Whether a `<data_root>/cores/<version>` directory has been quarantined after
+/// a failed kernel update. Shared convention with `aether-service`'s scanner.
+pub fn is_quarantined_kernel_dir(dir: &std::path::Path) -> bool {
+    dir.join(KERNEL_QUARANTINE_MARKER).exists()
+}
+
 /// Highest-version `mihomo.exe` under `<data_root>/cores/<ver>/`.
 ///
 /// Versions are compared numerically ([`semver_cmp`]), not lexicographically:
 /// with a plain string sort `v1.19.9` would beat `v1.19.35` and the app would
-/// keep launching the older kernel after an update.
+/// keep launching the older kernel after an update. Directories carrying
+/// [`KERNEL_QUARANTINE_MARKER`] are skipped so a failed update is not re-selected
+/// on the next launch.
 pub fn find_kernel(data_root: &std::path::Path) -> Option<PathBuf> {
     let cores = data_root.join("cores");
     let mut dirs: Vec<(String, PathBuf)> = std::fs::read_dir(&cores)
         .ok()?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
+        .filter(|p| p.is_dir() && !is_quarantined_kernel_dir(p))
         .filter_map(|p| {
             let name = p.file_name()?.to_string_lossy().into_owned();
             Some((name, p))
@@ -113,8 +125,13 @@ pub fn find_kernel(data_root: &std::path::Path) -> Option<PathBuf> {
 /// Version tag of the kernel binary at `exe` (its parent directory name), or
 /// `None` when the path does not follow the `cores/<version>/` layout.
 pub fn version_of_kernel_path(exe: &std::path::Path) -> Option<String> {
-    let dir = exe.parent()?.file_name()?.to_string_lossy().into_owned();
-    if parse_version(&dir).is_some() {
+    let parent = exe.parent()?;
+    let dir = parent.file_name()?.to_string_lossy().into_owned();
+    let under_cores = parent
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("cores"));
+    if under_cores && parse_version(&dir).is_some() {
         Some(dir)
     } else {
         None
@@ -176,5 +193,48 @@ mod tests {
         assert_eq!(version_of_kernel_path(p).as_deref(), Some("v1.19.35"));
         let q = std::path::Path::new("/data/cores/mihomo.exe");
         assert_eq!(version_of_kernel_path(q), None);
+    }
+
+    #[test]
+    fn version_of_kernel_path_requires_cores_layout() {
+        assert_eq!(
+            version_of_kernel_path(std::path::Path::new("/tmp/stage/v1.19.35/mihomo.exe")),
+            None
+        );
+        assert_eq!(
+            version_of_kernel_path(std::path::Path::new("/data/CORES/v1.19.35/mihomo.exe"))
+                .as_deref(),
+            Some("v1.19.35")
+        );
+    }
+
+    #[test]
+    fn find_kernel_skips_quarantined_versions() {
+        let root = std::env::temp_dir().join(format!(
+            "aether-paths-quarantine-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let old = root.join("cores").join("v1.19.35");
+        let bad = root.join("cores").join("v1.19.36");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(old.join("mihomo.exe"), b"old").unwrap();
+        std::fs::write(bad.join("mihomo.exe"), b"bad").unwrap();
+
+        assert_eq!(find_kernel(&root), Some(bad.join("mihomo.exe")));
+        assert!(!is_quarantined_kernel_dir(&bad));
+
+        std::fs::write(bad.join(KERNEL_QUARANTINE_MARKER), b"failed to start").unwrap();
+        assert!(is_quarantined_kernel_dir(&bad));
+        assert_eq!(find_kernel(&root), Some(old.join("mihomo.exe")));
+
+        std::fs::remove_file(bad.join(KERNEL_QUARANTINE_MARKER)).unwrap();
+        assert_eq!(find_kernel(&root), Some(bad.join("mihomo.exe")));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

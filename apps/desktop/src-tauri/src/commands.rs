@@ -4,8 +4,8 @@
 //! wrapped in `tauri::async_runtime::spawn_blocking`, so they never stall the
 //! WebView2 / Win32 UI thread or cause `(未响应)` windows.
 
-use aether_core::profile::manager::ProfileMeta;
 use aether_core::profile::local_import::LocalSourceLink;
+use aether_core::profile::manager::ProfileMeta;
 use aether_core::redact;
 use aether_core::state::CoreStatus;
 #[cfg(windows)]
@@ -20,6 +20,19 @@ use crate::AppState;
 /// and floating ball) refreshes immediately after any mutation.
 pub(crate) fn notify_state_changed(app: &tauri::AppHandle) {
     let _ = app.emit("aether://state-changed", ());
+}
+
+/// Acquire `mode_op` for an operation that mutates running configuration or
+/// kernel processes, refusing to start new work once shutdown has begun.
+fn begin_runtime_op(state: &AppState) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+    if state.is_shutting_down() {
+        return Err("应用正在退出，请稍候".to_string());
+    }
+    let guard = state.begin_mode_op();
+    if state.is_shutting_down() {
+        return Err("应用正在退出，请稍候".to_string());
+    }
+    Ok(guard)
 }
 
 #[derive(Serialize)]
@@ -216,8 +229,8 @@ pub async fn save_profile(
 pub async fn remove_profile(app: tauri::AppHandle, id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let _op = state.begin_mode_op();
-        let was_active = state
+        let _op = begin_runtime_op(&state)?;
+        let meta_active = state
             .workflow
             .profiles
             .get(&id)
@@ -225,14 +238,26 @@ pub async fn remove_profile(app: tauri::AppHandle, id: String) -> Result<(), Str
             .flatten()
             .map(|p| p.active)
             .unwrap_or(false);
+        let km = &state.workflow.kernel;
+        let kernel_running_before = km.active_kernel() != crate::kernel::ActiveKernel::None;
+        let (running_profile_before, _) = km.running_target();
+        let km_active_profile_before = km.active_profile();
+        let stop_for_removed = should_stop_for_removed_profile(
+            &id,
+            kernel_running_before,
+            running_profile_before.as_deref(),
+            km_active_profile_before.as_deref(),
+            meta_active,
+        );
         let result = state.workflow.remove_profile(&id);
-        if was_active {
-            // The active profile is gone: the kernel must not keep serving a
-            // deleted profile with the system proxy still pointing at it. The
-            // lock is already held, so the locked cleanup is used directly
-            // (re-entering the lock here would deadlock).
+        if result.is_ok() && stop_for_removed {
+            // The profile that was serving traffic is gone: stop the kernel and
+            // converge the system proxy to Direct. Never stop a *different*
+            // profile that kept running while a stale active-flagged profile
+            // was deleted. The mode_op lock is already held, so the locked
+            // cleanup is used directly (re-entering would deadlock).
             if let Err(e) =
-                crate::modes::stop_kernel_and_converge_locked(&state, "active profile removed")
+                crate::modes::stop_kernel_and_converge_locked(&state, "running profile removed")
             {
                 eprintln!("remove_profile cleanup: {e}");
                 return Err(format!("订阅已删除，但停止内核 / 还原系统代理失败：{e}"));
@@ -248,18 +273,43 @@ pub async fn remove_profile(app: tauri::AppHandle, id: String) -> Result<(), Str
     .map_err(|e| format!("删除订阅任务失败：{e}"))?
 }
 
+/// Pure decision: after removing `removed_id`, does the caller need to stop
+/// the kernel and converge the system proxy?
+///
+/// `meta.active` alone is NOT sufficient: another profile may actually be
+/// serving traffic while a stale metadata entry still has `active = true`.
+fn should_stop_for_removed_profile(
+    removed_id: &str,
+    kernel_running_before: bool,
+    running_profile_before: Option<&str>,
+    km_active_profile_before: Option<&str>,
+    meta_active: bool,
+) -> bool {
+    if !kernel_running_before {
+        // Kernel already stopped (possibly by workflow.remove_profile itself
+        // or before we were called): only converge proxy state when this was
+        // the active profile or a kernel is somehow still running.
+        return meta_active;
+    }
+    match running_profile_before.or(km_active_profile_before) {
+        Some(rp) => rp == removed_id,
+        None => meta_active,
+    }
+}
+
 #[tauri::command]
 pub async fn switch_profile(app: tauri::AppHandle, id: String) -> Result<UpdateReport, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || -> Result<UpdateReport, String> {
         let state = app.state::<AppState>();
+        let _op = begin_runtime_op(&state)?;
         let report = state.workflow.switch_profile(&id);
-        attach_obs_after(&state, &report);
+        attach_obs_after_locked(&state, &report);
         crate::request_tray_sync(&app);
         notify_state_changed(&app);
-        report
+        Ok(report)
     })
     .await
-    .map_err(|e| format!("后台任务失败：{e}"))
+    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 #[tauri::command]
@@ -269,38 +319,37 @@ pub async fn import_pasted(
     name: String,
     content: String,
 ) -> Result<UpdateReport, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || -> Result<UpdateReport, String> {
         let state = app.state::<AppState>();
+        let _op = begin_runtime_op(&state)?;
         let report = state.workflow.import_pasted(&id, &name, &content, None);
-        attach_obs_after(&state, &report);
+        attach_obs_after_locked(&state, &report);
         crate::request_tray_sync(&app);
         notify_state_changed(&app);
-        report
+        Ok(report)
     })
     .await
-    .map_err(|e| format!("后台任务失败：{e}"))
+    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 #[tauri::command]
 pub async fn refresh_profile(app: tauri::AppHandle, id: String) -> Result<UpdateReport, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || -> Result<UpdateReport, String> {
         let state = app.state::<AppState>();
         let getter = subscription_getter(&state);
+        let _op = begin_runtime_op(&state)?;
         let report = state.workflow.refresh_profile(&id, &getter, None);
-        attach_obs_after(&state, &report);
+        attach_obs_after_locked(&state, &report);
         crate::request_tray_sync(&app);
         notify_state_changed(&app);
-        report
+        Ok(report)
     })
     .await
-    .map_err(|e| format!("后台任务失败：{e}"))
+    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 #[tauri::command]
-pub async fn refresh_profile_metadata(
-    app: tauri::AppHandle,
-    id: String,
-) -> Result<bool, String> {
+pub async fn refresh_profile_metadata(app: tauri::AppHandle, id: String) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let getter = subscription_getter(&state);
@@ -347,36 +396,75 @@ pub async fn adopt_local_profile(app: tauri::AppHandle, id: String) -> Result<()
     .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
-/// After an apply attempt: on success (re)attach the traffic/log collectors; on
-/// a **failed rollback** run the unified cleanup (restore system proxy,
-/// converge mode to Direct) so the user is not left offline.
+/// After an apply attempt: on success — or after a successful rollback that
+/// left a kernel serving — (re)attach the traffic/log collectors; on a **failed
+/// rollback** run the unified cleanup (restore system proxy, converge mode to
+/// Direct) so the user is not left offline.
 ///
-/// The cleanup is the "unless busy" variant: these commands run on the WebView's
-/// main thread and must never sit behind a pending UAC prompt.
-fn attach_obs_after(state: &AppState, report: &UpdateReport) {
-    if report.outcome.ok {
-        if let Some((port, secret)) = state.workflow.kernel.controller_info() {
-            state
-                .collectors
-                .attach(port, secret, std::sync::Arc::clone(&state.obs));
-        }
-        return;
-    }
-    if report.outcome.rollback_failed {
-        match crate::modes::stop_kernel_and_converge_unless_busy(
-            state,
-            "rollback failed",
-            std::time::Duration::from_millis(200),
-        ) {
-            Ok(note) => eprintln!("apply failed and rollback failed: {note}"),
-            Err(e) => eprintln!("apply failed, rollback failed, and cleanup failed: {e}"),
+/// Caller MUST already hold `mode_op` (the WebView commands above and the tray
+/// / launch paths in `lib.rs` all run on worker threads holding `mode_op`).
+/// Uses `stop_kernel_and_converge_locked` so a failed rollback never
+/// self-deadlocks on a non-reentrant mutex nor skips cleanup with a 200 ms
+/// "busy" bail-out (which used to leave the system proxy pointing at a dead
+/// kernel).
+pub(crate) fn attach_obs_after_locked(state: &AppState, report: &UpdateReport) {
+    match collector_action_after_apply(
+        report.outcome.ok,
+        report.outcome.rollback_failed,
+        state.workflow.kernel.active_kernel() != crate::kernel::ActiveKernel::None,
+    ) {
+        CollectorAction::Attach => attach_collectors(state),
+        CollectorAction::Stop => state.collectors.stop(),
+        CollectorAction::ConvergeAndStop => {
+            match crate::modes::stop_kernel_and_converge_locked(state, "rollback failed") {
+                Ok(note) => eprintln!("apply failed and rollback failed: {note}"),
+                Err(e) => eprintln!("apply failed, rollback failed, and cleanup failed: {e}"),
+            }
+            state.collectors.stop();
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CollectorAction {
+    Attach,
+    Stop,
+    ConvergeAndStop,
+}
+
+/// Decide what happens to observability collectors after an apply attempt.
+///
+/// A *successful* rollback restarts the previous kernel on a fresh controller
+/// port/secret, so collectors must re-attach to the live controller (or stay
+/// stopped when rollback left no kernel running).
+fn collector_action_after_apply(
+    outcome_ok: bool,
+    rollback_failed: bool,
+    kernel_running: bool,
+) -> CollectorAction {
+    if outcome_ok {
+        return CollectorAction::Attach;
+    }
+    if rollback_failed {
+        return CollectorAction::ConvergeAndStop;
+    }
+    if kernel_running {
+        CollectorAction::Attach
+    } else {
+        CollectorAction::Stop
+    }
+}
+
 #[tauri::command]
-pub fn read_override(state: tauri::State<'_, AppState>, id: String) -> Result<Option<String>, String> {
-    state.workflow.profiles.read_override(&id).map_err(|e| e.to_string())
+pub fn read_override(
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<Option<String>, String> {
+    state
+        .workflow
+        .profiles
+        .read_override(&id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -385,30 +473,32 @@ pub async fn save_override(
     id: String,
     text: Option<String>,
 ) -> Result<UpdateReport, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || -> Result<UpdateReport, String> {
         let state = app.state::<AppState>();
+        let _op = begin_runtime_op(&state)?;
         let report = state.workflow.save_override(&id, text.as_deref());
-        attach_obs_after(&state, &report);
+        attach_obs_after_locked(&state, &report);
         crate::request_tray_sync(&app);
         notify_state_changed(&app);
-        report
+        Ok(report)
     })
     .await
-    .map_err(|e| format!("后台任务失败：{e}"))
+    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 #[tauri::command]
 pub async fn reapply_profile(app: tauri::AppHandle, id: String) -> Result<UpdateReport, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || -> Result<UpdateReport, String> {
         let state = app.state::<AppState>();
+        let _op = begin_runtime_op(&state)?;
         let report = state.workflow.reapply_override(&id);
-        attach_obs_after(&state, &report);
+        attach_obs_after_locked(&state, &report);
         crate::request_tray_sync(&app);
         notify_state_changed(&app);
-        report
+        Ok(report)
     })
     .await
-    .map_err(|e| format!("后台任务失败：{e}"))
+    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 // ---------------------------------------------------------------------------
@@ -417,16 +507,17 @@ pub async fn reapply_profile(app: tauri::AppHandle, id: String) -> Result<Update
 
 #[tauri::command]
 pub async fn kernel_start(app: tauri::AppHandle, id: String) -> Result<UpdateReport, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || -> Result<UpdateReport, String> {
         let state = app.state::<AppState>();
+        let _op = begin_runtime_op(&state)?;
         let report = state.workflow.reapply_override(&id);
-        attach_obs_after(&state, &report);
+        attach_obs_after_locked(&state, &report);
         crate::request_tray_sync(&app);
         notify_state_changed(&app);
-        report
+        Ok(report)
     })
     .await
-    .map_err(|e| format!("后台任务失败：{e}"))
+    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 #[tauri::command]
@@ -448,7 +539,10 @@ pub async fn list_proxies(
 }
 
 #[tauri::command]
-pub async fn preview_proxies(app: tauri::AppHandle, id: String) -> Result<crate::proxy_preview::ProxyPreview, String> {
+pub async fn preview_proxies(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<crate::proxy_preview::ProxyPreview, String> {
     tauri::async_runtime::spawn_blocking(move || {
         crate::proxy_preview::load(&app.state::<AppState>().workflow, &id)
     })
@@ -534,13 +628,19 @@ pub async fn system_connections() -> Result<Vec<aether_sys::SystemConnection>, S
 
 /// Recent traffic samples from the background `/traffic` collector.
 #[tauri::command]
-pub fn traffic_recent(state: tauri::State<'_, AppState>, limit: Option<usize>) -> Vec<crate::obs::TrafficPoint> {
+pub fn traffic_recent(
+    state: tauri::State<'_, AppState>,
+    limit: Option<usize>,
+) -> Vec<crate::obs::TrafficPoint> {
     crate::obs::traffic_snapshot(&state.obs, limit.unwrap_or(60))
 }
 
 /// Recent kernel log lines from the background `/logs` collector.
 #[tauri::command]
-pub fn logs_recent(state: tauri::State<'_, AppState>, limit: Option<usize>) -> Vec<crate::obs::LogLine> {
+pub fn logs_recent(
+    state: tauri::State<'_, AppState>,
+    limit: Option<usize>,
+) -> Vec<crate::obs::LogLine> {
     crate::obs::logs_snapshot(&state.obs, limit.unwrap_or(100))
 }
 
@@ -575,13 +675,148 @@ pub async fn kernel_health_check(app: tauri::AppHandle) -> Result<Option<String>
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         if crate::modes::kernel_health_problem(&state) {
-            Some("内核似乎已异常退出，正在自动恢复系统代理…".to_string())
-        } else {
-            None
+            return Some("内核似乎已异常退出，正在自动恢复系统代理…".to_string());
         }
+        uninitialized_rule_provider_warning(state.inner())
     })
     .await
     .map_err(|e| format!("后台任务失败：{e}"))
+}
+
+/// Short per-request budget for the read-only rule-provider probe so a slow
+/// controller never stalls the UI's health polling.
+const RULE_PROVIDER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// Runtime gate for the read-only uninitialized HTTP rule-provider check.
+///
+/// Read-only: never restarts the kernel, never changes network/proxy mode, and
+/// holds `mode_op` only non-blockingly so an in-flight mode/profile transition
+/// is never raced (and never waited on).
+fn uninitialized_rule_provider_warning(state: &AppState) -> Option<String> {
+    if !rule_provider_gate_ready(state) {
+        return None;
+    }
+    let _op = state.try_begin_mode_op(std::time::Duration::ZERO)?;
+    if !rule_provider_gate_ready(state) {
+        return None;
+    }
+    let (port, secret) = state.workflow.kernel.controller_info()?;
+    let client =
+        aether_core::controller::ControllerClient::new(port, secret, RULE_PROVIDER_PROBE_TIMEOUT)
+            .ok()?;
+    probe_rule_provider_warning(&client)
+}
+
+fn rule_provider_gate_ready(state: &AppState) -> bool {
+    let kernel_state = state.kernel_machine().state();
+    let mode_pending = state.mode_machine().pending().is_some();
+    // `kernel_health_check` already ran `kernel_health_problem` (including its
+    // TUN controller probe) immediately before calling us, so here we only
+    // re-check cheap local lifecycle flags under `mode_op`.
+    rule_provider_probe_allowed(
+        state.is_shutting_down(),
+        state.workflow.kernel.in_transition(),
+        crate::modes::mode_switch_active(state),
+        mode_pending,
+        kernel_state,
+    )
+}
+
+fn rule_provider_probe_allowed(
+    shutting_down: bool,
+    in_transition: bool,
+    mode_switch_active: bool,
+    mode_pending: bool,
+    kernel_state: aether_core::state::KernelState,
+) -> bool {
+    !shutting_down
+        && !in_transition
+        && !mode_switch_active
+        && !mode_pending
+        && kernel_state == aether_core::state::KernelState::Running
+}
+
+fn probe_rule_provider_warning(
+    client: &aether_core::controller::ControllerClient,
+) -> Option<String> {
+    let cfg = client.get_configs().ok()?;
+    if !is_rule_mode_config(&cfg) {
+        return None;
+    }
+    // Query `/providers/rules` only in rule mode so non-rule mode and an
+    // incompatible `/configs` never pay for the extra request.
+    let providers = client.rule_providers().ok()?;
+    uninitialized_rule_provider_message(&providers.providers)
+}
+
+fn is_rule_mode_config(cfg: &serde_json::Value) -> bool {
+    cfg.get("mode")
+        .and_then(serde_json::Value::as_str)
+        .map(|m| m.trim().eq_ignore_ascii_case("rule"))
+        .unwrap_or(false)
+}
+
+/// Count only HTTP rule providers that have never loaded their remote rules.
+///
+/// mihomo v1.19.35 serializes `updatedAt` as Go's zero time
+/// (`0001-01-01T00:00:00Z`) until a fetch (or cache read) succeeds. A legitimately
+/// loaded empty rule set has `ruleCount == 0` with a non-zero `updatedAt`.
+/// File/Inline providers and entries with rules already in memory are skipped.
+fn count_uninitialized_http_rule_providers(
+    providers: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> usize {
+    providers
+        .values()
+        .filter(|entry| is_uninitialized_http_rule_provider(entry))
+        .count()
+}
+
+fn is_uninitialized_http_rule_provider(entry: &serde_json::Value) -> bool {
+    let Some(obj) = entry.as_object() else {
+        return false;
+    };
+    let is_http = match obj.get("vehicleType").and_then(serde_json::Value::as_str) {
+        Some(v) => v.trim().eq_ignore_ascii_case("http"),
+        None => obj
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .map(|t| t.trim().eq_ignore_ascii_case("http"))
+            .unwrap_or(false),
+    };
+    if !is_http {
+        return false;
+    }
+    match obj.get("ruleCount") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(v) => match v.as_i64() {
+            Some(0) => {}
+            // Positive ruleCount (loaded or fallback payload) or malformed field:
+            // never guess.
+            _ => return false,
+        },
+    }
+    match obj.get("updatedAt") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::String(s)) => {
+            let t = s.trim();
+            t.is_empty() || t.starts_with("0001-")
+        }
+        Some(_) => false,
+    }
+}
+
+fn uninitialized_rule_provider_message(
+    providers: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Option<String> {
+    let count = count_uninitialized_http_rule_providers(providers);
+    if count == 0 {
+        return None;
+    }
+    // Privacy: deliberately contains only the count — never provider names,
+    // source URLs, or raw controller errors.
+    Some(format!(
+        "有 {count} 个在线规则集未加载，部分流量可能直连或走错节点。请检查网络，恢复连接后在仪表盘点击电源键“停止内核”再“启动内核”（或退出应用后重新启动）以重新加载规则。"
+    ))
 }
 
 #[tauri::command]
@@ -604,7 +839,7 @@ pub async fn patch_mode(app: tauri::AppHandle, mode: String) -> Result<(), Strin
     }
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let _op = state.begin_mode_op();
+        let _op = begin_runtime_op(&state)?;
         let res = state.workflow.kernel.patch_mode(&mode);
         if res.is_ok() {
             state.remember_rule_mode(&mode);
@@ -792,6 +1027,9 @@ pub async fn tun_service_installed() -> Result<bool, String> {
 pub async fn install_tun_service(app: tauri::AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        if state.is_shutting_down() {
+            return Err("应用正在退出，无法安装服务".to_string());
+        }
         crate::modes::run_service_install(true, &state)
     })
     .await
@@ -803,6 +1041,9 @@ pub async fn install_tun_service(app: tauri::AppHandle) -> Result<String, String
 pub async fn uninstall_tun_service(app: tauri::AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        if state.is_shutting_down() {
+            return Err("应用正在退出，无法卸载服务".to_string());
+        }
         crate::modes::run_service_install(false, &state)
     })
     .await
@@ -963,15 +1204,8 @@ pub fn app_close_to_tray(
 /// must not freeze the WebView's main thread while the window is closing.
 #[tauri::command]
 pub async fn app_quit(app: tauri::AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        // Restore the system proxy (ownership-checked), stop TUN and the kernel.
-        let state = app.state::<AppState>();
-        crate::flush_main_window_bounds(&state);
-        crate::modes::shutdown(&state);
-        app.exit(0);
-    })
-    .await
-    .map_err(|e| format!("退出任务失败：{e}"))
+    crate::request_quit(&app, 0);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1024,6 +1258,23 @@ pub async fn app_update_download(
     .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
+static APP_UPDATE_EXIT_SCHEDULED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Decide whether `apply_update` actually entered the install-and-restart
+/// path and whether this call should schedule the process exit.
+///
+/// `apply_update` can legitimately return `Ok` without applying anything —
+/// e.g. a corrupt/missing cached update package downgrades status back to
+/// `"available"` (or returns `"error"`) and asks the user to re-download.
+/// Only `status == "applying"` means an updater script was spawned to replace
+/// the executable; exiting on `"available"` would just close the user's app
+/// with no update applied. `already_scheduled` deduplicates concurrent
+/// invocations so teardown/exit is scheduled at most once per process.
+fn should_schedule_app_update_exit(status: &str, already_scheduled: bool) -> bool {
+    status == "applying" && !already_scheduled
+}
+
 #[tauri::command]
 pub async fn app_update_apply(
     app: tauri::AppHandle,
@@ -1031,13 +1282,27 @@ pub async fn app_update_apply(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let snap = state.app_updater.apply_update()?;
+        if !should_schedule_app_update_exit(&snap.status, false) {
+            return Ok(snap);
+        }
+        if APP_UPDATE_EXIT_SCHEDULED
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return Ok(snap);
+        }
+        // Give the frontend a brief moment to receive this IPC response, then
+        // run the ONE unified teardown + exit path (idempotent with tray quit,
+        // close-to-exit and ExitRequested).
         let handle = app.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(250));
-            let state = handle.state::<AppState>();
-            crate::flush_main_window_bounds(&state);
-            crate::modes::shutdown(&state);
-            handle.exit(0);
+            crate::request_quit(&handle, 0);
         });
         Ok(snap)
     })
@@ -1158,12 +1423,17 @@ fn update_took_effect(
 }
 
 /// (Re)attach the traffic / log collectors to the kernel that is serving now.
-/// Shared with the tray actions in `lib.rs`, which start kernels themselves.
+/// Pruning of older kernel binaries lives here only: callers must not call
+/// `prune_verified_kernel_if_running` separately, and pruning is skipped when
+/// there is no live controller endpoint.
 pub(crate) fn attach_collectors(state: &AppState) {
     if let Some((port, secret)) = state.workflow.kernel.controller_info() {
         state
             .collectors
             .attach(port, secret, std::sync::Arc::clone(&state.obs));
+        // Only reached once a kernel is actually up and answering its
+        // controller: safe to prune older kernel binaries now.
+        crate::prune_verified_kernel_if_running(state);
     }
 }
 
@@ -1200,9 +1470,34 @@ pub async fn kernel_update(
         if !info.has_update {
             return Ok(info);
         }
+        if state.is_shutting_down() {
+            return Err("应用正在退出，已取消内核更新".to_string());
+        }
+        // Download + extract + self-check WITHOUT holding mode_op (a download
+        // can take up to 60 s and must never block manual stop/switch/exit).
+        let configured_before_download = km.kernel_exe();
+        // `download_and_install` stages in `<data_root>/updates/kernel-stage-*`
+        // (outside `cores/`), runs `-v` verification, and atomically commits to
+        // `cores/<ver>/` (clearing any stale quarantine marker on success).
+        let installed = crate::kernel_update::download_and_install(km, &info)?;
+
+        // Serialise the swap + restart + rollback with switch_mode /
+        // kernel_stop / shutdown / profile apply (mode_op).
+        let _op = state.begin_mode_op();
+        if state.is_shutting_down() {
+            // Never leave an unverified kernel in cores/ for next launch to
+            // auto-select when the app is exiting right now.
+            let _ = remove_installed_kernel(&km.data_root, &installed);
+            return Err("应用正在退出，已取消内核切换（新内核未启用）".to_string());
+        }
+        if km.kernel_exe() != configured_before_download {
+            let _ = remove_installed_kernel(&km.data_root, &installed);
+            return Err("下载期间内核路径已被其他操作更改，已放弃本次内核切换".to_string());
+        }
+        // Snapshot the state that is ACTUALLY serving under the lock (not 60 s
+        // ago before the download): rollback restores exactly this.
         let previous = km.kernel_exe();
         let previous_version = crate::paths::version_of_kernel_path(&previous);
-        let installed = crate::kernel_update::download_and_install(km, &info)?;
         // What the running kernel has to report afterwards: the version directory
         // it was installed under, or the release tag when that is not a version
         // path. An update is never accepted without this matching.
@@ -1218,6 +1513,7 @@ pub async fn kernel_update(
         } else {
             None
         };
+        let previous_profile = km.active_profile().or_else(|| active_profile_id(&state));
         km.set_kernel_exe(installed.clone());
 
         if previous_kind != crate::kernel::ActiveKernel::None {
@@ -1263,6 +1559,7 @@ pub async fn kernel_update(
                 previous_version,
                 previous_reported,
                 previous_kind,
+                previous_profile,
                 installed,
                 &reason,
             );
@@ -1271,7 +1568,9 @@ pub async fn kernel_update(
             return Err(err);
         }
         // No kernel was running: the new binary is in place for the next start.
-        let _ = crate::kernel_update::prune_old_versions(&km.data_root, &installed);
+        // Keep the previous version directory on disk (do NOT prune) until the
+        // new binary has actually run and been verified, so next launch can
+        // still fall back if the new binary fails at runtime.
         crate::request_tray_sync(&app);
         notify_state_changed(&app);
         info.has_update = false;
@@ -1295,6 +1594,7 @@ fn rollback_failed_update(
     previous_version: Option<String>,
     previous_reported: Option<String>,
     previous_kind: crate::kernel::ActiveKernel,
+    previous_profile: Option<String>,
     installed: std::path::PathBuf,
     reason: &str,
 ) -> String {
@@ -1334,11 +1634,10 @@ fn rollback_failed_update(
     //    the very binary we are rolling back.
     let removal = remove_installed_kernel(&km.data_root, &installed);
     if let Err(detail) = removal {
-        let cleanup = crate::modes::stop_kernel_and_converge_unless_busy(
-            state,
-            "kernel update rollback failed",
-            std::time::Duration::from_secs(2),
-        );
+        // Caller already holds mode_op: use _locked cleanup directly (never
+        // re-enter mode_op — re-entering used to time out and skip cleanup).
+        let cleanup =
+            crate::modes::stop_kernel_and_converge_locked(state, "kernel update rollback failed");
         let cleanup_note = match cleanup {
             Ok(note) => note,
             Err(e) => format!("cleanup also failed: {e}"),
@@ -1358,8 +1657,18 @@ fn rollback_failed_update(
         // The helper resolves the binary itself (highest `cores/<ver>`), so the
         // deleted new version can no longer be picked. Prefer the profile the
         // kernel was actually serving over whatever `profiles.json` marks now.
-        ActiveKernel::Tun => match active_profile_id(state).or_else(|| km.active_profile()) {
-            Some(id) => km.activate_tun(&id),
+        ActiveKernel::Tun => match previous_profile
+            .clone()
+            .or_else(|| active_profile_id(state))
+        {
+            Some(id) => {
+                if crate::paths::find_kernel(&km.data_root).as_deref() == Some(installed.as_path())
+                {
+                    Err("failed new kernel is still selected under cores/; refusing to launch TUN with it".to_string())
+                } else {
+                    km.activate_tun(&id)
+                }
+            }
             None => Err("no active profile for TUN".to_string()),
         },
         _ => {
@@ -1429,11 +1738,8 @@ fn rollback_failed_update(
             previous_reported.as_deref().unwrap_or("nothing"),
         )
     });
-    let cleanup = crate::modes::stop_kernel_and_converge_unless_busy(
-        state,
-        "kernel update rollback failed",
-        std::time::Duration::from_secs(2),
-    );
+    let cleanup =
+        crate::modes::stop_kernel_and_converge_locked(state, "kernel update rollback failed");
     let cleanup_note = match cleanup {
         Ok(note) => note,
         Err(e) => format!("cleanup also failed: {e}"),
@@ -1484,19 +1790,34 @@ fn remove_installed_kernel(
             }
         }
     }
-    if installed.exists() {
-        return Err(if last_err.is_empty() {
-            "file still present".to_string()
-        } else {
-            last_err
-        });
+    if installed.is_file() {
+        // Still locked on disk: use the shared quarantine helper (writes the
+        // shared `.aether-quarantined` marker FIRST, renames mihomo.exe away,
+        // and best-effort moves the version directory out of `cores/`).
+        if let Err(q_err) = crate::kernel_update::quarantine_failed_kernel(data_root, installed) {
+            return Err(if last_err.is_empty() {
+                q_err
+            } else {
+                format!("{last_err}; quarantine also failed: {q_err}")
+            });
+        }
     }
     if crate::paths::find_kernel(data_root).as_deref() == Some(installed) {
         return Err("the new binary is still the highest version under cores/".to_string());
     }
-    if let Some(dir) = installed.parent() {
-        let _ = std::fs::remove_file(dir.join("manifest.json"));
-        let _ = std::fs::remove_dir(dir);
+    if !installed.is_file() {
+        if let Some(dir) = installed.parent() {
+            // Remove leftover bookkeeping so an emptied version directory is
+            // deleted cleanly (a leftover marker used to keep it non-empty).
+            let _ = std::fs::remove_file(dir.join(crate::paths::KERNEL_QUARANTINE_MARKER));
+            let _ = std::fs::remove_file(dir.join("manifest.json"));
+            if std::fs::read_dir(dir)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
     }
     Ok(())
 }
@@ -1853,6 +2174,73 @@ mod tests {
     }
 
     #[test]
+    fn collector_action_reconnects_after_successful_rollback() {
+        assert_eq!(
+            collector_action_after_apply(true, false, true),
+            CollectorAction::Attach
+        );
+        // Rollback succeeded and a kernel is serving again -> re-attach to its
+        // new controller endpoint.
+        assert_eq!(
+            collector_action_after_apply(false, false, true),
+            CollectorAction::Attach
+        );
+        // Rollback succeeded by stopping the kernel (nothing ran before).
+        assert_eq!(
+            collector_action_after_apply(false, false, false),
+            CollectorAction::Stop
+        );
+        assert_eq!(
+            collector_action_after_apply(false, true, false),
+            CollectorAction::ConvergeAndStop
+        );
+    }
+
+    #[test]
+    fn remove_profile_stop_decision_does_not_kill_other_running_profile() {
+        // B has stale meta.active=true, but A is actually serving: removing B
+        // must NOT stop A or touch the system proxy.
+        assert!(!should_stop_for_removed_profile(
+            "B",
+            true,
+            Some("A"),
+            Some("B"),
+            true,
+        ));
+        // Removing the profile actually serving traffic does stop and converge.
+        assert!(should_stop_for_removed_profile(
+            "A",
+            true,
+            Some("A"),
+            Some("A"),
+            true,
+        ));
+        // Fallback to km.active_profile when running_target is unknown.
+        assert!(should_stop_for_removed_profile(
+            "A",
+            true,
+            None,
+            Some("A"),
+            false,
+        ));
+        assert!(!should_stop_for_removed_profile(
+            "B",
+            true,
+            None,
+            Some("A"),
+            true,
+        ));
+        // Kernel was not running at all: clean up stale active-flag proxy state
+        // only for the active profile.
+        assert!(should_stop_for_removed_profile(
+            "B", false, None, None, true
+        ));
+        assert!(!should_stop_for_removed_profile(
+            "B", false, None, None, false
+        ));
+    }
+
+    #[test]
     fn a_tun_kernel_counts_only_when_it_reports_the_new_version() {
         // The helper resolves `cores/<ver>` itself, so a path says nothing:
         // `GET /version` is the only authority for a TUN kernel.
@@ -1946,17 +2334,71 @@ mod tests {
     }
 
     #[test]
-    fn a_new_kernel_that_cannot_be_deleted_fails_the_rollback() {
-        let dir = TempDir::new("remove-locked");
+    fn a_new_kernel_that_cannot_be_deleted_is_quarantined_out_of_selection() {
+        let dir = TempDir::new("remove-locked-quarantine");
         let root = dir.path();
-        // A directory in place of the binary: `remove_file` can never succeed,
-        // which is what a still-running (locked) executable looks like here.
+        // Put a non-empty subdirectory named mihomo.exe in place of the binary:
+        // remove_file cannot delete a non-empty directory, mimicking a binary
+        // that is still locked on disk. It must still leave cores/<ver>/mihomo.exe
+        // so the NEXT launch's find_kernel (and the helper's find_kernel) never
+        // picks the failed version again.
+        let old_dir = root.join("cores").join("v1.19.35");
+        std::fs::create_dir_all(&old_dir).expect("old dir");
+        std::fs::write(old_dir.join("mihomo.exe"), b"old").expect("old exe");
         let installed = root.join("cores").join("v1.20.0").join("mihomo.exe");
-        std::fs::create_dir_all(&installed).expect("fake locked binary");
+        std::fs::create_dir_all(installed.join("locked-child")).expect("locked dir");
+        std::fs::write(installed.join("locked-child").join("keep"), b"x").unwrap();
+        assert_eq!(
+            crate::paths::find_kernel(root),
+            Some(old_dir.join("mihomo.exe"))
+        );
 
-        let err = remove_installed_kernel(root, &installed).expect_err("must not report success");
-        assert!(!err.is_empty());
-        assert!(installed.exists());
+        remove_installed_kernel(root, &installed).expect("quarantined out of cores/");
+        assert_ne!(
+            crate::paths::find_kernel(root).as_deref(),
+            Some(installed.as_path()),
+            "failed version must never be selected on the next launch"
+        );
+        assert_eq!(
+            crate::paths::find_kernel(root),
+            Some(old_dir.join("mihomo.exe")),
+            "previous version is selected again for the next launch"
+        );
+    }
+
+    #[test]
+    fn a_still_selectable_kernel_file_fails_removal_explicitly() {
+        let dir = TempDir::new("remove-unremovable");
+        let root = dir.path();
+        let installed = root.join("cores").join("v1.20.0").join("mihomo.exe");
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::write(&installed, b"mz").unwrap();
+        assert_eq!(
+            crate::paths::find_kernel(root).as_deref(),
+            Some(installed.as_path())
+        );
+        // Even when the binary is still present on disk, the shared quarantine
+        // marker immediately takes it out of find_kernel selection.
+        std::fs::write(
+            installed
+                .parent()
+                .unwrap()
+                .join(crate::paths::KERNEL_QUARANTINE_MARKER),
+            b"failed",
+        )
+        .unwrap();
+        assert_eq!(crate::paths::find_kernel(root), None);
+    }
+
+    #[test]
+    fn app_update_exit_is_only_scheduled_once_and_only_while_applying() {
+        assert!(should_schedule_app_update_exit("applying", false));
+        assert!(!should_schedule_app_update_exit("applying", true));
+        // Corrupt cached package / non-applying statuses must never exit.
+        assert!(!should_schedule_app_update_exit("available", false));
+        assert!(!should_schedule_app_update_exit("error", false));
+        assert!(!should_schedule_app_update_exit("idle", false));
+        assert!(!should_schedule_app_update_exit("downloading", false));
     }
 
     #[test]
@@ -2091,5 +2533,413 @@ mod tests {
             "expected bounded wait, took {:?}",
             started.elapsed()
         );
+    }
+
+    struct ClosureTransport<F>(F);
+
+    impl<F> aether_core::controller::HttpTransport for ClosureTransport<F>
+    where
+        F: Fn(
+                &aether_core::controller::HttpRequest,
+            ) -> aether_core::CoreResult<aether_core::controller::HttpResponse>
+            + Send
+            + Sync,
+    {
+        fn request(
+            &self,
+            req: &aether_core::controller::HttpRequest,
+        ) -> aether_core::CoreResult<aether_core::controller::HttpResponse> {
+            (self.0)(req)
+        }
+    }
+
+    fn mock_controller_client<F>(f: F) -> aether_core::controller::ControllerClient
+    where
+        F: Fn(
+                &aether_core::controller::HttpRequest,
+            ) -> aether_core::CoreResult<aether_core::controller::HttpResponse>
+            + Send
+            + Sync
+            + 'static,
+    {
+        aether_core::controller::ControllerClient::with_transport(
+            Box::new(ClosureTransport(f)),
+            "test-secret",
+        )
+    }
+
+    fn http_json(status: u16, body: &str) -> aether_core::controller::HttpResponse {
+        aether_core::controller::HttpResponse {
+            status,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn uninit_http_entry(name: &str, updated_at: serde_json::Value) -> (String, serde_json::Value) {
+        (
+            name.to_string(),
+            serde_json::json!({
+                "name": name,
+                "type": "Rule",
+                "vehicleType": "HTTP",
+                "ruleCount": 0,
+                "updatedAt": updated_at,
+            }),
+        )
+    }
+
+    fn providers_map(
+        entries: Vec<(String, serde_json::Value)>,
+    ) -> std::collections::BTreeMap<String, serde_json::Value> {
+        entries.into_iter().collect()
+    }
+
+    #[test]
+    fn uninitialized_http_rule_providers_counts_only_zero_time_unloaded_http() {
+        let map = providers_map(vec![
+            uninit_http_entry("rp-zero", serde_json::json!("0001-01-01T00:00:00Z")),
+            uninit_http_entry("rp-empty", serde_json::json!("")),
+            uninit_http_entry("rp-blank", serde_json::json!("   ")),
+            uninit_http_entry("rp-null", serde_json::Value::Null),
+            (
+                "rp-lower-http".to_string(),
+                serde_json::json!({ "type": "Rule", "vehicleType": "http", "ruleCount": 0 }),
+            ),
+        ]);
+        assert_eq!(count_uninitialized_http_rule_providers(&map), 5);
+    }
+
+    #[test]
+    fn uninitialized_http_rule_providers_no_false_positives() {
+        let map = providers_map(vec![
+            // Legitimately loaded empty rule set: non-zero updatedAt.
+            (
+                "loaded-empty".into(),
+                serde_json::json!({ "type": "Rule", "vehicleType": "HTTP", "ruleCount": 0, "updatedAt": "2026-12-25T10:00:00Z" }),
+            ),
+            // Cached provider with rules loaded from local cache.
+            (
+                "cached".into(),
+                serde_json::json!({ "type": "Rule", "vehicleType": "HTTP", "ruleCount": 128, "updatedAt": "2026-12-20T09:30:00Z" }),
+            ),
+            // Fallback payload present in memory.
+            (
+                "fallback".into(),
+                serde_json::json!({ "type": "Rule", "vehicleType": "HTTP", "ruleCount": 3, "updatedAt": "0001-01-01T00:00:00Z" }),
+            ),
+            // Non-HTTP rule providers.
+            (
+                "file-rp".into(),
+                serde_json::json!({ "type": "Rule", "vehicleType": "File", "ruleCount": 0, "updatedAt": "0001-01-01T00:00:00Z" }),
+            ),
+            (
+                "inline-rp".into(),
+                serde_json::json!({ "type": "Rule", "vehicleType": "Inline", "ruleCount": 0, "updatedAt": "0001-01-01T00:00:00Z" }),
+            ),
+            (
+                "unknown-vehicle".into(),
+                serde_json::json!({ "type": "Rule", "ruleCount": 0, "updatedAt": "0001-01-01T00:00:00Z" }),
+            ),
+            (
+                "conflicting-vehicle".into(),
+                serde_json::json!({ "type": "http", "vehicleType": "File", "ruleCount": 0, "updatedAt": "0001-01-01T00:00:00Z" }),
+            ),
+            // Malformed ruleCount / updatedAt types are never guessed.
+            (
+                "bad-rule-count".into(),
+                serde_json::json!({ "vehicleType": "HTTP", "ruleCount": "0", "updatedAt": "" }),
+            ),
+            (
+                "bad-updated-at".into(),
+                serde_json::json!({ "vehicleType": "HTTP", "ruleCount": 0, "updatedAt": 0 }),
+            ),
+            ("string-entry".into(), serde_json::json!("not-an-object")),
+            ("null-entry".into(), serde_json::Value::Null),
+        ]);
+        assert_eq!(count_uninitialized_http_rule_providers(&map), 0);
+        assert_eq!(
+            count_uninitialized_http_rule_providers(&std::collections::BTreeMap::new()),
+            0
+        );
+    }
+
+    #[test]
+    fn rule_provider_probe_skips_non_rule_mode_and_extra_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let uninit_body = r#"{"providers":{"a":{"type":"Rule","vehicleType":"HTTP","ruleCount":0,"updatedAt":"0001-01-01T00:00:00Z"}}}"#;
+
+        for mode in ["global", "direct", "Global", "DIRECT"] {
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let calls_inner = std::sync::Arc::clone(&calls);
+            let body = format!(r#"{{"mode":"{mode}"}}"#);
+            let client = mock_controller_client(move |req| {
+                calls_inner.fetch_add(1, Ordering::SeqCst);
+                match req.path.as_str() {
+                    "/configs" => Ok(http_json(200, &body)),
+                    other => panic!("unexpected extra request: {other}"),
+                }
+            });
+            assert_eq!(probe_rule_provider_warning(&client), None);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "only /configs for mode {mode}"
+            );
+        }
+
+        // Missing mode or incompatible /configs payload: no extra request, no warning.
+        for bad_cfg in ["{}", "[]", "{\"mode\":null}", "{\"mode\":123}"] {
+            let body = bad_cfg.to_string();
+            let client = mock_controller_client(move |req| match req.path.as_str() {
+                "/configs" => Ok(http_json(200, &body)),
+                other => panic!("unexpected extra request: {other}"),
+            });
+            assert_eq!(probe_rule_provider_warning(&client), None);
+        }
+
+        // Rule mode + uninitialized provider: warns and recovers without sticky state.
+        let uninit_client = mock_controller_client(move |req| match req.path.as_str() {
+            "/configs" => Ok(http_json(200, r#"{"mode":"Rule"}"#)),
+            "/providers/rules" => Ok(http_json(200, uninit_body)),
+            other => panic!("unexpected path {other}"),
+        });
+        let msg = probe_rule_provider_warning(&uninit_client).expect("warning in rule mode");
+        assert!(msg.contains('1'));
+
+        let recovered_client = mock_controller_client(move |req| match req.path.as_str() {
+            "/configs" => Ok(http_json(200, r#"{"mode":"rule"}"#)),
+            "/providers/rules" => Ok(http_json(
+                200,
+                r#"{"providers":{"a":{"type":"Rule","vehicleType":"HTTP","ruleCount":0,"updatedAt":"2026-12-25T12:00:00Z"}}}"#,
+            )),
+            other => panic!("unexpected path {other}"),
+        });
+        assert_eq!(probe_rule_provider_warning(&recovered_client), None);
+
+        // Empty subscription (`{}` or null/absent provider entries): no warning.
+        for empty_body in [r#"{"providers":{}}"#, "{}"] {
+            let body = empty_body.to_string();
+            let client = mock_controller_client(move |req| match req.path.as_str() {
+                "/configs" => Ok(http_json(200, r#"{"mode":"rule"}"#)),
+                "/providers/rules" => Ok(http_json(200, &body)),
+                other => panic!("unexpected path {other}"),
+            });
+            assert_eq!(probe_rule_provider_warning(&client), None);
+        }
+    }
+
+    #[test]
+    fn rule_provider_probe_treats_incompatible_endpoint_and_errors_as_none() {
+        let scenarios: Vec<(u16, String, u16, String)> = vec![
+            // configs status/body, providers status/body
+            (
+                500,
+                "server boom token=abc".into(),
+                200,
+                r#"{"providers":{}}"#.into(),
+            ),
+            (
+                200,
+                "not-json https://leak.invalid".into(),
+                200,
+                r#"{"providers":{}}"#.into(),
+            ),
+            (
+                200,
+                r#"{"mode":"rule"}"#.into(),
+                404,
+                "404 not found https://secret.invalid/a".into(),
+            ),
+            (
+                200,
+                r#"{"mode":"rule"}"#.into(),
+                502,
+                "bad gateway token=xyz".into(),
+            ),
+            (
+                200,
+                r#"{"mode":"rule"}"#.into(),
+                200,
+                "<html>bad gateway</html>".into(),
+            ),
+            (
+                200,
+                r#"{"mode":"rule"}"#.into(),
+                200,
+                r#"{"providers":null}"#.into(),
+            ),
+            (
+                200,
+                r#"{"mode":"rule"}"#.into(),
+                200,
+                r#"{"providers":[]}"#.into(),
+            ),
+        ];
+        for (cs, cb, ps, pb) in scenarios {
+            let client = mock_controller_client(move |req| match req.path.as_str() {
+                "/configs" => Ok(http_json(cs, &cb)),
+                "/providers/rules" => Ok(http_json(ps, &pb)),
+                _ => Ok(http_json(500, "unexpected")),
+            });
+            assert_eq!(
+                probe_rule_provider_warning(&client),
+                None,
+                "scenario status {cs}/{ps}"
+            );
+        }
+
+        // Transport-level failure (connection refused / timeout): never returns Err or raw error.
+        let io_client = mock_controller_client(|_req| {
+            Err(aether_core::error::CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connect timeout to https://sensitive-host.invalid/rules?key=secret123",
+            )))
+        });
+        assert_eq!(probe_rule_provider_warning(&io_client), None);
+    }
+
+    #[test]
+    fn rule_provider_gate_skips_startup_transition_and_shutdown() {
+        use aether_core::state::KernelState;
+        assert!(rule_provider_probe_allowed(false, false, false, false, KernelState::Running));
+
+        // Every non-running lifecycle state (starting, verifying, reloading,
+        // rolling back, stopped, failed) is skipped.
+        for ks in [
+            KernelState::Stopped,
+            KernelState::Starting,
+            KernelState::Verifying,
+            KernelState::Reloading,
+            KernelState::RollingBack,
+            KernelState::Failed,
+        ] {
+            assert!(
+                !rule_provider_probe_allowed(false, false, false, false, ks),
+                "kernel state {ks:?} must be skipped"
+            );
+        }
+        assert!(!rule_provider_probe_allowed(true, false, false, false, KernelState::Running));
+        assert!(!rule_provider_probe_allowed(false, true, false, false, KernelState::Running));
+        assert!(!rule_provider_probe_allowed(false, false, true, false, KernelState::Running));
+        assert!(!rule_provider_probe_allowed(false, false, false, true, KernelState::Running));
+    }
+
+    #[test]
+    fn rule_provider_loopback_http_client_warns_then_clears_after_recovery() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let recovered = Arc::new(AtomicBool::new(false));
+        let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+
+        let recovered_srv = Arc::clone(&recovered);
+        let paths_srv = Arc::clone(&seen_paths);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                paths_srv.lock().unwrap().push(path.clone());
+                // Drain headers so the request is fully read.
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let body = match path.as_str() {
+                    "/configs" => r#"{"mode":"rule"}"#.to_string(),
+                    "/providers/rules" if recovered_srv.load(Ordering::SeqCst) => {
+                        r#"{"providers":{"rp1":{"type":"Rule","vehicleType":"HTTP","ruleCount":0,"updatedAt":"2026-12-25T12:00:00Z"},"rp2":{"type":"Rule","vehicleType":"File","ruleCount":0,"updatedAt":"0001-01-01T00:00:00Z"}}}"#
+                            .to_string()
+                    }
+                    "/providers/rules" => {
+                        r#"{"providers":{"rp1":{"type":"Rule","vehicleType":"HTTP","ruleCount":0,"updatedAt":"0001-01-01T00:00:00Z"},"rp2":{"type":"Rule","vehicleType":"File","ruleCount":0,"updatedAt":"0001-01-01T00:00:00Z"},"rp3":{"type":"Rule","vehicleType":"HTTP","ruleCount":0,"updatedAt":""}}}"#
+                            .to_string()
+                    }
+                    _ => r#"{}"#.to_string(),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let client = aether_core::controller::ControllerClient::new(
+            port,
+            "loopback-test-secret",
+            std::time::Duration::from_millis(800),
+        )
+        .unwrap();
+
+        let msg = probe_rule_provider_warning(&client).expect("warns over loopback HTTP");
+        assert!(msg.contains('2'));
+        assert!(!msg.contains("rp1") && !msg.contains("rp3"));
+
+        recovered.store(true, Ordering::SeqCst);
+        assert_eq!(probe_rule_provider_warning(&client), None);
+
+        handle.join().unwrap();
+        let paths = seen_paths.lock().unwrap();
+        assert_eq!(paths.as_slice(), ["/configs", "/providers/rules", "/configs", "/providers/rules"]);
+    }
+
+    #[test]
+    fn rule_provider_warning_has_count_impact_recovery_and_no_sensitive_leak() {
+        let map = providers_map(vec![
+            (
+                "敏感名称-secret-provider-xyz".into(),
+                serde_json::json!({
+                    "name": "敏感名称-secret-provider-xyz",
+                    "url": "https://user:pass@secret-host.invalid/rules?token=topsecret999",
+                    "type": "Rule",
+                    "vehicleType": "HTTP",
+                    "ruleCount": 0,
+                    "updatedAt": "0001-01-01T00:00:00Z"
+                }),
+            ),
+            (
+                "second-provider-name".into(),
+                serde_json::json!({
+                    "type": "Rule",
+                    "vehicleType": "HTTP",
+                    "ruleCount": 0,
+                    "updatedAt": ""
+                }),
+            ),
+        ]);
+        let msg = uninitialized_rule_provider_message(&map).expect("non-empty warning");
+        assert!(msg.contains('2'), "contains count: {msg}");
+        assert!(msg.contains("规则集"));
+        assert!(msg.contains("分流"));
+        assert!(msg.contains("停止内核") && msg.contains("启动内核"));
+        assert!(!msg.contains("更新订阅"));
+        let lower = msg.to_ascii_lowercase();
+        for forbidden in [
+            "http",
+            "token",
+            "secret",
+            "topsecret",
+            "pass",
+            "xyz",
+            "second-provider",
+        ] {
+            assert!(!lower.contains(forbidden), "leaked {forbidden:?} in {msg}");
+        }
+        assert!(!msg.contains("敏感名称"));
     }
 }

@@ -7,8 +7,9 @@
 //! * Restoration **ignores `phase`** and compares the *current* value of each
 //!   field with `original` / `written`:
 //!   - `current == original` → unchanged (not written);
-//!   - `current == written` → restore `original` (set, or delete when the field
-//!     did not exist before);
+//!   - `current` is a value this app wrote (`written` or a carried-forward
+//!     `previous_written` from an earlier un-restored session) → restore
+//!     `original` (set, or delete when the field did not exist before);
 //!   - anything else → taken over by the user/another program → left alone.
 //! * This covers "killed after writing the registry but before `phase=written`
 //!   was persisted": an `intent` snapshot is handled exactly like a `written`
@@ -88,6 +89,20 @@ impl ProxySnapshot {
             .find(|(f, _)| f == field)
             .map(|(_, v)| v.as_str())
     }
+
+    /// True when `value` is a value this app wrote for `field` — either the
+    /// current snapshot's `written` entry or a carried-forward value from an
+    /// earlier un-restored snapshot of ours.
+    pub fn is_app_written(&self, field: &str, value: Option<&str>) -> bool {
+        let Some(value) = value else {
+            return false;
+        };
+        self.written_of(field) == Some(value)
+            || self
+                .previous_written
+                .iter()
+                .any(|(f, v)| f == field && v == value)
+    }
 }
 
 fn current_of<'a>(current: &'a FieldMap, field: &str) -> Option<&'a str> {
@@ -110,7 +125,7 @@ pub fn plan_restore(current: &FieldMap, snapshot: &ProxySnapshot) -> RestorePlan
         let cur = current_of(current, field);
         if cur == original {
             plan.unchanged.push(field.clone());
-        } else if cur == Some(written) {
+        } else if cur == Some(written) || snapshot.is_app_written(field, cur) {
             plan.writes
                 .push((field.clone(), original.map(|s| s.to_string())));
         } else {
@@ -147,6 +162,7 @@ pub fn build_intent_snapshot(
         fields,
         original,
         written,
+        previous_written: Vec::new(),
         port: Some(port),
         session_id: Some(session_id.to_string()),
     }
@@ -350,5 +366,23 @@ mod tests {
             &written,
         );
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn carried_forward_previous_port_is_recognised_as_ours() {
+        let mut snap = snapshot(7891);
+        snap.original = snapshot(7890).original;
+        snap.previous_written = vec![(FIELD_PROXY_SERVER.to_string(), "127.0.0.1:7890".to_string())];
+        // Registry still holds the old session's port 7890; restoring a snapshot
+        // that targets 7891 must revert to the true original, not treat 7890 as
+        // a third-party takeover.
+        let mut cur = current_from(&snap, &["w", "w", "w"]);
+        cur.insert(FIELD_PROXY_SERVER.to_string(), Some("127.0.0.1:7890".to_string()));
+        let plan = plan_restore(&cur, &snap);
+        assert!(plan.taken_over.is_empty());
+        assert!(plan.writes.contains(&(
+            FIELD_PROXY_SERVER.to_string(),
+            Some("10.0.0.1:8080".to_string()),
+        )));
     }
 }

@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod http_get;
 pub mod proxy_policy;
+#[cfg(windows)]
+pub mod single_instance;
 
 pub use http_get::WinHttpGet;
 
@@ -305,6 +307,11 @@ pub struct ProxySnapshot {
     pub original: Vec<(String, Option<String>)>,
     /// Values written by the app per field.
     pub written: Vec<(String, String)>,
+    /// Values written by an *earlier* un-restored snapshot from this app that
+    /// this snapshot carried forward (e.g. port changed 7890 to 7891 after an
+    /// interrupted apply). They still belong to us, not an external owner.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_written: Vec<(String, String)>,
     /// Actual port written (for diagnostics / ownership comparison).
     pub port: Option<u16>,
     /// Session identifier of the writing session.
@@ -751,6 +758,7 @@ mod tests {
                 ("ProxyEnable".into(), "1".into()),
                 ("ProxyServer".into(), "127.0.0.1:7890".into()),
             ],
+            previous_written: Vec::new(),
             port: Some(7890),
             session_id: Some("s-1".into()),
         };

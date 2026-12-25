@@ -48,9 +48,7 @@
   }
 
   let stats = $derived(store.stats);
-  let kernelUp = $derived(
-    store.status?.kernel_state === 'running' || store.status?.kernel_state === 'verifying',
-  );
+  let kernelUp = $derived(store.kernelIsRunning());
   let latest = $derived(store.traffic.length ? store.traffic[store.traffic.length - 1] : null);
   let peakDown = $derived(store.traffic.length ? Math.max(...store.traffic.map((p) => p.down)) : 0);
 

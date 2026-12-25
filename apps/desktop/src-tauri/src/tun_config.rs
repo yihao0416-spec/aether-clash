@@ -184,17 +184,50 @@ pub fn prepare_tun_config_from_final_with_mode(
     );
     map.insert(Yaml::String("secret".into()), Yaml::String(secret.clone()));
 
+    let yaml = serde_yaml::to_string(&doc).map_err(|e| format!("serialize tun config: {e}"))?;
+    let out = write_unique_tun_config(data_root, &yaml)?;
+    Ok((out, controller_port, secret))
+}
+
+/// Write a TUN config to its own file under runtime/tun/ and clean up files
+/// from older sessions (keeping recent ones in case the helper is still reading
+/// them while an earlier kernel is winding down). Each TUN start gets a unique
+/// path so an in-flight helper restart never reads a newer session's ports.
+fn write_unique_tun_config(data_root: &Path, yaml: &str) -> Result<PathBuf, String> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let runtime = data_root.join("runtime").join("tun");
     std::fs::create_dir_all(&runtime).map_err(|e| format!("create tun runtime dir: {e}"))?;
     // Restrict the runtime directory to the current user (contains the secret).
     let _ = aether_sys::restrict_dir_to_current_user(&runtime);
-    let out = runtime.join("config.yaml");
-    std::fs::write(
-        &out,
-        serde_yaml::to_string(&doc).map_err(|e| format!("serialize tun config: {e}"))?,
-    )
-    .map_err(|e| format!("write tun config: {e}"))?;
-    Ok((out, controller_port, secret))
+    let out = runtime.join(format!("config-{}-{seq}.yaml", std::process::id()));
+    std::fs::write(&out, yaml).map_err(|e| format!("write tun config: {e}"))?;
+
+    // Best-effort housekeeping of older configs in our own runtime/tun dir.
+    let mut old: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&runtime)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let name = p.file_name()?.to_string_lossy();
+            if p != out && name.starts_with("config-") && name.ends_with(".yaml") {
+                let mtime = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                Some((mtime, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    old.sort_by_key(|(t, _)| *t);
+    let excess = old.len().saturating_sub(4);
+    for (_, p) in old.into_iter().take(excess) {
+        let _ = std::fs::remove_file(p);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -311,6 +344,22 @@ mod tests {
         let doc: Yaml = serde_yaml::from_str(&text).unwrap();
         assert_eq!(doc["mode"].as_str(), Some("global"));
         assert_eq!(doc["profile"]["store-selected"], Yaml::Bool(true));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn each_tun_config_gets_its_own_file_and_does_not_overwrite_previous() {
+        let root = temp_dir("unique-cfg");
+        let final_path = root.join("final.yaml");
+        std::fs::write(&final_path, "mixed-port: 7891\nmode: rule\nproxies: []\n").unwrap();
+        let (p1, _, _) = prepare_tun_config_from_final_with_mode(&root, &final_path, Some("rule")).unwrap();
+        let (p2, _, _) = prepare_tun_config_from_final_with_mode(&root, &final_path, Some("global")).unwrap();
+        assert_ne!(p1, p2, "two TUN starts must not share a mutable config.yaml");
+        assert!(p1.is_file() && p2.is_file());
+        let d1: Yaml = serde_yaml::from_str(&std::fs::read_to_string(&p1).unwrap()).unwrap();
+        let d2: Yaml = serde_yaml::from_str(&std::fs::read_to_string(&p2).unwrap()).unwrap();
+        assert_eq!(d1["mode"].as_str(), Some("rule"));
+        assert_eq!(d2["mode"].as_str(), Some("global"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

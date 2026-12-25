@@ -6,6 +6,22 @@ import type { NodeSortMode } from './outbound';
 import { stripFlagEmoji } from './flags';
 import { ProxySwitchCoordinator } from './proxy-switch';
 import { theme } from './theme.svelte';
+import {
+  canProbeProxyEgress,
+  createProfileActions,
+  isProxyEngaged,
+  pickKernelStartProfile,
+} from './profile-lifecycle';
+import type { ProfileActions } from './profile-lifecycle';
+import {
+  applyHealthCheckResult,
+  applyStatusPoll,
+  beginHealthCheck,
+  dismissHealthAlert,
+  initialHealthAlertState,
+  resetHealthContext as resetHealthAlertContext,
+} from './health-banner';
+import type { HealthAlertState } from './health-banner';
 import type {
   AppInfo,
   AppPrefs,
@@ -231,6 +247,8 @@ class AppStore {
   private confirmSeq = 0;
   private confirmResolver: ((ok: boolean) => void) | null = null;
   health = $state<string | null>(null);
+  /** Banner de-duplication / acknowledgement state (see `health-banner.ts`). */
+  private healthAlert: HealthAlertState = initialHealthAlertState();
   traffic = $state<TrafficPoint[]>([]);
   logs = $state<LogLine[]>([]);
   connections = $state<ConnectionEntry[]>([]);
@@ -292,8 +310,12 @@ class AppStore {
   private autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
   private autoKernelUpdateTimer: ReturnType<typeof setTimeout> | null = null;
   private onlineUpdateRetryTimer: ReturnType<typeof setTimeout> | null = null;
-  private updateStartupPromptPending = true;
-  private kernelStartupPromptPending = true;
+  updateStartupPromptPending = true;
+  kernelStartupPromptPending = true;
+  private appUpdateSeq = 0;
+  private appDownloadStarting = false;
+  private appApplyStarting = false;
+  private appUpdatePollToken = 0;
   /** Persistent traffic statistics for the 流量统计 page. */
   stats = $state<TrafficStats | null>(null);
   /** Public egress IP + geo (null until the first probe answers). */
@@ -342,7 +364,7 @@ class AppStore {
   }
 
   private readSharedEgress(): boolean {
-    if (!this.kernelIsRunning()) return false;
+    if (!canProbeProxyEgress(this.status, this.ruleMode)) return false;
     try {
       const raw = localStorage.getItem(EGRESS_SYNC_KEY);
       if (!raw) return false;
@@ -737,13 +759,53 @@ class AppStore {
    * response can never overwrite fresher state (e.g. rings cleared after the
    * kernel stopped).
    */
-  private seq = { status: 0, traffic: 0, metrics: 0, proxies: 0, connections: 0, logs: 0, egress: 0, ruleMode: 0 };
+  private seq = {
+    status: 0,
+    traffic: 0,
+    metrics: 0,
+    proxies: 0,
+    connections: 0,
+    logs: 0,
+    egress: 0,
+    ruleMode: 0,
+    backendSwitching: 0,
+    prefs: 0,
+  };
 
-  /** `true` while the kernel is believed to be serving traffic. */
-  private kernelIsRunning(): boolean {
-    const state = this.status?.kernel_state;
-    return state === 'running' || state === 'verifying';
+  /**
+   * `true` only when the kernel is fully running and allowed to serve traffic.
+   * `verifying` is not ready yet (proxy_allowed is false during verification).
+   */
+  kernelIsRunning(): boolean {
+    return this.status?.kernel_state === 'running' && this.status.proxy_allowed !== false;
   }
+
+  /** `true` when normal app traffic is actually proxied (kernel running + system proxy / TUN). */
+  proxyEngaged(): boolean {
+    return isProxyEngaged(this.status);
+  }
+
+  readonly profileActions: ProfileActions = createProfileActions({
+    runExclusive: <T>(label: string, fn: () => Promise<T>) => this.runExclusive(label, fn),
+    api: {
+      saveProfile: api.saveProfile,
+      importPasted: api.importPasted,
+      refreshProfile: api.refreshProfile,
+      switchProfile: api.switchProfile,
+      reapplyProfile: api.reapplyProfile,
+      syncLocalFile: api.syncLocalFile,
+      adoptLocalProfile: api.adoptLocalProfile,
+      removeProfile: api.removeProfile,
+    },
+    getProfiles: () => this.profiles,
+    getStatus: () => this.status,
+    refreshProfiles: () => this.refreshProfiles(),
+    refreshStatus: () => this.refreshStatus(),
+    notify: (kind, text, opts) => this.notify(kind, text, opts),
+    setLastReport: (report) => {
+      this.lastReport = report;
+    },
+  });
 
   /**
    * Forget everything that belongs to a kernel session (traffic ring, totals,
@@ -755,6 +817,7 @@ class AppStore {
     this.seq.traffic += 1;
     this.seq.proxies += 1;
     this.seq.connections += 1;
+    this.seq.ruleMode += 1;
     if (this.traffic.length) this.traffic = [];
     if (this.totalUp !== 0) this.totalUp = 0;
     if (this.totalDown !== 0) this.totalDown = 0;
@@ -763,6 +826,12 @@ class AppStore {
     if (Object.keys(this.testingProxyGroups).length) this.testingProxyGroups = {};
     this.autoTestedGroups.clear();
     if (this.connections.length) this.connections = [];
+    if (!isProxyEngaged(this.status)) {
+      this.egress = null;
+      this.egressKeyShown = '';
+      this.egressKeySeen = '';
+      this.seq.egress += 1;
+    }
     this.egressFailed = false;
   }
 
@@ -782,12 +851,13 @@ class AppStore {
   }
 
   setProxyDelay(name: string, ms: number): void {
+    if (!this.kernelIsRunning()) return;
     this.proxyDelays = { ...this.proxyDelays, [name]: ms };
     this.persistSharedDelays();
   }
 
   mergeProxyDelays(map: Record<string, number>): void {
-    if (!Object.keys(map).length) return;
+    if (!this.kernelIsRunning() || !Object.keys(map).length) return;
     this.proxyDelays = { ...this.proxyDelays, ...map };
     this.persistSharedDelays();
   }
@@ -806,7 +876,7 @@ class AppStore {
         'https://www.gstatic.com/generate_204',
         api.DELAY_TIMEOUT_MS,
       );
-      if (session !== this.sessionId) return null;
+      if (session !== this.sessionId || !this.kernelIsRunning()) return null;
       this.mergeProxyDelays(map);
       if (!opts?.silent) {
         this.notify('ok', `已测速 ${group}（${Object.keys(map).length} 个节点）`);
@@ -957,11 +1027,20 @@ class AppStore {
     } catch (e) {
       // Status polling must never spam toasts; surface once via health banner.
       if (seq === this.seq.status) {
-        this.health = `无法读取内核状态：${e instanceof Error ? e.message : String(e)}`;
+        this.healthAlert = applyStatusPoll(
+          this.healthAlert,
+          `无法读取内核状态：${e instanceof Error ? e.message : String(e)}`,
+        );
+        this.health = this.healthAlert.visible;
       }
       return;
     }
     if (seq !== this.seq.status) return; // superseded by a newer poll
+    {
+      const prevVisible = this.healthAlert.visible;
+      this.healthAlert = applyStatusPoll(this.healthAlert, null);
+      if (this.healthAlert.visible !== prevVisible) this.health = this.healthAlert.visible;
+    }
 
     const wasRunning = this.kernelIsRunning();
     const prevLastGood = this.status?.last_good ?? null;
@@ -978,6 +1057,8 @@ class AppStore {
       (prevMode !== next.mode && (prevMode === 'tun' || next.mode === 'tun'));
     if (running && restarted) {
       this.sessionId += 1;
+      // A new kernel process (not merely mode re-engage) may have new problems.
+      this.resetHealthContext(false);
     }
     if (!(running && wasRunning)) {
       // Either the kernel just stopped or a new session started: the rings and
@@ -1028,8 +1109,10 @@ class AppStore {
    * proxy operation until it is over.
    */
   async refreshBackendSwitching(): Promise<void> {
+    const seq = ++this.seq.backendSwitching;
     try {
-      this.backendSwitching = await api.modeSwitchActive();
+      const active = await api.modeSwitchActive();
+      if (seq === this.seq.backendSwitching) this.backendSwitching = active;
     } catch {
       /* best effort: an older backend simply never reports a switch */
     }
@@ -1040,7 +1123,13 @@ class AppStore {
     try {
       const profiles = await api.listProfiles();
       if (sequence !== this.profilesSequence) return;
+      const prevActive = this.profiles.find((p) => p.meta.active)?.meta.id ?? null;
+      const nextActive = profiles.find((p) => p.meta.active)?.meta.id ?? null;
       this.profiles = profiles;
+      if (prevActive !== nextActive) {
+        // Switching the active profile invalidates any acknowledged warning.
+        this.resetHealthContext(true);
+      }
       await this.refreshProxyPreview();
     } catch {
       /* handled by caller when needed */
@@ -1149,8 +1238,10 @@ class AppStore {
         const cleanName = stripFlagEmoji(name);
         if (group === GLOBAL_GROUP) {
           if (this.ruleMode !== 'global') {
-            await this.setRuleMode('global');
-            message = `已切回全局并切换到 ${cleanName}`;
+            const switched = await this.setRuleMode('global');
+            message = switched
+              ? `已切回全局并切换到 ${cleanName}`
+              : `已切换到 ${cleanName}（当前非全局模式，可能未按预期生效）`;
           } else {
             message = `已切换到 ${cleanName}`;
           }
@@ -1171,9 +1262,10 @@ class AppStore {
             message = `已切换「${group}」→ ${cleanName}`;
           }
         } else if (this.ruleMode === 'direct') {
-          await this.setRuleMode('rule');
+          const switched = await this.setRuleMode('rule');
           const ruleEntry = resolveOutbound(latestMap, 'rule').entry;
           if (
+            switched &&
             ruleEntry &&
             ruleEntry !== group &&
             latestMap[ruleEntry]?.type === 'Selector' &&
@@ -1184,7 +1276,9 @@ class AppStore {
               this.applyProxies(routed.map);
             }
           }
-          message = `已切回规则并切换「${group}」→ ${cleanName}`;
+          message = switched
+            ? `已切回规则并切换「${group}」→ ${cleanName}`
+            : `已切换「${group}」→ ${cleanName}，但切回规则模式未完成`;
         } else {
           const currentEntry = resolveOutbound(latestMap, 'rule').entry;
           if (
@@ -1310,6 +1404,12 @@ class AppStore {
 
   async refreshEgress(force = false): Promise<void> {
     const key = this.syncEgressKey();
+    if (!canProbeProxyEgress(this.status, this.ruleMode)) {
+      if (this.egress) this.egress = null;
+      this.egressKeyShown = '';
+      this.egressFailed = false;
+      return;
+    }
     if (!force && this.egressKeyShown === key) return; // the shown answer is current
     if (!force && this.readSharedEgress()) return; // already probed by the other window
     // A probe for *this* exit already runs; one for a previous exit does not
@@ -1380,20 +1480,42 @@ class AppStore {
   }
 
   async checkHealth(): Promise<void> {
+    const { state, req } = beginHealthCheck(this.healthAlert);
+    this.healthAlert = state;
     try {
       const msg = await api.kernelHealthCheck();
-      if (msg) {
-        // Read-only probe: the Rust background monitor performs the actual
-        // recovery (restoring the system proxy), so the UI only surfaces it.
-        this.health = msg;
-        await this.refreshStatus();
-        await this.refreshProfiles();
-      } else if (this.health) {
-        this.health = null;
+      // Read-only probe: the Rust background monitor performs recovery.
+      const res = applyHealthCheckResult(this.healthAlert, req, msg);
+      if (res.state === this.healthAlert) return; // stale / superseded response
+      this.healthAlert = res.state;
+      this.health = res.state.visible;
+      // Only re-read status & profiles ONCE when a new alert message appears.
+      // Repeated warnings and already-acknowledged warnings never re-trigger it.
+      if (res.refresh) {
+        await Promise.all([this.refreshStatus(), this.refreshProfiles()]);
       }
     } catch {
       /* ignore */
     }
+  }
+
+  /** User clicked 「知道了」 on the health banner: remember it until recovery, a new alert, or a switch. */
+  dismissHealth(): void {
+    this.healthAlert = dismissHealthAlert(this.healthAlert);
+    this.health = this.healthAlert.visible;
+  }
+
+  /**
+   * Forget acknowledged warnings when the kernel or active profile context
+   * changes. Optionally drops the currently shown check banner (cleared on
+   * profile switch; kept on kernel session start so a fresh start isn't hidden).
+   */
+  private resetHealthContext(clearBanner: boolean): void {
+    this.healthAlert = resetHealthAlertContext(this.healthAlert, {
+      clearAcked: true,
+      clearVisible: clearBanner,
+    });
+    this.health = this.healthAlert.visible;
   }
 
   async bootstrap(): Promise<void> {
@@ -1458,8 +1580,7 @@ class AppStore {
       await this.refreshStatus();
       this.pollTicks += 1;
       // The probe is read-only: when it reports nothing, the status we already
-      // fetched this tick stands; only a non-null message triggers a re-read
-      // (and `checkHealth` does that re-read itself).
+      // fetched this tick stands; a newly-appearing alert triggers one re-read.
       if (this.pollTicks % HEALTH_EVERY_TICKS === 0) await this.checkHealth();
       if (this.pollTicks % STATS_EVERY_TICKS === 0) {
         // The tray can flip the floating ball / close behaviour behind the
@@ -1495,11 +1616,18 @@ class AppStore {
     this.seq.logs += 1;
     this.seq.egress += 1;
     this.seq.ruleMode += 1;
+    this.seq.backendSwitching += 1;
+    this.seq.prefs += 1;
+    this.profilesSequence += 1;
+    this.previewSequence += 1;
+    this.resetHealthContext(false);
   }
 
   async refreshPrefs(): Promise<void> {
+    const seq = ++this.seq.prefs;
     try {
-      this.prefs = await api.appPrefsGet();
+      const prefs = await api.appPrefsGet();
+      if (seq === this.seq.prefs) this.prefs = prefs;
     } catch {
       /* prefs are best-effort at boot */
     }
@@ -1517,12 +1645,13 @@ class AppStore {
     autoCheckKernelUpdates?: boolean;
     skippedKernelUpdateVersion?: string;
   }): Promise<boolean> {
+    const seq = ++this.seq.prefs;
     const next = await this.run('保存设置', () => api.appPrefsSet(patch));
-    if (next) {
+    if (next && seq === this.seq.prefs) {
       this.prefs = next;
       return true;
     }
-    return false;
+    return next !== null;
   }
 
   hasAppUpdate(): boolean {
@@ -1537,8 +1666,11 @@ class AppStore {
   }
 
   async loadAppUpdateStatus(): Promise<void> {
+    const seq = ++this.appUpdateSeq;
     try {
-      this.appUpdate = await api.appUpdateStatus();
+      const snap = await api.appUpdateStatus();
+      if (seq !== this.appUpdateSeq) return;
+      this.appUpdate = snap;
       if (this.appUpdate.status === 'downloading') {
         this.pollAppUpdateDownload();
       }
@@ -1550,11 +1682,13 @@ class AppStore {
   async checkAppUpdates(opts?: { silent?: boolean; allowStartupPrompt?: boolean }): Promise<api.AppUpdateSnapshot | null> {
     const silent = opts?.silent ?? false;
     const allowStartupPrompt = opts?.allowStartupPrompt ?? false;
+    const seq = ++this.appUpdateSeq;
     try {
       if (!silent && this.appUpdate) {
         this.appUpdate = { ...this.appUpdate, status: 'checking', message: '正在检查 GitHub 最新版本…' };
       }
       const snap = await api.appUpdateCheck();
+      if (seq !== this.appUpdateSeq) return null; // superseded by download/apply/newer check
       this.appUpdate = snap;
       if (snap.status === 'downloading') {
         this.pollAppUpdateDownload();
@@ -1588,16 +1722,49 @@ class AppStore {
       }
       return snap;
     } catch (e) {
-      if (!silent) {
+      if (seq === this.appUpdateSeq && !silent) {
         this.notify('err', `检查更新失败：${e instanceof Error ? e.message : String(e)}`);
       }
       return null;
     }
   }
 
+  /** Open the app-update dialog manually (marks startup prompt handled). */
+  openAppUpdateModal(): void {
+    this.updateStartupPromptPending = false;
+    this.updateModalOpen = true;
+  }
+
+  /** Close the app-update dialog without letting the startup check re-open it. */
+  closeAppUpdateModal(): void {
+    this.updateStartupPromptPending = false;
+    this.updateModalOpen = false;
+  }
+
+  openKernelUpdateModal(): void {
+    this.kernelStartupPromptPending = false;
+    this.kernelUpdateModalOpen = true;
+  }
+
+  closeKernelUpdateModal(): void {
+    this.kernelStartupPromptPending = false;
+    this.kernelUpdateModalOpen = false;
+  }
+
   async startAppUpdateDownload(): Promise<void> {
+    if (this.appDownloadStarting || this.appApplyStarting) return;
+    const st = this.appUpdate?.status;
+    if (st === 'downloading' || st === 'applying') return;
+    this.appDownloadStarting = true;
+    const seq = ++this.appUpdateSeq;
+    const prev = this.appUpdate;
+    if (prev) {
+      // Reflect immediately in the UI so repeated clicks can't queue another download.
+      this.appUpdate = { ...prev, status: 'downloading', error: '' };
+    }
     try {
       const snap = await api.appUpdateDownload();
+      if (seq !== this.appUpdateSeq) return;
       this.appUpdate = snap;
       if (snap.status === 'downloading') {
         this.pollAppUpdateDownload();
@@ -1605,28 +1772,37 @@ class AppStore {
         this.notify('err', snap.error || '下载更新失败');
       }
     } catch (e) {
-      this.notify('err', `下载更新失败：${e instanceof Error ? e.message : String(e)}`);
+      const msg = e instanceof Error ? e.message : String(e);
+      if (seq === this.appUpdateSeq && prev) {
+        this.appUpdate = { ...prev, status: 'error', error: msg };
+      }
+      this.notify('err', `下载更新失败：${msg}`);
+    } finally {
+      this.appDownloadStarting = false;
     }
   }
 
   private pollAppUpdateDownload(): void {
     if (this.updatePollTimer) clearTimeout(this.updatePollTimer);
+    const token = ++this.appUpdatePollToken;
     this.updatePollTimer = setTimeout(async () => {
       this.updatePollTimer = null;
       try {
         const snap = await api.appUpdateStatus();
+        if (token !== this.appUpdatePollToken) return;
+        const wasDownloading = this.appUpdate?.status === 'downloading';
         this.appUpdate = snap;
         if (snap.status === 'downloading') {
           this.pollAppUpdateDownload();
-        } else if (snap.status === 'ready') {
+        } else if (snap.status === 'ready' && wasDownloading) {
           this.notify('ok', `v${snap.latestVersion} 下载校验完成`, {
-            detail: '点击「立即安装并重启」完成升级',
+            detail: '点击顶部「更新就绪」按钮或弹窗中的「立即安装并重启」完成升级',
           });
         } else if (snap.status === 'error') {
           this.notify('err', snap.error || '下载更新失败');
         }
       } catch {
-        if (this.appUpdate?.status === 'downloading') {
+        if (token === this.appUpdatePollToken && this.appUpdate?.status === 'downloading') {
           this.pollAppUpdateDownload();
         }
       }
@@ -1634,18 +1810,84 @@ class AppStore {
   }
 
   async applyAppUpdate(): Promise<void> {
+    if (this.appApplyStarting || this.appUpdate?.status === 'applying') return;
+    this.appApplyStarting = true;
+    const seq = ++this.appUpdateSeq;
+    const prev = this.appUpdate;
+    if (prev) {
+      this.appUpdate = { ...prev, status: 'applying' };
+    }
     try {
       const snap = await api.appUpdateApply();
-      this.appUpdate = snap;
+      if (seq !== this.appUpdateSeq) return;
+      // Normally the app exits before this returns; only replace status if the
+      // backend reports an explicit non-applying state (e.g. install error).
+      if (snap.status !== 'applying') this.appUpdate = snap;
     } catch (e) {
-      this.notify('err', `安装更新失败：${e instanceof Error ? e.message : String(e)}`);
+      const msg = e instanceof Error ? e.message : String(e);
+      if (seq === this.appUpdateSeq) {
+        this.appUpdate = prev ? { ...prev, status: 'ready' } : null;
+      }
+      this.notify('err', `安装更新失败：${msg}`);
+    } finally {
+      this.appApplyStarting = false;
     }
   }
 
   async skipAppUpdateVersion(version: string): Promise<void> {
     if (!version) return;
-    await this.setPrefs({ skippedUpdateVersion: version });
-    this.updateModalOpen = false;
+    const ok = await this.setPrefs({ skippedUpdateVersion: version });
+    if (ok) {
+      this.updateStartupPromptPending = false;
+      this.updateModalOpen = false;
+      this.notify('info', `已跳过 v${version.replace(/^v/i, '')} 的版本提醒`, {
+        detail: '仍可在设置页点击「检查更新」手动获取此版本',
+      });
+    }
+  }
+
+  /**
+   * Stop ONLY the periodic auto-check loop for app updates.
+   * Must not cancel an in-flight update download progress poller.
+   */
+  stopAutoUpdateLoop(): void {
+    if (this.autoUpdateTimer) {
+      clearTimeout(this.autoUpdateTimer);
+      this.autoUpdateTimer = null;
+    }
+    this.syncOnlineUpdateRetryTimer();
+  }
+
+  stopAutoKernelUpdateLoop(): void {
+    if (this.autoKernelUpdateTimer) {
+      clearTimeout(this.autoKernelUpdateTimer);
+      this.autoKernelUpdateTimer = null;
+    }
+    this.syncOnlineUpdateRetryTimer();
+  }
+
+  private syncOnlineUpdateRetryTimer(): void {
+    const anyEnabled =
+      (this.prefs?.auto_check_updates ?? true) || (this.prefs?.auto_check_kernel_updates ?? true);
+    if (!anyEnabled && this.onlineUpdateRetryTimer) {
+      clearTimeout(this.onlineUpdateRetryTimer);
+      this.onlineUpdateRetryTimer = null;
+    }
+  }
+
+  /** Full teardown on window destroy: stops loops, retry timers and download poller. */
+  stopAllUpdateTimers(): void {
+    this.stopAutoUpdateLoop();
+    this.stopAutoKernelUpdateLoop();
+    this.appUpdatePollToken += 1;
+    if (this.updatePollTimer) {
+      clearTimeout(this.updatePollTimer);
+      this.updatePollTimer = null;
+    }
+    if (this.onlineUpdateRetryTimer) {
+      clearTimeout(this.onlineUpdateRetryTimer);
+      this.onlineUpdateRetryTimer = null;
+    }
   }
 
   startAutoUpdateLoop(): void {
@@ -1665,21 +1907,6 @@ class AppStore {
       this.autoUpdateTimer = setTimeout(() => void tick(), 3_600_000);
     };
     this.autoUpdateTimer = setTimeout(() => void tick(), 2500);
-  }
-
-  stopAutoUpdateLoop(): void {
-    if (this.autoUpdateTimer) {
-      clearTimeout(this.autoUpdateTimer);
-      this.autoUpdateTimer = null;
-    }
-    if (this.updatePollTimer) {
-      clearTimeout(this.updatePollTimer);
-      this.updatePollTimer = null;
-    }
-    if (!this.autoKernelUpdateTimer && this.onlineUpdateRetryTimer) {
-      clearTimeout(this.onlineUpdateRetryTimer);
-      this.onlineUpdateRetryTimer = null;
-    }
   }
 
   hasKernelUpdate(): boolean {
@@ -1797,9 +2024,12 @@ class AppStore {
 
   async skipKernelUpdateVersion(version: string): Promise<void> {
     if (!version) return;
-    await this.setPrefs({ skippedKernelUpdateVersion: version });
-    this.kernelUpdateModalOpen = false;
-    this.notify('info', `已跳过内核 ${version} 的更新提醒`);
+    const ok = await this.setPrefs({ skippedKernelUpdateVersion: version });
+    if (ok) {
+      this.kernelStartupPromptPending = false;
+      this.kernelUpdateModalOpen = false;
+      this.notify('info', `已跳过内核 ${version} 的更新提醒`);
+    }
   }
 
   startAutoKernelUpdateLoop(): void {
@@ -1817,17 +2047,6 @@ class AppStore {
       this.autoKernelUpdateTimer = setTimeout(() => void tick(), 3_600_000);
     };
     this.autoKernelUpdateTimer = setTimeout(() => void tick(), 3500);
-  }
-
-  stopAutoKernelUpdateLoop(): void {
-    if (this.autoKernelUpdateTimer) {
-      clearTimeout(this.autoKernelUpdateTimer);
-      this.autoKernelUpdateTimer = null;
-    }
-    if (!this.autoUpdateTimer && this.onlineUpdateRetryTimer) {
-      clearTimeout(this.onlineUpdateRetryTimer);
-      this.onlineUpdateRetryTimer = null;
-    }
   }
 
   private scheduleOnlineUpdateRetry(): void {
@@ -1869,55 +2088,93 @@ class AppStore {
   }
 
   /** Switch proxy mode (Direct / SystemProxy / Tun). */
-  async setMode(mode: 'direct' | 'system_proxy' | 'tun'): Promise<void> {
-    const res = await this.runExclusive('切换模式', () => api.setMode(mode));
-    if (res) {
+  async setMode(mode: 'direct' | 'system_proxy' | 'tun'): Promise<boolean> {
+    const res = await this.runExclusive('切换模式', async () => {
+      const r = await api.setMode(mode);
+      await this.refreshStatus();
+      return r;
+    });
+    if (!res) return false;
+    if (res.ok) {
       // `res.mode` is the mode that actually took effect (the backend converges
       // to direct when the kernel lost the right to use a proxy).
-      if (res.ok) this.notify('ok', `已切换到 ${modeLabel(res.mode)}`);
-      else this.notify('err', res.message ?? `切换到 ${modeLabel(mode)} 失败`);
+      if (res.mode === 'direct') {
+        this.notify('info', '已切换到直连（未开启系统代理 / TUN）', {
+          detail: '内核保持运行，但应用流量不会经过代理。',
+        });
+      } else {
+        this.notify('ok', `已开启${modeLabel(res.mode)}`);
+      }
+    } else {
+      this.notify('err', res.message ?? `切换到 ${modeLabel(mode)} 失败`);
     }
-    await this.refreshStatus();
+    return res.ok;
   }
 
-  async setRuleMode(mode: RuleMode): Promise<void> {
-    const ok = await this.runExclusiveVoid('切换规则模式', () => api.patchMode(mode));
+  async setRuleMode(mode: RuleMode): Promise<boolean> {
+    const ok = await this.runExclusiveVoid('切换规则模式', async () => {
+      await api.patchMode(mode);
+      await this.refreshProxies();
+    });
     if (ok) {
       this.seq.ruleMode += 1;
       this.ruleMode = mode;
       this.syncEgressKey();
       this.notify('ok', `规则模式：${ruleModeLabel(mode)}`);
-      // `global` routes through `GLOBAL`, `direct` through `DIRECT`: both
-      // change the exit, so the egress answer has to be re-derived now (the
-      // poll would otherwise show the previous exit for up to 2.5 s).
-      await this.refreshProxies();
       void this.refreshEgress();
     } else {
       // Whatever is running may already have changed the mode: re-read it.
       await this.refreshRuleMode();
     }
+    return ok;
   }
 
   async kernelStart(): Promise<void> {
-    const active = this.profiles.find((p) => p.meta.active) ?? this.profiles[0];
-    if (!active) {
-      this.notify('err', '请先导入订阅');
+    const target = pickKernelStartProfile(this.profiles);
+    if (!target) {
+      if (this.profiles.length === 0) {
+        this.notify('info', '请先导入订阅后再启动内核', {
+          detail: '在「配置」页从订阅链接导入，或点击「扫描」检测本机其他 VPN 配置。',
+        });
+      } else {
+        this.notify('err', '没有可用配置可启动内核', {
+          detail: '当前配置均未通过校验或尚未同步内容，请在「配置」页刷新订阅或重新导入。',
+        });
+      }
+      if (this.pollSurface === 'main') this.go('profiles');
       return;
     }
-    const report = await this.runExclusive('启动内核', () => api.kernelStart(active.meta.id));
-    if (report) {
+    const report = await this.runExclusive('启动内核', async () => {
+      const r = await api.kernelStart(target.meta.id);
+      await Promise.all([this.refreshProfiles(), this.refreshStatus()]);
+      return r;
+    });
+    if (!report) return;
+    this.lastReport = report;
+    if (report.outcome.ok) {
       this.lastReport = report;
-      if (report.outcome.ok) this.notify('ok', `内核已启动（${report.version ?? '—'}）`);
-      else this.notify('err', `启动失败：${report.error ?? '未知错误'}`);
+      await this.refreshStatus();
+      if (this.proxyEngaged()) {
+        this.notify('ok', `内核已启动，代理运行中（${report.version ?? '—'}）`);
+      } else {
+        this.notify('info', '内核已启动（当前直连，未走代理）', {
+          detail: '请开启「系统代理」或「虚拟网卡」开关，开启后应用流量才会经过代理。',
+          durationMs: 6000,
+        });
+      }
+    } else {
+      this.notify('err', `启动失败：${report.error ?? report.outcome.error ?? '未知错误'}`, {
+        durationMs: 6500,
+      });
     }
-    await this.refreshStatus();
-    await this.refreshProfiles();
   }
 
   async kernelStop(): Promise<void> {
-    const ok = await this.runExclusiveVoid('停止内核', () => api.kernelStop());
+    const ok = await this.runExclusiveVoid('停止内核', async () => {
+      await api.kernelStop();
+      await this.refreshStatus();
+    });
     if (ok) this.notify('ok', '内核已停止，系统代理已按所有权还原');
-    await this.refreshStatus();
   }
 }
 

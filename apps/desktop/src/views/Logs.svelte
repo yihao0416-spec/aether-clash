@@ -7,6 +7,7 @@
   import Flag from '../lib/Flag.svelte';
   import Select from '../lib/Select.svelte';
   import { detectCountryCode, stripFlagEmoji } from '../lib/flags';
+  import { exitNodeName, formatChainText } from '../lib/outbound-chain';
   import type { ConnectionEntry, SystemConnection } from '../lib/ipc';
 
   const LOG_LEVEL_OPTIONS = [
@@ -26,9 +27,7 @@
   let logLevel = $state<'all' | 'error' | 'warning' | 'info'>('all');
   let logBox = $state<HTMLDivElement | undefined>(undefined);
 
-  let kernelUp = $derived(
-    store.status?.kernel_state === 'running' || store.status?.kernel_state === 'verifying',
-  );
+  let kernelUp = $derived(store.kernelIsRunning());
 
   let filteredConns = $derived.by(() => {
     const q = connFilter.trim().toLowerCase();
@@ -292,7 +291,7 @@
                   <td class="host mono">{connection.localIp.includes(':') ? '[' + connection.localIp + ']' : connection.localIp}:{connection.localPort}</td>
                   <td>
                     {#if matched?.rule}<span class="badge small">{matched.rule}</span>{/if}
-                    <span class="muted small">{(matched?.chains ?? []).join(' ← ') || (matched ? '内核连接' : '未进入内核')}</span>
+                    <span class="muted small">{formatChainText(matched?.chains) || (matched ? '内核连接' : '未进入内核')}</span>
                   </td>
                   <td class="num">{matched ? formatBytes((matched.upload ?? 0) + (matched.download ?? 0)) : '—'}</td>
                   <td class="muted small">{matched ? 'mihomo / Windows TCP' : (connection.source ?? 'Windows TCP')}</td>
@@ -331,11 +330,11 @@
                   </td>
                   <td class="chain mono">
                     {#if c.chains?.length}
-                      {@const last = c.chains[c.chains.length - 1]}
-                      {@const flagCode = detectCountryCode(last)}
+                      {@const leaf = exitNodeName(c.chains) ?? ''}
+                      {@const flagCode = detectCountryCode(leaf)}
                       <span class="exit-chain">
                         {#if flagCode}<Flag code={flagCode} size={13} shape="rect" />{/if}
-                        <span class="ellipsis">{c.chains.map((ch) => stripFlagEmoji(ch)).join(' ← ')}</span>
+                        <span class="ellipsis" title={formatChainText(c.chains)}>{[...c.chains].reverse().map((ch) => stripFlagEmoji(ch)).join(' → ')}</span>
                       </span>
                     {:else}
                       —

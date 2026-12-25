@@ -71,7 +71,8 @@
   );
 
   function close(): void {
-    store.kernelUpdateModalOpen = false;
+    if (store.kernelUpdating) return;
+    store.closeKernelUpdateModal();
   }
 
   function onKeydown(e: KeyboardEvent): void {

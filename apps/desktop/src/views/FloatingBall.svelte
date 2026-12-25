@@ -17,7 +17,8 @@
   import { listen } from '@tauri-apps/api/event';
   import * as api from '../lib/ipc';
   import { DELAY_TIMEOUT_MS, type ProxyEntry, type RuleMode } from '../lib/ipc';
-  import { store, kernelStateLabel, modeLabel, ruleModeLabel } from '../lib/store.svelte';
+  import { store, modeLabel, ruleModeLabel } from '../lib/store.svelte';
+  import { isKernelTransitioning, isProxyEngaged, kernelStatusText, proxySwitchActive } from '../lib/profile-lifecycle';
   import { formatBytes, formatRate, formatCompactRate, delayClass } from '../lib/format';
   import {
     GLOBAL_GROUP,
@@ -308,15 +309,14 @@
   }
 
   let status = $derived(store.status);
-  let kernelRunning = $derived(
-    status?.kernel_state === 'running' || status?.kernel_state === 'verifying',
-  );
+  let kernelRunning = $derived(store.kernelIsRunning());
+  let kernelBusy = $derived(isKernelTransitioning(status));
   let stateCls = $derived(
-    status?.kernel_state === 'running'
+    isProxyEngaged(status)
       ? 'ok'
       : status?.kernel_state === 'failed'
         ? 'bad'
-        : kernelRunning
+        : kernelRunning || kernelBusy
           ? 'warn'
           : 'idle',
   );
@@ -521,7 +521,7 @@
 
   /** Full read-out for the sphere's tooltip / screen-reader label. */
   let ballTitle = $derived.by(() => {
-    const state = status ? (kernelStateLabel[status.kernel_state] ?? status.kernel_state) : '未连接';
+    const state = kernelStatusText(status);
     const d =
       shownDelay === null
         ? delayTesting
@@ -676,6 +676,7 @@
   }
 
   async function toggleKernel(): Promise<void> {
+    if (!!store.busy || store.backendSwitching || kernelBusy) return;
     if (kernelRunning) await store.kernelStop();
     else await store.kernelStart();
   }
@@ -687,6 +688,10 @@
    * as "已切换".
    */
   async function pick(name: string): Promise<void> {
+    if (!kernelRunning) {
+      say('内核未运行，请先启动内核');
+      return;
+    }
     const target = targetGroup;
     if (!target) return;
     const result = await store.pickAndRouteProxy(target, name, switcher);
@@ -920,17 +925,17 @@
     <header class="head">
       <span class="dot {stateCls}" class:pulse={stateCls === 'ok'}></span>
       <strong class="title">
-        {status ? (kernelStateLabel[status.kernel_state] ?? status.kernel_state) : '未连接'}
+        {kernelStatusText(status)}
       </strong>
-      <span class="badge soft-accent num">{status ? modeLabel(status.mode) : '—'}</span>
+      <span class="badge soft-accent num">{status ? (kernelBusy ? kernelStatusText(status) : kernelRunning && status.mode === 'direct' ? '未开代理' : modeLabel(status.mode)) : '—'}</span>
       <span class="spacer"></span>
       <button
         type="button"
         class="head-power"
         class:running={kernelRunning}
-        title={kernelRunning ? '停止内核' : '启动内核'}
+        title={kernelRunning ? '停止内核' : kernelBusy ? '内核状态切换中…' : '启动内核'}
         aria-label={kernelRunning ? '停止内核' : '启动内核'}
-        disabled={!!store.busy || store.backendSwitching}
+        disabled={!!store.busy || store.backendSwitching || kernelBusy}
         onclick={() => void toggleKernel()}
       >
         <Icon name="power" size={11} />{kernelRunning ? '停止' : '启动'}
@@ -1066,8 +1071,8 @@
         {#each PROXY_MODES as m (m.id)}
           <button
             type="button"
-            class={status?.mode === m.id ? 'active' : ''}
-            disabled={!!store.busy || store.backendSwitching}
+            class={m.id === 'direct' ? (status?.mode === 'direct' ? 'active' : '') : (proxySwitchActive(status, m.id) ? 'active' : '')}
+            disabled={!!store.busy || store.backendSwitching || kernelBusy || (m.id !== 'direct' && !kernelRunning)}
             onclick={() => void switchProxyMode(m.id)}
           >
             {m.label}
@@ -1080,7 +1085,7 @@
           <button
             type="button"
             class={store.ruleMode === m ? 'active' : ''}
-            disabled={!kernelRunning || !!store.busy}
+            disabled={!kernelRunning || !!store.busy || store.backendSwitching || kernelBusy}
             onclick={() => void store.setRuleMode(m)}
           >
             {ruleModeLabel(m)}
@@ -1200,6 +1205,7 @@
                 type="button"
                 class="node-pick"
                 class:current
+                disabled={!kernelRunning || !!store.busy}
                 onclick={() => void pick(m.name)}
                 title={m.name}
               >
@@ -1216,7 +1222,7 @@
                   class="delay-pill num {delayCls(ms)}"
                   title={ms === undefined ? '测速' : '点击重新测速'}
                   aria-label="测速 {m.name}"
-                  disabled={testingNode === m.name}
+                  disabled={testingNode === m.name || !kernelRunning}
                   onclick={() => void testOne(m.name)}
                 >
                   {#if testingNode === m.name}

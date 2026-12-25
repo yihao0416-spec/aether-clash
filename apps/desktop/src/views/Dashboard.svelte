@@ -4,11 +4,19 @@
   import { cubicOut } from 'svelte/easing';
   import {
     store,
-    kernelStateLabel,
     ruleModeLabel,
     DASH_CARDS,
     type DashCardId,
   } from '../lib/store.svelte';
+import {
+  canProbeProxyEgress,
+  isKernelTransitioning,
+  isProxyEngaged,
+  kernelStatusText,
+  pickDisplayProfile,
+  proxySwitchActive,
+} from '../lib/profile-lifecycle';
+import { exitNodeName } from '../lib/outbound-chain';
   import {
     formatBytes,
     splitBytes,
@@ -31,7 +39,7 @@
   import ProxyDrawer from '../lib/ProxyDrawer.svelte';
   import ProfileDrawer from '../lib/ProfileDrawer.svelte';
   import * as api from '../lib/ipc';
-  import { DELAY_TIMEOUT_MS, isPendingDiscovered } from '../lib/ipc';
+import { DELAY_TIMEOUT_MS } from '../lib/ipc';
   import type { RuleMode, ConnectionEntry } from '../lib/ipc';
 
   const RULE_MODES: RuleMode[] = ['rule', 'global', 'direct'];
@@ -88,34 +96,21 @@
   }
 
   let status = $derived(store.status);
-  let activeProfile = $derived(
-    store.profiles.find((p) => p.meta.active) ??
-      store.profiles.find((p) => !isPendingDiscovered(p)) ??
-      store.profiles[0] ??
-      null,
-  );
+  let activeProfile = $derived(pickDisplayProfile(store.profiles));
   let latest = $derived(store.traffic.length ? store.traffic[store.traffic.length - 1] : null);
-  let kernelRunning = $derived(
-    status?.kernel_state === 'running' || status?.kernel_state === 'verifying',
-  );
-  let kernelBusy = $derived(
-    status?.kernel_state === 'starting' ||
-      status?.kernel_state === 'verifying' ||
-      status?.kernel_state === 'reloading' ||
-      status?.kernel_state === 'rolling_back',
-  );
-  let sysProxyOn = $derived(status?.mode === 'system_proxy');
-  let tunOn = $derived(status?.mode === 'tun');
+  let kernelRunning = $derived(store.kernelIsRunning());
+  let proxyEngaged = $derived(isProxyEngaged(status));
+  let kernelBusy = $derived(isKernelTransitioning(status));
+  let sysProxyOn = $derived(proxySwitchActive(status, 'system_proxy'));
+  let tunOn = $derived(proxySwitchActive(status, 'tun'));
 
-  let stateLabel = $derived(
-    status ? (kernelStateLabel[status.kernel_state] ?? status.kernel_state) : '未连接',
-  );
+  let stateLabel = $derived(kernelStatusText(status));
   let stateCls = $derived(
-    status?.kernel_state === 'running'
+    proxyEngaged
       ? 'ok'
       : status?.kernel_state === 'failed'
         ? 'bad'
-        : kernelBusy
+        : kernelRunning || kernelBusy
           ? 'warn'
           : 'idle',
   );
@@ -130,7 +125,7 @@
   let ghostLabel = $derived(store.dashDragging ? labelOf(store.dashDragging) : '');
 
   // ---- Hero command card -----------------------------------------------
-  let egress = $derived(store.egress);
+  let egress = $derived(canProbeProxyEgress(status, store.ruleMode) ? store.egress : null);
   let groups = $derived(orderedProxyGroups(store.proxyCatalog));
   /**
    * The outbound traffic actually leaves through, resolved from the proxy map
@@ -160,24 +155,39 @@
   /** What a latency probe can be sent to (`null` when nothing is resolved). */
   let probeTarget = $derived(outbound.probe);
 
-  /** Big headline: public egress IP when known, else what is serving right now. */
+  /** Big headline: public egress IP when proxied, else explain what is happening. */
   let heroValue = $derived(
-    egress?.ip ?? currentNode ?? (kernelRunning ? `端口 ${store.metrics?.mixed_port ?? '—'}` : '未连接'),
+    egress?.ip ??
+      (!kernelRunning
+        ? '未连接'
+        : status?.mode === 'direct'
+          ? '未开启代理'
+          : store.ruleMode === 'direct'
+            ? '直连模式'
+            : (currentNode ?? `端口 ${store.metrics?.mixed_port ?? '—'}`)),
   );
   // Always names the resolved outbound next to the exit country, so the card
   // visibly follows the node / mode the user picked on the 代理 page.
   let heroSub = $derived(
     egress
       ? `${egress.country_code ?? '—'} · ${currentNode ? stripFlagEmoji(currentNode) : '出口 IP'}`
-      : kernelRunning
-        ? store.ruleMode === 'direct'
-          ? '直连模式'
-          : currentNode
-            ? stripFlagEmoji(currentNode)
-            : '当前节点'
-        : '内核未运行',
+      : !kernelRunning
+        ? '内核未运行'
+        : status?.mode === 'direct'
+          ? '开启下方「系统代理」或「虚拟网卡」后走代理'
+          : store.ruleMode === 'direct'
+            ? '出站为直连模式，流量不经过代理'
+            : currentNode
+              ? stripFlagEmoji(currentNode)
+              : '代理已开启',
   );
-  let heroOrg = $derived(egress?.org ?? (currentNode ? stripFlagEmoji(currentNode) : '—'));
+  let heroOrg = $derived(
+    egress
+      ? (egress.org ?? (currentNode ? stripFlagEmoji(currentNode) : '—'))
+      : proxyEngaged && store.ruleMode !== 'direct' && currentNode
+        ? stripFlagEmoji(currentNode)
+        : '—',
+  );
   const IP_TYPE_LABEL: Record<string, string> = {
     residential: '住宅',
     datacenter: '机房',
@@ -209,7 +219,7 @@
   let heroRegionNode = $derived.by(() => {
     if (!egress) return heroSub;
     const cleanNode = currentNode ? stripFlagEmoji(currentNode) : '';
-    if (!cleanNode) return egressFlagCode ?? '—';
+    if (!cleanNode) return egressFlagCode ?? '出口 IP';
     if (egressFlagCode && nodeFlagCode && egressFlagCode !== nodeFlagCode) {
       return `${cleanNode} · IP ${egressFlagCode}`;
     }
@@ -337,17 +347,17 @@
     const code = detectCountryCode(egress?.country_code);
     if (code) lastEgressFlag = code;
   });
-  let nodeFlagCode = $derived(kernelRunning ? detectCountryCode(currentNode) : null);
+  let nodeFlagCode = $derived(
+    proxyEngaged && store.ruleMode !== 'direct' ? detectCountryCode(currentNode) : null,
+  );
   let egressFlagCode = $derived(detectCountryCode(egress?.country_code));
   let heroFlagCode = $derived(
-    nodeFlagCode ??
-      egressFlagCode ??
-      (heroProbing && lastEgressFlag ? lastEgressFlag : null),
+    nodeFlagCode ?? egressFlagCode ?? (heroProbing && lastEgressFlag ? lastEgressFlag : null),
   );
 
   // Continuous morph sync with kernel state (instant on initial mount).
   $effect(() => {
-    const target = kernelRunning ? 1 : 0;
+    const target = proxyEngaged ? 1 : kernelRunning ? 0.5 : 0;
     untrack(() => {
       if (!orbInitialized) {
         orbInitialized = true;
@@ -628,8 +638,7 @@
     return c.rulePayload ? `${c.rule} · ${c.rulePayload}` : c.rule;
   }
   function exitText(c: ConnectionEntry): string {
-    const chains = c.chains ?? [];
-    return chains.length ? chains[chains.length - 1] : '—';
+    return exitNodeName(c.chains) ?? '—';
   }
   function connAge(c: ConnectionEntry): string {
     if (!c.start) return '—';
@@ -648,35 +657,37 @@
     // The store serialises kernel / proxy state changes (`runExclusive`): a
     // second click while the first waits for an administrator prompt is refused
     // there, so this only has to guard its own start-then-switch sequence.
-    if (starting || store.busy) {
+    if (starting || store.busy || store.backendSwitching) {
       el.checked = store.status?.mode === kind;
       return;
     }
-    const active = kind === 'system_proxy' ? sysProxyOn : tunOn;
+    const active = store.status?.mode === kind;
     try {
       if (active) {
         await store.setMode('direct');
         return;
       }
-      if (!kernelRunning) {
+      if (!store.kernelIsRunning()) {
         starting = true;
         await store.kernelStart();
         starting = false;
       }
-      if (store.status?.kernel_state === 'running' || store.status?.kernel_state === 'verifying') {
+      if (store.kernelIsRunning()) {
         await store.setMode(kind);
       } else {
-        store.notify('err', '内核未就绪，请检查订阅后重试');
+        if (store.status?.kernel_state !== 'stopped' && store.status?.kernel_state !== 'failed') {
+          store.notify('err', '内核尚未就绪，请稍候重试');
+        }
       }
     } finally {
       // The checkbox is a controlled input: mirror the authoritative mode so a
       // failed switch never leaves the UI showing "on".
-      el.checked = store.status?.mode === kind;
+      el.checked = proxySwitchActive(store.status, kind);
     }
   }
 
   async function toggleKernel(): Promise<void> {
-    if (store.busy) return;
+    if (store.busy || store.backendSwitching || starting || kernelBusy) return;
     if (kernelRunning) await store.kernelStop();
     else await store.kernelStart();
   }
@@ -702,17 +713,7 @@
     refreshingConfig = true;
     const minSpin = new Promise((resolve) => setTimeout(resolve, 580));
     try {
-      // Applying a profile restarts the kernel: serialise it against the other
-      // kernel / proxy state changes.
-      const report = await store.runExclusive('刷新订阅', () => api.refreshProfile(id));
-      await minSpin;
-      if (report) {
-        store.lastReport = report;
-        if (report.outcome.ok) store.notify('ok', '订阅已刷新');
-        else store.notify('err', `刷新失败：${report.error ?? '未知错误'}`);
-        await store.refreshProfiles();
-        await store.refreshStatus();
-      }
+      await Promise.all([store.profileActions.refreshProfileContent(id), minSpin]);
     } finally {
       refreshingConfig = false;
     }
@@ -1066,7 +1067,7 @@
     <Icon name="alert" size={16} />
     <span>{store.health}</span>
     <span class="spacer"></span>
-    <button type="button" class="ghost sm" onclick={() => (store.health = null)}>知道了</button>
+    <button type="button" class="ghost sm" onclick={() => store.dismissHealth()}>知道了</button>
   </div>
 {/if}
 
@@ -1337,17 +1338,17 @@
                 class="hero-orb"
                 class:on={kernelRunning}
                 class:busy={(kernelBusy || starting) && !kernelRunning}
-                title={kernelRunning ? '停止内核' : kernelBusy || starting ? '正在切换状态…' : '启动内核'}
+                title={kernelRunning ? (proxyEngaged ? '停止内核' : '停止内核（当前直连未开代理）') : kernelBusy || starting ? '正在切换状态…' : '启动内核'}
                 aria-label={kernelRunning ? '停止内核' : '启动内核'}
                 aria-pressed={kernelRunning}
-                disabled={!!store.busy || starting}
+                disabled={!!store.busy || starting || kernelBusy || store.backendSwitching}
                 onclick={toggleKernel}
               >
                 <svg class="orb-svg" viewBox="0 0 100 100" aria-hidden="true">
                   <g class="orb-rot" class:spinning={orbSpinning}>
                     <path class="orb-shape" d={orbWavePath} />
                   </g>
-                  {#if (kernelBusy || starting) && !kernelRunning}
+                  {#if kernelBusy || starting}
                     <circle class="orb-busy-arc" cx="50" cy="50" r="42" />
                   {/if}
                   <circle
@@ -1361,7 +1362,7 @@
                 <span
                   class="orb-glyph"
                   class:core-active={orbCoreActive}
-                  class:busy={(kernelBusy || starting) && !kernelRunning}
+                  class:busy={kernelBusy || starting}
                 >
                   <Icon name="power" size={23} stroke={2.15} />
                 </span>
@@ -1463,7 +1464,7 @@
                 <button
                   type="button"
                   class={store.ruleMode === m ? 'active' : ''}
-                  disabled={!kernelRunning}
+                  disabled={!kernelRunning || !!store.busy || store.backendSwitching}
                   onclick={() => store.setRuleMode(m)}
                 >
                   <Icon name={m === 'rule' ? 'layers' : m === 'global' ? 'globe' : 'link'} size={13} />
@@ -1538,7 +1539,9 @@
           <div class="compact-text">
             <strong>系统代理</strong>
             <span class="muted small">
-              {#if sysProxyOn}
+              {#if kernelBusy}
+                {stateLabel}…
+              {:else if sysProxyOn}
                 已开启 · 端口 {store.metrics?.mixed_port ?? '—'}
               {:else if tunOn}
                 已让位虚拟网卡
@@ -1551,7 +1554,7 @@
             <input
               type="checkbox"
               checked={sysProxyOn}
-              disabled={!!store.busy || starting}
+              disabled={!!store.busy || starting || kernelBusy || store.backendSwitching}
               aria-label="系统代理开关"
               onchange={(e) => toggleProxySwitch('system_proxy', e.currentTarget as HTMLInputElement)}
             />
@@ -1562,14 +1565,14 @@
           <div class="compact-text">
             <strong>虚拟网卡</strong>
             <span class="muted small">
-              {tunOn ? '已开启' : '已关闭'}
+              {kernelBusy ? `${stateLabel}…` : tunOn ? '已开启' : '已关闭'}
             </span>
           </div>
           <label class="switch">
             <input
               type="checkbox"
               checked={tunOn}
-              disabled={!!store.busy || starting}
+              disabled={!!store.busy || starting || kernelBusy || store.backendSwitching}
               aria-label="TUN 模式开关"
               onchange={(e) => toggleProxySwitch('tun', e.currentTarget as HTMLInputElement)}
             />
@@ -2094,7 +2097,7 @@
               <span class="badge accent num">新版本</span>
             {/if}
             <span class="spacer"></span>
-            <span class="badge {stateCls}"><span class="dot {stateCls}" class:pulse={stateCls === 'ok'}></span>{kernelRunning ? '运行中' : '已停止'}</span>
+            <span class="badge {stateCls}"><span class="dot {stateCls}" class:pulse={stateCls === 'ok'}></span>{kernelRunning ? '运行中' : stateLabel}</span>
           </div>
           <div class="kernel-grid">
             <div class="subcard k-cell">
@@ -2110,7 +2113,7 @@
             <button
               type="button"
               class="btn-tonal sm full-w"
-              onclick={() => (store.kernelUpdateModalOpen = true)}
+              onclick={() => store.openKernelUpdateModal()}
             >
               <Icon name={store.kernelUpdating ? 'refresh' : 'download'} size={13} class={store.kernelUpdating ? 'spin' : ''} />
               {store.kernelUpdating ? '正在更新内核…' : `更新内核到 ${store.kernelUpdate?.latest_version}`}

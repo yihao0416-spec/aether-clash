@@ -55,21 +55,13 @@ pub fn fetch_subscription(
     url: &str,
     user_agent: &str,
 ) -> CoreResult<FetchOutcome> {
-    let url = url.trim();
-    if url.is_empty() {
-        return Err(CoreError::InvalidInput("subscription url is empty".into()));
-    }
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(CoreError::InvalidInput(
-            "subscription url must start with http:// or https://".into(),
-        ));
-    }
+    let url = validate_subscription_url(url)?;
     let headers = vec![
         ("User-Agent".to_string(), user_agent.to_string()),
         ("Accept".to_string(), "*/*".to_string()),
     ];
     let resp = getter
-        .get(url, &headers, 12_000)
+        .get(&url, &headers, 12_000)
         .map_err(CoreError::InvalidInput)?;
     if resp.status != 200 {
         return Err(CoreError::InvalidInput(format!(
@@ -94,9 +86,7 @@ pub fn fetch_subscription(
     }).and_then(|name| clean_profile_name(&name))
         .or_else(|| resp.header("content-disposition").and_then(parse_content_disposition_name)
             .and_then(|name| clean_profile_name(&name)))
-        .or_else(|| url.split_once("://").and_then(|(_, rest)| rest.split('/').next())
-            .and_then(|authority| authority.rsplit('@').next())
-            .filter(|host| !host.is_empty()).map(str::to_owned));
+        .or_else(|| fallback_host_name(&url));
     let etag = resp.header("etag").map(|s| s.to_string());
     Ok(FetchOutcome {
         body: resp.body,
@@ -104,6 +94,95 @@ pub fn fetch_subscription(
         suggested_name,
         etag,
     })
+}
+
+/// Validate and normalise a subscription URL (trimmed `http://` / `https://`
+/// URL with a non-empty host authority). Shared by `save_profile` (so an invalid
+/// URL is never persisted into a profile that then cannot be refreshed) and
+/// `fetch_subscription`.
+pub fn validate_subscription_url(url: &str) -> CoreResult<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidInput("subscription url is empty".into()));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(CoreError::InvalidInput(
+            "subscription url must not contain whitespace or control characters".into(),
+        ));
+    }
+    let (scheme, rest) = trimmed.split_once("://").ok_or_else(|| {
+        CoreError::InvalidInput("subscription url must start with http:// or https://".into())
+    })?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(CoreError::InvalidInput(
+            "subscription url must start with http:// or https://".into(),
+        ));
+    }
+    let authority = authority_of(rest);
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let (inside, tail) = after_open.split_once(']').ok_or_else(|| {
+            CoreError::InvalidInput("subscription url has an unclosed IPv6 host bracket".into())
+        })?;
+        let port = tail.strip_prefix(':').map(str::to_string);
+        if !tail.is_empty() && tail.strip_prefix(':').is_none() {
+            return Err(CoreError::InvalidInput(
+                "subscription url host is invalid".into(),
+            ));
+        }
+        (inside, port)
+    } else {
+        match host_port.split_once(':') {
+            Some((h, p)) => (h, Some(p.to_string())),
+            None => (host_port, None),
+        }
+    };
+    if host.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "subscription url must include a valid host".into(),
+        ));
+    }
+    if let Some(p) = port {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err() {
+            return Err(CoreError::InvalidInput(
+                "subscription url has an invalid port".into(),
+            ));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Authority part of a URL's rest (after 'scheme://'): everything before the
+/// first '/', '?' or '#'.
+fn authority_of(rest: &str) -> &str {
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// Extract a safe host-only fallback name from a subscription URL.
+///
+/// The authority ends at the first `/`, `?` or `#` — URLs like
+/// `https://example.com?token=secret` must never turn `?token=secret` into the
+/// profile name. Credentials before `@` and `:port` are stripped as well.
+fn fallback_host_name(url: &str) -> Option<String> {
+    let rest = url.trim().split_once("://").map(|(_, r)| r)?;
+    let authority = authority_of(rest);
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(after_open) = host_port.strip_prefix('[') {
+        after_open
+            .split_once(']')
+            .map(|(inside, _)| inside)
+            .unwrap_or(after_open)
+    } else if let Some((h, port)) = host_port.rsplit_once(':') {
+        if !h.contains(':') && (port.is_empty() || port.bytes().all(|b| b.is_ascii_digit())) {
+            h
+        } else {
+            host_port
+        }
+    } else {
+        host_port
+    };
+    clean_profile_name(host)
 }
 
 #[cfg(test)]
@@ -199,6 +278,33 @@ mod tests {
         };
         assert!(fetch_subscription(&g, "", DEFAULT_USER_AGENT).is_err());
         assert!(fetch_subscription(&g, "ftp://x/sub", DEFAULT_USER_AGENT).is_err());
+        assert!(fetch_subscription(&g, "https://", DEFAULT_USER_AGENT).is_err());
+        assert!(fetch_subscription(&g, "https://?token=1", DEFAULT_USER_AGENT).is_err());
+        assert!(fetch_subscription(&g, "http://:8080/sub", DEFAULT_USER_AGENT).is_err());
+        assert!(fetch_subscription(&g, "https://sub.example.com:notaport/x", DEFAULT_USER_AGENT).is_err());
+        assert!(fetch_subscription(&g, "https://[::1/sub", DEFAULT_USER_AGENT).is_err());
+        assert!(fetch_subscription(&g, "http://exa mple.com/sub", DEFAULT_USER_AGENT).is_err());
         assert!(fetch_subscription(&g, "  https://x/sub  ", DEFAULT_USER_AGENT).is_ok());
+    }
+
+    #[test]
+    fn fallback_name_strips_query_fragment_port_and_credentials() {
+        let g = MockGetter {
+            status: 200,
+            headers: vec![],
+            body: b"proxies: []".to_vec(),
+        };
+        for (url, expected) in [
+            ("https://sub.example.com?token=secret123", "sub.example.com"),
+            ("https://sub.example.com#frag-token", "sub.example.com"),
+            ("https://sub.example.com:8443?token=abc", "sub.example.com"),
+            ("https://user:pw@sub.example.com:443/sub?x=1#y", "sub.example.com"),
+            ("http://[2001:db8::1]:8080?token=x", "2001:db8::1"),
+            ("  https://Sub.Example.com/path  ", "Sub.Example.com"),
+        ] {
+            let out = fetch_subscription(&g, url, DEFAULT_USER_AGENT).unwrap();
+            assert_eq!(out.suggested_name.as_deref(), Some(expected), "url={url}");
+        }
+        assert_eq!(fallback_host_name("https://?token=only"), None);
     }
 }

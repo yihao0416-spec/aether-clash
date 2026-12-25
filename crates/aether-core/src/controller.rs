@@ -14,7 +14,7 @@
 //! | proxies & groups | [`ControllerClient::proxies`] |
 //! | select node | [`ControllerClient::select_proxy`] |
 //! | delay test | [`ControllerClient::proxy_delay`] / [`ControllerClient::group_delay`] |
-//! | providers | [`ControllerClient::providers_proxies`] |
+//! | providers | [`ControllerClient::providers_proxies`] / [`ControllerClient::rule_providers`] |
 //! | connections | [`ControllerClient::connections`] / [`ControllerClient::close_connections`] |
 //! | traffic / logs | [`WsClient`] (WebSocket `/traffic`, `/logs?level=`) |
 
@@ -372,6 +372,11 @@ impl ControllerClient {
         self.send_json("GET", "/providers/proxies", None)
     }
 
+    /// `GET /providers/rules`.
+    pub fn rule_providers(&self) -> CoreResult<ProviderListResponse> {
+        self.send_json("GET", "/providers/rules", None)
+    }
+
     /// `GET /connections`.
     pub fn connections(&self) -> CoreResult<ConnectionsResponse> {
         self.send_json("GET", "/connections", None)
@@ -669,6 +674,45 @@ mod tests {
         assert!(p.proxies.contains_key("GLOBAL"));
         let prov = c.providers_proxies().unwrap();
         assert!(prov.providers.contains_key("p1"));
+    }
+
+    #[test]
+    fn rule_providers_requests_expected_endpoint_and_parses_map() {
+        let c = client(|req| {
+            assert_eq!(req.method, "GET");
+            assert_eq!(req.path, "/providers/rules");
+            assert!(req.headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer s3cr3t"));
+            json_resp(
+                200,
+                r#"{"providers":{"rp-a":{"name":"rp-a","type":"Rule","vehicleType":"HTTP","ruleCount":0,"updatedAt":"0001-01-01T00:00:00Z"},"rp-b":{"name":"rp-b","type":"Rule","vehicleType":"HTTP","ruleCount":12,"updatedAt":"2026-12-25T08:00:00Z"}}}"#,
+            )
+        });
+        let resp = c.rule_providers().unwrap();
+        assert_eq!(resp.providers.len(), 2);
+        assert_eq!(resp.providers["rp-a"]["vehicleType"], "HTTP");
+        assert_eq!(resp.providers["rp-b"]["ruleCount"], 12);
+    }
+
+    #[test]
+    fn rule_providers_empty_and_incompatible_shapes() {
+        let empty = client(|_| json_resp(200, r#"{"providers":{}}"#));
+        assert!(empty.rule_providers().unwrap().providers.is_empty());
+
+        // Missing `providers` key defaults to an empty map (no rule sets to report).
+        let missing = client(|_| json_resp(200, r#"{}"#));
+        assert!(missing.rule_providers().unwrap().providers.is_empty());
+
+        // Non-2xx (e.g. endpoint not supported) is an error.
+        let unsupported = client(|_| {
+            json_resp(404, r#"{"message":"404 page not found https://secret.invalid/x"}"#)
+        });
+        assert!(unsupported.rule_providers().is_err());
+
+        // Invalid JSON or wrong field types fail deserialization.
+        let bad_json = client(|_| json_resp(200, "not json"));
+        assert!(bad_json.rule_providers().is_err());
+        let bad_shape = client(|_| json_resp(200, r#"{"providers":[1,2,3]}"#));
+        assert!(bad_shape.rule_providers().is_err());
     }
 
     #[test]

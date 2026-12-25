@@ -9,20 +9,27 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use aether_core::hash::sha256_hex;
-use aether_core::profile::fetch::{fetch_subscription, HttpGetter, DEFAULT_USER_AGENT};
+use aether_core::profile::fetch::{
+    fetch_subscription, validate_subscription_url, HttpGetter, DEFAULT_USER_AGENT,
+};
 use aether_core::profile::local_import::{
     read_local_config, read_local_source_link, source_path_key, write_local_source_link,
     LocalSourceLink,
 };
 use aether_core::profile::manager::{now_epoch_secs, ProfileManager, ProfileMeta};
-use aether_core::profile::render::{detect_kind, render, RenderInput, RuntimeSettings, SourceKind};
+use aether_core::profile::render::{
+    render, validate_override, RenderInput, RuntimeSettings, SourceKind,
+};
 use aether_core::profile::staging::StagingPorts;
+use aether_core::CoreResult;
+use aether_core::profile::store::StartupDecision;
 use aether_core::profile::store::{VersionId, VersionStore};
 use aether_core::profile::vpn_scan::{
     discover_vpn_profiles, discover_vpn_profiles_in, is_clash_profile_yaml, VpnDiscovery,
     VpnProfileRoot,
 };
 use serde::Serialize;
+
 
 use crate::kernel::{
     cleanup_runtime, free_mixed_port, local_files_of, pick_mixed_port, ApplyOutcome, KernelManager,
@@ -134,7 +141,23 @@ impl Workflow {
     /// Startup housekeeping: remove stale runtime/staging dirs and report
     /// whether a previous session left an unconfirmed switch (active != last_good).
     pub fn startup_housekeeping(&self) -> (usize, bool) {
-        let removed = cleanup_runtime(&self.data_root);
+        let _guard = self.lock();
+        let mut removed = cleanup_runtime(&self.data_root);
+        // Clean up staging directories left behind if a process crashed after
+        // renaming a profile dir out of profiles/ (never touch live processes').
+        if let Ok(entries) = std::fs::read_dir(&self.data_root) {
+            let self_pid = format!("{}-", std::process::id());
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(rest) = name.strip_prefix(".profile-removing-") {
+                    if !rest.starts_with(&self_pid) && entry.path().is_dir()
+                        && std::fs::remove_dir_all(entry.path()).is_ok()
+                    {
+                        removed += 1;
+                    }
+                }
+            }
+        }
         let mut needs_attention = false;
         if let Ok(list) = self.profiles.list() {
             for meta in list {
@@ -150,7 +173,9 @@ impl Workflow {
     }
 
     /// Import pasted content (Clash YAML / base64 / node list) as a new version
-    /// and apply it.
+    /// and apply it. A brand-new profile whose first apply fails is cleaned up so
+    /// a failed paste never leaves a broken empty card behind; re-importing into
+    /// an existing profile keeps its previous last_good on failure.
     pub fn import_pasted(
         &self,
         profile_id: &str,
@@ -165,13 +190,37 @@ impl Workflow {
         if content.trim().is_empty() {
             return fail(profile_id, "imported content is empty".to_string());
         }
-        self.ensure_profile(profile_id, name);
-        self.write_and_apply(profile_id, content.as_bytes(), runtime_override, false)
+        let created = match self.ensure_profile(profile_id, name) {
+            Ok(created) => created,
+            Err(e) => return fail(profile_id, e),
+        };
+        let report =
+            self.write_and_apply(profile_id, content.as_bytes(), runtime_override, false, None);
+        if report.outcome.ok {
+            self.clear_stale_pending_link(profile_id);
+            if let Ok(Some(mut meta)) = self.profiles.get(profile_id) {
+                meta.updated_at = now_epoch_secs();
+                meta.last_error = None;
+                let _ = self.profiles.upsert(meta);
+            }
+        }
+        if created && !report.outcome.ok {
+            if let Err(e) = self.profiles.remove(profile_id) {
+                return fail(
+                    profile_id,
+                    format!(
+                        "{}; failed to clean up failed import: {e}",
+                        report.error.as_deref().unwrap_or("apply failed")
+                    ),
+                );
+            }
+        }
+        report
     }
 
     /// Refresh a single profile's subscription metadata (name, userinfo,
-    /// `updated_at`) without restarting the kernel or touching `active` /
-    /// `last_good`. Used to update inactive URL subscriptions in bulk.
+    /// updated_at) without restarting the kernel or touching active /
+    /// last_good. Used to update inactive URL subscriptions in bulk.
     pub fn refresh_profile_metadata(
         &self,
         profile_id: &str,
@@ -192,14 +241,19 @@ impl Workflow {
         let ua = meta.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT);
         let fetched = fetch_subscription(getter, &url, ua);
         let _guard = self.lock();
+        let current = match self.profiles.get(profile_id) {
+            Ok(Some(current)) => current,
+            Ok(None) => return Ok(false),
+            Err(e) => return Err(format!("{e}")),
+        };
+        if current.url.as_deref() != Some(url.as_str()) {
+            // URL changed while fetching: never write stale userinfo/timestamps
+            // (or a fetch error from the old URL) onto the new subscription.
+            return Ok(false);
+        }
         match fetched {
             Ok(fetched) => {
-                let Ok(Some(mut current)) = self.profiles.get(profile_id) else {
-                    return Ok(false);
-                };
-                if current.url != meta.url {
-                    return Ok(false);
-                }
+                let mut current = current;
                 current.update_suggested_name(fetched.suggested_name.as_deref());
                 if fetched.userinfo.is_some() {
                     current.userinfo = fetched.userinfo;
@@ -213,105 +267,250 @@ impl Workflow {
             }
             Err(e) => {
                 let msg = format!("fetch failed: {e}");
-                let _ = self.profiles.record_error(profile_id, msg.clone());
+                self.profiles
+                    .record_error(profile_id, msg.clone())
+                    .map_err(|write_err| format!("{msg} (record error failed: {write_err})"))?;
                 Err(msg)
             }
         }
     }
 
-    /// Refresh a profile from its subscription URL.
+    /// Refresh a profile from its subscription URL. The network fetch runs
+    /// outside the commit lock; before applying we re-check under the lock that
+    /// the profile still exists and its URL was not changed in the meantime.
+    /// Refresh a profile from its subscription URL. The network fetch runs
+    /// outside the commit lock; before applying we re-check under the lock that
+    /// the profile still exists and its URL was not changed in the meantime.
     pub fn refresh_profile(
         &self,
         profile_id: &str,
         getter: &dyn HttpGetter,
         runtime_override: Option<&RuntimeSettings>,
     ) -> UpdateReport {
-        let _guard = self.lock();
-        let meta = match self.profiles.get(profile_id) {
-            Ok(Some(m)) => m,
-            Ok(None) => return fail(profile_id, "profile does not exist".to_string()),
-            Err(e) => return fail(profile_id, format!("{e}")),
-        };
-        let Some(url) = meta.url.clone() else {
-            return fail(profile_id, "profile has no subscription url".to_string());
-        };
-        let ua = meta.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT);
-        let fetched = match fetch_subscription(getter, &url, ua) {
-            Ok(f) => f,
-            Err(e) => {
-                let _ = self.profiles.record_error(profile_id, e.to_string());
-                return fail(profile_id, format!("fetch failed: {e}"));
+        if let Err(e) = ProfileManager::validate_id(profile_id) {
+            return fail(profile_id, format!("{e}"));
+        }
+        let meta = {
+            let _guard = self.lock();
+            match self.profiles.get(profile_id) {
+                Ok(Some(m)) => m,
+                Ok(None) => return fail(profile_id, "profile does not exist".to_string()),
+                Err(e) => return fail(profile_id, format!("{e}")),
             }
         };
-        let report = self.write_and_apply(profile_id, &fetched.body, runtime_override, false);
-        if let Ok(Some(mut updated)) = self.profiles.get(profile_id) {
-            updated.update_suggested_name(fetched.suggested_name.as_deref());
-            updated.userinfo = fetched.userinfo.clone();
-            let _ = self.profiles.upsert(updated);
+        let Some(raw_url) = meta.url.as_deref() else {
+            return fail(profile_id, "profile has no subscription url".to_string());
+        };
+        let url = match validate_subscription_url(raw_url) {
+            Ok(u) => u,
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = self.profiles.record_error(profile_id, msg.clone());
+                return fail(profile_id, format!("fetch failed: {msg}"));
+            }
+        };
+        let ua = meta.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT);
+        let fetched = fetch_subscription(getter, &url, ua);
+
+        let _guard = self.lock();
+        let current = match self.profiles.get(profile_id) {
+            Ok(Some(m)) => m,
+            Ok(None) => return fail(profile_id, "profile was removed during refresh".to_string()),
+            Err(e) => return fail(profile_id, format!("{e}")),
+        };
+        if current.url.as_deref().map(str::trim) != Some(raw_url.trim()) {
+            // URL changed (or profile was edited) while fetching: do not apply
+            // bytes fetched from the old URL onto the new URL, and do not write
+            // the old URL's userinfo/timestamps onto the new subscription.
+            return fail(
+                profile_id,
+                "subscription url changed during refresh; retry refresh".to_string(),
+            );
         }
-        if report.error.is_none() {
-            let _ = self.profiles.record_success(profile_id, fetched.userinfo, now_epoch_secs());
-        } else if let Some(err) = &report.error {
-            let _ = self.profiles.record_error(profile_id, err.clone());
+
+        let fetched = match fetched {
+            Ok(f) => f,
+            Err(e) => {
+                let msg = format!("fetch failed: {e}");
+                if let Err(record_err) = self.profiles.record_error(profile_id, msg.clone()) {
+                    return fail(
+                        profile_id,
+                        format!("{msg}; record error failed: {record_err}"),
+                    );
+                }
+                return fail(profile_id, msg);
+            }
+        };
+
+        let report = self.write_and_apply(profile_id, &fetched.body, runtime_override, false, None);
+        match self.profiles.get(profile_id) {
+            Ok(Some(mut updated)) => {
+                updated.update_suggested_name(fetched.suggested_name.as_deref());
+                if report.outcome.ok {
+                    updated.updated_at = now_epoch_secs();
+                    updated.userinfo = fetched.userinfo.clone();
+                    updated.last_error = None;
+                    self.clear_stale_pending_link(profile_id);
+                } else if let Some(err) = &report.error {
+                    updated.last_error = Some(err.clone());
+                }
+                if let Err(e) = self.profiles.upsert(updated) {
+                    return fail(
+                        profile_id,
+                        format!(
+                            "{}; update profile metadata failed: {e}",
+                            report.error.as_deref().unwrap_or("apply failed")
+                        ),
+                    );
+                }
+            }
+            Ok(None) => {
+                return fail(profile_id, "profile was removed during apply".to_string());
+            }
+            Err(e) => {
+                return fail(profile_id, format!("read updated profile metadata: {e}"));
+            }
         }
         report
     }
 
-    /// Re-apply the current `last_good` version (e.g. after an override edit or
-    /// when switching the active profile). Takes the commit lock itself; callers
-    /// must NOT hold it.
+    /// Re-apply the current last_good version (or a local profile's pending
+    /// version, e.g. after a local file edit or when switching to a pending local
+    /// profile). Takes the commit lock itself; internal callers that already
+    /// hold the lock must call reapply_locked.
     pub fn reapply_override(&self, profile_id: &str) -> UpdateReport {
-        self.reapply_impl(profile_id, false)
-    }
-
-    /// Like [`Self::reapply_override`], but **forces the kernel to restart even
-    /// when the rendered config is byte-identical** to what is currently served.
-    /// Used after a kernel binary update: the content is the same by design,
-    /// only the executable changed.
-    pub fn reapply_override_forced(&self, profile_id: &str) -> UpdateReport {
-        self.reapply_impl(profile_id, true)
-    }
-
-    fn reapply_impl(&self, profile_id: &str, force_restart: bool) -> UpdateReport {
         let _guard = self.lock();
+        self.reapply_locked(profile_id, false, None)
+    }
+
+    /// Like reapply_override, but forces the kernel to restart even when the
+    /// rendered config is byte-identical to what is currently served. Used after
+    /// a kernel binary update: the content is the same by design, only the
+    /// executable changed.
+    pub fn reapply_override_forced(&self, profile_id: &str) -> UpdateReport {
+        let _guard = self.lock();
+        self.reapply_locked(profile_id, true, None)
+    }
+
+    /// Caller must hold self.commit_lock.
+    ///
+    /// override_choice: None renders with the on-disk override.yaml;
+    /// Some(candidate) renders with candidate (used by save_override to verify
+    /// a candidate override on the real kernel before persisting it).
+    fn reapply_locked(
+        &self,
+        profile_id: &str,
+        force_restart: bool,
+        override_choice: Option<Option<&str>>,
+    ) -> UpdateReport {
+        if let Err(e) = ProfileManager::validate_id(profile_id) {
+            return fail(profile_id, e.to_string());
+        }
+        match self.profiles.get(profile_id) {
+            Ok(Some(_)) => {}
+            Ok(None) => return fail(profile_id, "profile does not exist".to_string()),
+            Err(e) => return fail(profile_id, format!("read profile metadata: {e}")),
+        }
+
         let store = self.store_for(profile_id);
         let profile_dir = self.profiles.profile_dir(profile_id);
+        let link = match read_local_source_link(&profile_dir) {
+            Ok(link) => link,
+            Err(e) => return fail(profile_id, format!("read local source link: {e}")),
+        };
         // A locally imported file leaves a pending version behind. Applying the
         // profile promotes that pending content through the regular pipeline;
-        // only after the apply succeeds is the link marked as applied.
-        if let Ok(Some(mut link)) = read_local_source_link(&profile_dir) {
+        // only after the apply succeeds is the link marked as applied. On failure
+        // pending_version is kept so retrying reapply tries the same pending
+        // content again; a missing/corrupt pending version is an explicit error
+        // (sync_local_file heals it) rather than silently running last_good.
+        if let Some(mut link) = link {
             if let Some(pending) = link.pending_version {
-                if store.version_is_usable(pending) {
-                    if let Ok(bytes) = store.read_version_file(pending, "source.yaml") {
-                        let report = self.write_and_apply(profile_id, &bytes, None, force_restart);
-                        if report.error.is_none() {
-                            let applied = report
-                                .version
-                                .as_deref()
-                                .and_then(|v| VersionId::parse(v).ok())
-                                .unwrap_or(pending);
-                            link.mark_applied(applied);
-                            if let Err(e) = write_local_source_link(&profile_dir, &link) {
-                                eprintln!("local source link update failed: {e}");
-                            }
-                        }
-                        return report;
+                if !store.version_is_usable(pending) {
+                    return fail(
+                        profile_id,
+                        format!(
+                            "pending local version {pending} is missing or failed its integrity check; sync the local file again"
+                        ),
+                    );
+                }
+                let bytes = match store.read_version_file(pending, "source.yaml") {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        return fail(
+                            profile_id,
+                            format!("read pending source.yaml ({pending}): {e}"),
+                        )
+                    }
+                };
+                let report =
+                    self.write_and_apply(profile_id, &bytes, None, force_restart, override_choice);
+                if report.outcome.ok {
+                    let applied = report
+                        .version
+                        .as_deref()
+                        .and_then(|v| VersionId::parse(v).ok())
+                        .unwrap_or(pending);
+                    link.mark_applied(applied);
+                    if let Err(e) = write_link_with_retry(&profile_dir, &link) {
+                        // The applied config IS running and confirmed in
+                        // state.json; pending stays on disk and the next
+                        // reapply idempotently retries mark_applied.
+                        eprintln!("local source link update failed (will retry on next reapply): {e}");
                     }
                 }
+                return report;
             }
         }
-        let state = match store.recover_on_startup() {
-            Ok(out) => out.state,
+
+        let out = match store.recover_on_startup() {
+            Ok(out) => out,
             Err(e) => return fail(profile_id, format!("state recovery: {e}")),
         };
-        let Some(state) = state else {
-            return fail(profile_id, "no usable version to re-render".to_string());
-        };
-        let source = match store.read_version_file(state.last_good, "source.yaml") {
-            Ok(bytes) => bytes,
-            Err(e) => return fail(profile_id, format!("read source.yaml: {e}")),
-        };
-        self.write_and_apply(profile_id, &source, None, force_restart)
+        match out.decision {
+            StartupDecision::RunActive(v) | StartupDecision::FellBackToLastGood { to: v, .. } => {
+                if !store.version_is_usable(v) {
+                    return fail(
+                        profile_id,
+                        format!("last_good {v} failed its integrity check"),
+                    );
+                }
+                let source = match store.read_version_file(v, "source.yaml") {
+                    Ok(bytes) => bytes,
+                    Err(e) => return fail(profile_id, format!("read source.yaml: {e}")),
+                };
+                self.write_and_apply(profile_id, &source, None, force_restart, override_choice)
+            }
+            StartupDecision::NoUsableHistory(reason) => {
+                // Retry path: a first import/refresh that failed after writing
+                // its immutable version directory (e.g. temporary port conflict
+                // or a bad override that was later fixed) leaves a complete,
+                // hash-verified version with source.yaml but no last_good yet.
+                // Re-run the FULL staging + G1–G5 pipeline on the newest intact
+                // version instead of refusing retry; state.json and active are
+                // only updated if it verifies now.
+                let mut versions = store.list_versions().unwrap_or_default();
+                versions.sort();
+                for vid in versions.into_iter().rev() {
+                    if !store.version_is_usable(vid) {
+                        continue;
+                    }
+                    if let Ok(source) = store.read_version_file(vid, "source.yaml") {
+                        return self.write_and_apply(
+                            profile_id,
+                            &source,
+                            None,
+                            true,
+                            override_choice,
+                        );
+                    }
+                }
+                fail(
+                    profile_id,
+                    format!("no usable version to re-render ({reason:?})"),
+                )
+            }
+        }
     }
 
     /// Mark a locally discovered profile as explicitly adopted into the user's
@@ -538,13 +737,11 @@ impl Workflow {
             Ok(v) => v,
             Err(e) => return local_fail(profile_id, format!("{e}")),
         };
-        let name = self
-            .profiles
-            .get(profile_id)
-            .ok()
-            .flatten()
-            .map(|m| m.name)
-            .unwrap_or_default();
+        let name = match self.profiles.get(profile_id) {
+            Ok(Some(meta)) => meta.name,
+            Ok(None) => link.source_path.clone(),
+            Err(e) => return local_fail(profile_id, format!("{e}")),
+        };
         self.import_local_bytes(profile_id, &name, &source_path, &bytes)
     }
 
@@ -555,30 +752,55 @@ impl Workflow {
         source_path: &str,
         bytes: &[u8],
     ) -> LocalImportReport {
+        if let Err(e) = ProfileManager::validate_id(profile_id) {
+            return local_fail(profile_id, format!("{e}"));
+        }
         let now = now_epoch_secs();
         let digest = sha256_hex(bytes);
         let profile_dir = self.profiles.profile_dir(profile_id);
-        let existing = read_local_source_link(&profile_dir).ok().flatten();
+        let store = self.store_for(profile_id);
+        let existing = match read_local_source_link(&profile_dir) {
+            Ok(link) => link,
+            Err(e) => return local_fail(profile_id, format!("read local source link: {e}")),
+        };
         if let Some(link) = &existing {
             if link.is_unchanged(&digest) {
-                self.ensure_profile(profile_id, name);
-                return LocalImportReport {
-                    profile_id: profile_id.to_string(),
-                    version: link.pending_version.or(link.applied_version).map(|v| v.to_string()),
-                    kind: None,
-                    digest,
-                    changed: false,
-                    pending: link.is_pending(),
-                    error: None,
-                };
+                let pending_usable = link
+                    .pending_version
+                    .map(|v| store.version_is_usable(v))
+                    .unwrap_or(false);
+                // Only short-circuit when there is no pending version (already
+                // applied) or the pending version is actually intact on disk.
+                if link.pending_version.is_none() || pending_usable {
+                    if let Err(e) = self.ensure_profile(profile_id, name) {
+                        return local_fail(profile_id, e);
+                    }
+                    return LocalImportReport {
+                        profile_id: profile_id.to_string(),
+                        version: link
+                            .pending_version
+                            .or(link.applied_version)
+                            .map(|v| v.to_string()),
+                        kind: None,
+                        digest,
+                        changed: false,
+                        pending: link.is_pending(),
+                        error: None,
+                    };
+                }
             }
         }
-        let store = self.store_for(profile_id);
+        let override_yaml = match self.profiles.read_override(profile_id) {
+            Ok(v) => v,
+            Err(e) => return local_fail(profile_id, format!("read override.yaml: {e}")),
+        };
+        if let Err(e) = validate_override(override_yaml.as_deref()) {
+            return local_fail(profile_id, format!("{e}"));
+        }
         let version_id = match store.next_version_id() {
             Ok(v) => v,
             Err(e) => return local_fail(profile_id, format!("next version id: {e}")),
         };
-        let override_yaml = self.profiles.read_override(profile_id).ok().flatten();
         let rendered = match render(&RenderInput {
             profile_id,
             version_dir: &version_id.dir_name(),
@@ -596,11 +818,15 @@ impl Workflow {
             };
         debug_assert_eq!(written_id, version_id);
 
-        self.ensure_profile(profile_id, name);
+        if let Err(e) = self.ensure_profile(profile_id, name) {
+            return local_fail(profile_id, e);
+        }
         if let Ok(Some(mut meta)) = self.profiles.get(profile_id) {
             meta.updated_at = now;
             meta.last_error = None;
-            let _ = self.profiles.upsert(meta);
+            if let Err(e) = self.profiles.upsert(meta) {
+                return local_fail(profile_id, format!("update profile metadata: {e}"));
+            }
         }
         let mut link = existing.unwrap_or_default();
         link.mark_synced(source_path.to_string(), digest.clone(), Some(written_id), now);
@@ -618,39 +844,79 @@ impl Workflow {
         }
     }
 
-    fn ensure_profile(&self, profile_id: &str, name: &str) {
-        if let Ok(Some(_)) = self.profiles.get(profile_id) {
-            return;
+    /// Ensure a metadata entry exists for profile_id; returns true when a new
+    /// entry was created by this call. Metadata I/O errors are surfaced.
+    fn ensure_profile(&self, profile_id: &str, name: &str) -> Result<bool, String> {
+        ProfileManager::validate_id(profile_id).map_err(|e| e.to_string())?;
+        match self.profiles.get(profile_id).map_err(|e| e.to_string())? {
+            Some(_) => Ok(false),
+            None => {
+                let clean = name.trim();
+                let mut meta = ProfileMeta::new(
+                    profile_id,
+                    if clean.is_empty() { profile_id } else { clean },
+                );
+                if clean.is_empty() {
+                    meta.update_suggested_name(Some(profile_id));
+                }
+                self.profiles.upsert(meta).map_err(|e| e.to_string())?;
+                Ok(true)
+            }
         }
-        let meta = ProfileMeta::new(profile_id, if name.is_empty() { profile_id } else { name });
-        let _ = self.profiles.upsert(meta);
     }
 
-    /// Render the payload, write a new immutable version, then run the full
-    /// staging + G1–G5 pipeline against the kernel.
+    /// Caller must hold self.commit_lock.
     ///
-    /// `force_restart` disables the "same content" short-circuit: the kernel is
-    /// restarted even when the rendered `final.yaml` is unchanged (a kernel
-    /// binary update changes the executable, not the config).
+    /// Render the payload, verify it on the real kernel (G1–G5), then commit
+    /// active metadata. active is never changed before apply succeeds: a failed
+    /// switch therefore never marks the target active (even when there was no
+    /// previously active profile), and never clears the previous active flag.
+    /// When an apply fails after the kernel started touching state, active is
+    /// reconciled to the profile the kernel actually serves (or restored to
+    /// previous_active), and any failure to write that reconciliation is
+    /// reported rather than swallowed.
+    ///
+    /// override_choice: None uses on-disk override.yaml (read errors are
+    /// surfaced, never silently treated as no override); Some(candidate)
+    /// renders with candidate in memory so save_override can validate on the
+    /// kernel before persisting.
     fn write_and_apply(
         &self,
         profile_id: &str,
         payload: &[u8],
         runtime_override: Option<&RuntimeSettings>,
         force_restart: bool,
+        override_choice: Option<Option<&str>>,
     ) -> UpdateReport {
-        let store = self.store_for(profile_id);
-        let override_yaml = self.profiles.read_override(profile_id).ok().flatten();
-        // Intentional kernel restart in progress: the background health monitor
-        // must not treat the restart window as an unexpected exit.
-        let _tg = self.kernel.begin_transition();
+        if let Err(e) = ProfileManager::validate_id(profile_id) {
+            return fail(profile_id, format!("{e}"));
+        }
+        let previous_active: Option<String> = match self.profiles.list() {
+            Ok(list) => {
+                if !list.iter().any(|p| p.id == profile_id) {
+                    return fail(profile_id, "profile does not exist".to_string());
+                }
+                list.iter().find(|p| p.active).map(|p| p.id.clone())
+            }
+            Err(e) => return fail(profile_id, format!("read profile metadata: {e}")),
+        };
 
-        // Decide the mixed port. **The port is sticky**: the Windows system-proxy
-        // snapshot points at it, so silently picking a new port on a restart would
-        // leave the system proxy pointing at a dead port. A running kernel keeps
-        // its port; with none running (first start, or a restart after a stop /
-        // failed update rollback) the last used port is preferred and only a port
-        // that is actually taken is replaced by a free one.
+        let override_yaml = match override_choice {
+            Some(candidate) => candidate.map(str::to_string),
+            None => match self.profiles.read_override(profile_id) {
+                Ok(v) => v,
+                Err(e) => return fail(profile_id, format!("read override.yaml: {e}")),
+            },
+        };
+        if let Err(e) = validate_override(override_yaml.as_deref()) {
+            return fail(profile_id, format!("{e}"));
+        }
+
+        let store = self.store_for(profile_id);
+
+        // Decide the mixed port. The port is sticky: the Windows system-proxy
+        // snapshot points at it, so silently picking a new port on a restart
+        // would leave the system proxy pointing at a dead port.
         let mixed_port = if self.kernel.active_kernel() != crate::kernel::ActiveKernel::None {
             self.kernel.mixed_port()
         } else {
@@ -671,52 +937,83 @@ impl Workflow {
             tun_enable: false,
         });
 
-        // Allocate the next version id, then render with that directory name.
-        let version_id = match store.next_version_id() {
-            Ok(v) => v,
-            Err(e) => return fail(profile_id, format!("next version id: {e}")),
-        };
-        let version_dir = version_id.dir_name();
-        let kind = detect_kind(payload);
-        let rendered = match render(&RenderInput {
-            profile_id,
-            version_dir: &version_dir,
-            source: payload,
-            override_yaml: override_yaml.as_deref(),
-            runtime: &runtime,
-        }) {
-            Ok(r) => r,
-            Err(e) => return fail(profile_id, format!("render failed: {e}")),
+        // Reuse a settled, hash-verified `last_good` only when BOTH the
+        // normalised `source_yaml` AND the `final.yaml` rendered for that
+        // existing version directory (so node-list self-reference paths match)
+        // are byte-identical to the stored `source.yaml` and `final.yaml`.
+        // Because `render` normalises base64 into `source_yaml`, a base64
+        // payload and its decoded YAML compare by their canonical source.
+        //
+        // Reusing a version only avoids writing a duplicate immutable version
+        // directory; it NEVER skips staging / G1-G5 / rollback below unless the
+        // exact `last_good` is already being served by a live sidecar on a
+        // non-forced restart. A pending local version is never short-circuited.
+        let has_pending_local = read_local_source_link(&self.profiles.profile_dir(profile_id))
+            .ok()
+            .flatten()
+            .and_then(|l| l.pending_version)
+            .is_some();
+        let last_good_candidate = if has_pending_local {
+            None
+        } else {
+            match store.read_state() {
+                Ok(state)
+                    if state.is_settled()
+                        && store.version_is_usable(state.last_good) =>
+                {
+                    Some(state.last_good)
+                }
+                _ => None,
+            }
         };
 
-        // "Same content" skip: only when the rendered final.yaml is byte-identical
-        // to the current last_good's final.yaml (subscription, override, UI
-        // options and template all unchanged) **and the running kernel is
-        // actually serving this profile + that exact version**. Without the
-        // second condition, switching back from profile B to A would be skipped
-        // because A's history happens to render identically.
-        //
-        // Never skipped when `force_restart` is set (kernel binary update).
-        if let Ok(state) = store.read_state() {
+        let mut reused = None;
+        if let Some(last_good) = last_good_candidate {
+            let prev_source = store.read_version_file(last_good, "source.yaml").ok();
+            let prev_final = store.read_version_file(last_good, "final.yaml").ok();
+            let candidate_rendered = render(&RenderInput {
+                profile_id,
+                version_dir: &last_good.dir_name(),
+                source: payload,
+                override_yaml: override_yaml.as_deref(),
+                runtime: &runtime,
+            });
+            if let (Some(prev_src), Ok(rendered)) = (prev_source.as_deref(), candidate_rendered) {
+                if rendered.source_yaml == prev_src
+                    && Some(rendered.final_yaml.as_slice()) == prev_final.as_deref()
+                {
+                    reused = Some((last_good, rendered));
+                }
+            }
+        }
+
+        // Fast path: the running sidecar already serves this exact settled
+        // `last_good` and this is a non-forced same-content re-apply (e.g.
+        // background subscription refresh while already running). Never taken
+        // for switch-back from another profile, stopped kernel, TUN, or forced
+        // restart; those all run the full pipeline below on `last_good`.
+        if let Some((last_good, rendered)) = &reused {
             let (running_profile, running_version) = self.kernel.running_target();
-            let prev_final = store.read_version_file(state.last_good, "final.yaml").ok();
             if same_content_skip(
                 force_restart,
                 profile_id,
-                state.last_good,
+                *last_good,
                 running_profile.as_deref(),
                 running_version,
                 self.kernel.active_kernel(),
-                prev_final.as_deref(),
-                &rendered.final_yaml,
             ) {
+                if let Err(e) =
+                    self.reconcile_active_after_apply(profile_id, previous_active.as_deref(), true)
+                {
+                    return fail(profile_id, format!("persist active profile failed: {e}"));
+                }
                 return UpdateReport {
                     profile_id: profile_id.to_string(),
-                    version: Some(state.last_good.to_string()),
-                    kind: Some(kind),
+                    version: Some(last_good.to_string()),
+                    kind: Some(rendered.kind),
                     outcome: ApplyOutcome {
                         ok: true,
-                        version: Some(state.last_good.to_string()),
+                        version: Some(last_good.to_string()),
                         gates: Vec::new(),
                         error: None,
                         rollback_failed: false,
@@ -726,17 +1023,30 @@ impl Workflow {
             }
         }
 
-        // Write the immutable version directory (source.yaml + final.yaml).
-        let written = store.write_new_version(&[
-            ("source.yaml", rendered.source_yaml.as_slice()),
-            ("final.yaml", rendered.final_yaml.as_slice()),
-        ]);
-        let (written_id, _hashes) = match written {
-            Ok(w) => w,
-            Err(e) => return fail(profile_id, format!("write version: {e}")),
+        // Render for the new immutable directory unless we reuse `last_good`.
+        let (version_id, rendered, write_files) = match reused {
+            Some((last_good, rendered)) => (last_good, rendered, false),
+            None => {
+                let version_id = match store.next_version_id() {
+                    Ok(v) => v,
+                    Err(e) => return fail(profile_id, format!("next version id: {e}")),
+                };
+                let rendered = match render(&RenderInput {
+                    profile_id,
+                    version_dir: &version_id.dir_name(),
+                    source: payload,
+                    override_yaml: override_yaml.as_deref(),
+                    runtime: &runtime,
+                }) {
+                    Ok(r) => r,
+                    Err(e) => return fail(profile_id, format!("render failed: {e}")),
+                };
+                (version_id, rendered, true)
+            }
         };
-        debug_assert_eq!(written_id, version_id);
 
+        // Reserve staging ports before writing a new immutable version so a
+        // missing port never leaves an unreferenced version directory behind.
         let local_files = local_files_of(&rendered.final_yaml);
         let staging_mixed = free_mixed_port();
         let staging_ctrl = (0..16).find_map(|_| {
@@ -755,164 +1065,531 @@ impl Workflow {
             _ => return fail(profile_id, "no free port for staging".to_string()),
         };
 
+        // Ensure active-profile metadata can actually be persisted before we
+        // touch the kernel, so a read-only/unwritable profiles.json fails fast
+        // with the kernel and active flag untouched (never swallowed later).
+        if let Err(e) = self.preflight_active_write() {
+            return fail(profile_id, format!("active metadata is not writable: {e}"));
+        }
+
+        if write_files {
+            // Write the immutable version directory (source.yaml + final.yaml).
+            let written = store.write_new_version(&[
+                ("source.yaml", rendered.source_yaml.as_slice()),
+                ("final.yaml", rendered.final_yaml.as_slice()),
+            ]);
+            let (written_id, _hashes) = match written {
+                Ok(w) => w,
+                Err(e) => return fail(profile_id, format!("write version: {e}")),
+            };
+            if let Err(e) = ensure_written_version_matches(version_id, written_id) {
+                // Do NOT apply: `rendered.final_yaml` and node-list paths were
+                // rendered for `version_id`, so running a different directory
+                // would serve mismatched content/paths. Existing last_good and
+                // kernel are untouched.
+                return fail(profile_id, e);
+            }
+        }
+
+        // Intentional kernel restart in progress: the background health monitor
+        // must not treat the restart window as an unexpected exit.
+        let _tg = self.kernel.begin_transition();
+
+        // Both new versions and reused `last_good` run the exact same staging +
+        // G1-G5 + rollback pipeline on the immutable version directory.
         let outcome = self.kernel.apply_candidate(
             profile_id,
-            written_id,
+            version_id,
             &rendered.final_yaml,
             &local_files,
             staging_ports,
         );
         let ok = outcome.ok;
-        let error = if ok {
+        let mut error = if ok {
             None
         } else {
             Some(outcome.error.clone().unwrap_or_else(|| "apply failed".to_string()))
         };
-        // A successful apply makes this profile the active one — keep
-        // `profiles.json` in sync so the UI, TUN config and "same content" check
-        // all agree on which subscription the kernel is serving.
-        if ok {
-            let _ = self.profiles.set_active(profile_id);
+
+        // A successful apply makes this profile the active one. If the apply
+        // failed, reconcile active to whichever profile the kernel is actually
+        // running after rollback (or restore the previous active flag).
+        if let Err(e) =
+            self.reconcile_active_after_apply(profile_id, previous_active.as_deref(), ok)
+        {
+            let msg = format!("failed to persist active profile flag: {e}");
+            error = Some(match error {
+                Some(prev) => format!("{prev}; {msg}"),
+                None => msg,
+            });
         }
+
+        // Keep outcome.ok / error / outcome.error consistent for callers that
+        // check either field (frontend checks outcome.ok, some backend paths
+        // historically checked error.is_none()).
+        let mut outcome = outcome;
+        if let Some(err) = &error {
+            outcome.ok = false;
+            outcome.error = Some(err.clone());
+        } else {
+            outcome.error = None;
+        }
+
         UpdateReport {
             profile_id: profile_id.to_string(),
             version: outcome.version.clone(),
-            kind: Some(kind),
+            kind: Some(rendered.kind),
             outcome,
             error,
         }
     }
+    /// After a non-local apply (paste/URL refresh) succeeds, clear any leftover
+    /// pending local version so a later reapply cannot silently revert to it.
+    fn clear_stale_pending_link(&self, profile_id: &str) {
+        let profile_dir = self.profiles.profile_dir(profile_id);
+        let Ok(Some(mut link)) = read_local_source_link(&profile_dir) else {
+            return;
+        };
+        if link.pending_version.is_some() {
+            link.pending_version = None;
+            let _ = write_local_source_link(&profile_dir, &link);
+        }
+    }
+
+    /// Probe the exact atomic-replace write used by ProfileManager::set_active
+    /// on profiles.json (writing identical bytes) so read-only files or ACL
+    /// restrictions surface before the kernel is restarted.
+    fn preflight_active_write(&self) -> Result<(), String> {
+        let path = self.profiles.file_path();
+        match std::fs::metadata(&path) {
+            Ok(meta) => {
+                if meta.permissions().readonly() {
+                    return Err("profiles.json is read-only".to_string());
+                }
+                let bytes = std::fs::read(&path).map_err(|e| format!("read profiles.json: {e}"))?;
+                aether_core::profile::store::atomic_write(&path, &bytes)
+                    .map_err(|e| format!("profiles.json cannot be atomically replaced: {e}"))?;
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("stat profiles.json: {e}")),
+        }
+    }
+
+    /// Persist the single-active flag matching the post-apply state.
+    fn reconcile_active_after_apply(
+        &self,
+        profile_id: &str,
+        previous_active: Option<&str>,
+        applied_ok: bool,
+    ) -> CoreResult<()> {
+        if applied_ok {
+            return with_io_retry(|| self.profiles.set_active(profile_id));
+        }
+        // Failed apply: trust the kernel's actual running target first (covers
+        // kernel rollback to a previous profile), then fall back to the
+        // previously active metadata (or clear it when there was none).
+        let (running_profile, _) = self.kernel.running_target();
+        if self.kernel.active_kernel() != crate::kernel::ActiveKernel::None {
+            if let Some(rp) = running_profile {
+                if let Ok(Some(meta)) = self.profiles.get(&rp) {
+                    return self.profiles.set_active(&meta.id);
+                }
+            }
+        }
+        match previous_active {
+            Some(prev) if self.profiles.get(prev).ok().flatten().is_some() => {
+                with_io_retry(|| self.profiles.set_active(prev))
+            }
+            _ => with_io_retry(|| self.profiles.clear_active()),
+        }
+    }
 
     /// List profile summaries for the UI.
-    pub fn list_profiles(&self) -> aether_core::CoreResult<Vec<ProfileMeta>> {
+    pub fn list_profiles(&self) -> CoreResult<Vec<ProfileMeta>> {
+        let _guard = self.lock();
         self.profiles.list()
     }
 
     pub fn refresh_subscription_metadata(&self, only_placeholders: bool) -> usize {
+        let Ok(list) = self.profiles.list() else {
+            return 0;
+        };
         let mut updated = 0;
-        for meta in self.profiles.list().unwrap_or_default() {
+        for meta in list {
             let Some(url) = meta.url.as_deref() else { continue };
             if only_placeholders {
                 let mut probe = meta.clone();
                 probe.update_suggested_name(Some("订阅名称"));
-                if probe.name == meta.name { continue; }
+                if probe.name == meta.name {
+                    continue;
+                }
             }
+            // Network fetch happens outside commit_lock so a slow subscription
+            // never blocks profile switches or mode transitions.
             let local_proxy = (self.kernel.active_kernel() != crate::kernel::ActiveKernel::None)
                 .then(|| format!("127.0.0.1:{}", self.kernel.mixed_port()));
             let getter = aether_sys::FallbackHttpGetter { local_proxy };
-            let Ok(fetched) = fetch_subscription(&getter, url, meta.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT)) else { continue };
+            let Ok(fetched) = fetch_subscription(
+                &getter,
+                url,
+                meta.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT),
+            ) else {
+                continue;
+            };
             let _guard = self.lock();
-            let Ok(Some(mut current)) = self.profiles.get(&meta.id) else { continue };
-            if current.url != meta.url { continue; }
+            let Ok(Some(mut current)) = self.profiles.get(&meta.id) else {
+                continue;
+            };
+            if current.url.as_deref() != Some(url) {
+                continue;
+            }
             let previous = current.clone();
             current.update_suggested_name(fetched.suggested_name.as_deref());
-            if fetched.userinfo.is_some() { current.userinfo = fetched.userinfo; }
-            if previous != current && self.profiles.upsert(current).is_ok() { updated += 1; }
+            if fetched.userinfo.is_some() {
+                current.userinfo = fetched.userinfo;
+            }
+            if previous != current && self.profiles.upsert(current).is_ok() {
+                updated += 1;
+            }
         }
         updated
     }
 
     /// Ensure the sidecar kernel is running: if not, re-apply the active
-    /// profile's `last_good` (full staging + G1–G5). Used when switching back
+    /// profile's last_good (full staging + G1–G5). Used when switching back
     /// from TUN (whose kernel is owned by the privileged helper) to SystemProxy.
     pub fn ensure_running(&self) -> UpdateReport {
+        let _guard = self.lock();
         self.ensure_running_impl(false)
     }
 
-    /// Like [`Self::ensure_running`], but **forces the kernel to restart even
-    /// when the rendered config is byte-identical**. Used after a kernel binary
-    /// update when no profile is marked active: the non-forced path would
-    /// short-circuit on "same content" and leave the old process running.
+    /// Like ensure_running, but forces the kernel to restart even when the
+    /// rendered config is byte-identical. Used after a kernel binary update
+    /// when no profile is marked active: the non-forced path would short-circuit
+    /// on same content and leave the old process running.
     pub fn ensure_running_forced(&self) -> UpdateReport {
+        let _guard = self.lock();
         self.ensure_running_impl(true)
     }
 
+    /// Caller must hold self.commit_lock.
     fn ensure_running_impl(&self, force_restart: bool) -> UpdateReport {
-        let active = self
-            .profiles
-            .list()
-            .ok()
-            .and_then(|list| {
+        let list = match self.profiles.list() {
+            Ok(list) => list,
+            Err(e) => return fail("", format!("read profile list: {e}")),
+        };
+        if list.is_empty() {
+            return fail("", "no profile configured".to_string());
+        }
+
+        let usable: Vec<&ProfileMeta> = list
+            .iter()
+            .filter(|p| self.profile_has_usable_source(p))
+            .collect();
+        let chosen = usable
+            .iter()
+            .copied()
+            .find(|p| p.active)
+            .or_else(|| {
+                usable
+                    .iter()
+                    .copied()
+                    .find(|p| !self.is_unadopted_discovery(p))
+            })
+            .or_else(|| usable.first().copied())
+            // Nothing has a usable version yet: still try the active (or first
+            // non-discovery) profile so the caller gets a specific error.
+            .or_else(|| list.iter().find(|p| p.active))
+            .or_else(|| {
                 list.iter()
-                    .find(|p| p.active)
-                    .or_else(|| list.first())
-                    .map(|p| p.id.clone())
-            });
-        let Some(id) = active else {
+                    .find(|p| !self.is_unadopted_discovery(p))
+            })
+            .or_else(|| list.first());
+
+        let Some(meta) = chosen else {
             return fail("", "no profile configured".to_string());
         };
-        if force_restart {
-            self.reapply_override_forced(&id)
-        } else {
-            self.reapply_override(&id)
-        }
+        self.reapply_locked(&meta.id, force_restart, None)
     }
 
-    /// Delete a profile (stops the kernel first if it was active).
-    ///
-    /// The kernel is stopped via `stop_active`, so a helper-owned TUN kernel is
-    /// stopped too; the caller (`remove_profile` command) then restores the
-    /// system proxy and converges the mode machine.
-    pub fn remove_profile(&self, profile_id: &str) -> Result<(), String> {
-        let _guard = self.lock();
-        let was_active = self
-            .profiles
-            .get(profile_id)
+    fn has_usable_last_good(&self, meta: &ProfileMeta) -> bool {
+        let store = self.store_for(&meta.id);
+        store
+            .read_state()
             .ok()
-            .flatten()
-            .map(|p| p.active)
-            .unwrap_or(false);
-        if was_active {
-            self.kernel.stop_active();
-        }
-        self.profiles.remove(profile_id).map_err(|e| e.to_string())
+            .is_some_and(|s| store.version_is_usable(s.last_good))
     }
 
-    /// Switch the active profile to `profile_id`, re-applying its `last_good`.
-    ///
-    /// If the re-apply fails, the previously active profile is restored so a
-    /// failed cross-profile switch never leaves `profiles.json` pointing at a
-    /// profile that is not actually being served.
-    pub fn switch_profile(&self, profile_id: &str) -> UpdateReport {
-        let previous_active: Option<String> = {
-            let _guard = self.lock();
-            let prev = self
-                .profiles
-                .list()
-                .ok()
-                .and_then(|l| l.iter().find(|p| p.active).map(|p| p.id.clone()));
-            if let Err(e) = self.profiles.set_active(profile_id) {
-                return fail(profile_id, format!("{e}"));
-            }
-            prev
-        };
-        let report = self.reapply_override(profile_id);
-        if report.error.is_some() {
-            if let Some(prev) = previous_active {
-                if prev != profile_id {
-                    let _guard = self.lock();
-                    let _ = self.profiles.set_active(&prev);
+    fn profile_has_usable_source(&self, meta: &ProfileMeta) -> bool {
+        let store = self.store_for(&meta.id);
+        if let Ok(Some(link)) = read_local_source_link(&self.profiles.profile_dir(&meta.id)) {
+            if let Some(pending) = link.pending_version {
+                if store.version_is_usable(pending) {
+                    return true;
                 }
             }
         }
-        report
+        self.has_usable_last_good(meta)
+    }
+
+    fn is_unadopted_discovery(&self, meta: &ProfileMeta) -> bool {
+        if meta.active || self.has_usable_last_good(meta) {
+            return false;
+        }
+        match read_local_source_link(&self.profiles.profile_dir(&meta.id)) {
+            Ok(Some(link)) => {
+                !link.adopted && link.applied_version.is_none() && link.pending_version.is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// Delete a profile (stops the kernel first if it was serving this profile).
+    ///
+    /// The kernel is stopped via 'stop_active', so a helper-owned TUN kernel is
+    /// stopped too; the caller ('remove_profile' command) then restores the
+    /// system proxy and converges the mode machine.
+    pub fn remove_profile(&self, profile_id: &str) -> Result<(), String> {
+        let _guard = self.lock();
+        ProfileManager::validate_id(profile_id).map_err(|e| e.to_string())?;
+        let meta = self.profiles.get(profile_id).map_err(|e| e.to_string())?;
+        if meta.is_none() {
+            // Idempotent cleanup of an orphaned directory if present.
+            return self.profiles.remove(profile_id).map_err(|e| e.to_string());
+        }
+        let meta_active = meta.as_ref().is_some_and(|m| m.active);
+        let kernel_running = self.kernel.active_kernel() != crate::kernel::ActiveKernel::None;
+        let (running_profile, _) = self.kernel.running_target();
+        let kernel_profile = running_profile
+            .as_deref()
+            .map(str::to_string)
+            .or_else(|| self.kernel.active_profile());
+        // Only stop the running kernel when it is actually serving the deleted
+        // profile. If another profile is serving traffic, deleting a stale
+        // active-flagged entry must not interrupt it.
+        let stop_for_this = kernel_running
+            && match kernel_profile.as_deref() {
+                Some(rp) => rp == profile_id,
+                None => meta_active,
+            };
+
+        if stop_for_this {
+            self.kernel.stop_active();
+            if self.kernel.active_kernel() != crate::kernel::ActiveKernel::None {
+                return Err(
+                    "kernel did not stop before removing the active profile; retry"
+                        .to_string(),
+                );
+            }
+        }
+        if let Err(e) = self.profiles.remove(profile_id) {
+            // Deletion rolled back: bring the previously active kernel back so a
+            // failed metadata delete does not leave the user with no proxy.
+            if stop_for_this {
+                let _ = self.reapply_locked(profile_id, false, None);
+            }
+            return Err(e.to_string());
+        }
+        if meta_active && !stop_for_this && kernel_running {
+            // Removed a stale active-flagged entry while another profile keeps
+            // serving traffic: point active at what is actually running.
+            if let Some(rp) = kernel_profile.as_deref() {
+                if self.profiles.get(rp).ok().flatten().is_some() {
+                    let _ = self.profiles.set_active(rp);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Switch the active profile to profile_id, applying its pending local
+    /// version (if any) or its last_good through the full staging pipeline.
+    ///
+    /// The commit lock is held continuously from before reading previous state
+    /// until after apply + active-flag reconciliation completes. active is only
+    /// persisted after apply succeeds; on failure, active stays on the profile
+    /// that is actually serving (or stays unset when there was no active profile
+    /// and no kernel running).
+    pub fn switch_profile(&self, profile_id: &str) -> UpdateReport {
+        let _guard = self.lock();
+        self.reapply_locked(profile_id, false, None)
     }
 
     /// Save a subscription URL + metadata for a profile (no fetch yet).
+    ///
+    /// Preserves server/applied state that the caller (commands::save_profile
+    /// passing ProfileMeta::new) does not know about: active, userinfo, updated_at
+    /// and last_error are kept when editing an existing profile. The active flag
+    /// is never set or cleared here — only successful apply changes it.
+    ///
+    /// When the subscription URL changes, traffic/expiry metadata (userinfo),
+    /// updated_at and last_error belong to the OLD subscription and are cleared,
+    /// and the name is marked as automatic so the new subscription's title can
+    /// replace it on refresh (unless the user explicitly renamed in this call).
     pub fn save_profile_meta(&self, meta: ProfileMeta) -> Result<(), String> {
         let _guard = self.lock();
-        self.profiles.upsert(meta).map_err(|e| e.to_string())
+        ProfileManager::validate_id(&meta.id).map_err(|e| e.to_string())?;
+
+        // url / user_agent passed as None means "not specified by this call"
+        // (e.g. a rename that only sends name) -> keep the stored values.
+        // url: Some(blank) explicitly clears the subscription URL from a
+        // cleared input box; non-blank Some must be a valid http(s) URL.
+        let url_specified = meta.url.is_some();
+        let ua_specified = meta.user_agent.is_some();
+        let new_url: Option<String> = match meta.url.as_deref() {
+            Some(u) if !u.trim().is_empty() => Some(
+                validate_subscription_url(u).map_err(|e| format!("invalid subscription url: {e}"))?,
+            ),
+            _ => None,
+        };
+        let new_ua = meta
+            .user_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let incoming_name = meta.name.trim().to_string();
+
+        let existing = self.profiles.get(&meta.id).map_err(|e| e.to_string())?;
+        let next = match existing {
+            Some(prev) => {
+                let mut next = prev.clone();
+                if url_specified {
+                    let old_url_trimmed = prev.url.as_deref().map(str::trim).unwrap_or("");
+                    let new_url_str = next_url_str(&new_url);
+                    let url_changed = old_url_trimmed != new_url_str;
+                    next.url = new_url;
+
+                    if url_changed {
+                        // Old URL's quota/timestamp/error must not leak onto the new URL.
+                        next.userinfo = None;
+                        next.updated_at = 0;
+                        next.last_error = None;
+                        if incoming_name.is_empty() || incoming_name == prev.name {
+                            // Treat the current label as auto-managed so the next fetch's
+                            // profile-title / host fallback updates it.
+                            next.automatic_name = Some(next.name.clone());
+                        }
+                    }
+                }
+                if ua_specified {
+                    next.user_agent = new_ua;
+                }
+                // Never let a metadata-only save toggle active.
+                next.active = prev.active;
+
+                let name_changed = !incoming_name.is_empty() && incoming_name != prev.name;
+                if name_changed {
+                    next.name = incoming_name;
+                    next.automatic_name = None;
+                }
+
+                next
+            }
+            None => {
+                let mut next = meta;
+                next.name = if incoming_name.is_empty() {
+                    next.id.clone()
+                } else {
+                    incoming_name
+                };
+                next.url = new_url;
+                next.user_agent = new_ua;
+                next.active = false;
+                next
+            }
+        };
+        self.profiles.upsert(next).map_err(|e| e.to_string())
     }
 
-    /// Write the user override YAML and re-apply the profile.
+    /// Validate and apply the user override YAML, persisting override.yaml only
+    /// after the candidate override passes G1–G5 on the real kernel.
+    ///
+    /// On failure override.yaml on disk is never modified (not even transiently),
+    /// so read_override / proxy preview / later reapply all keep the last known
+    /// good override and retrying works consistently.
     pub fn save_override(&self, profile_id: &str, text: Option<&str>) -> UpdateReport {
         let _guard = self.lock();
-        if let Err(e) = self.profiles.write_override(profile_id, text) {
-            return fail(profile_id, format!("write override: {e}"));
+        if let Err(e) = ProfileManager::validate_id(profile_id) {
+            return fail(profile_id, format!("{e}"));
         }
-        drop(_guard);
-        self.reapply_override(profile_id)
+        match self.profiles.get(profile_id) {
+            Ok(Some(_)) => {}
+            Ok(None) => return fail(profile_id, "profile does not exist".to_string()),
+            Err(e) => return fail(profile_id, format!("read profile metadata: {e}")),
+        }
+        if let Err(e) = validate_override(text) {
+            return fail(profile_id, format!("{e}"));
+        }
+        // Preflight the override file write (same atomic replace, unchanged
+        // bytes) before touching kernel or pending-version bookkeeping, so a
+        // read-only override.yaml fails before we start.
+        let override_path = self.profiles.override_path(profile_id);
+        if override_path.exists() {
+            match std::fs::read(&override_path) {
+                Ok(existing_bytes) => {
+                    if let Err(e) =
+                        aether_core::profile::store::atomic_write(&override_path, &existing_bytes)
+                    {
+                        return fail(profile_id, format!("override.yaml is not writable: {e}"));
+                    }
+                }
+                Err(e) => return fail(profile_id, format!("read override.yaml: {e}")),
+            }
+        }
+
+        let report = self.reapply_locked(profile_id, false, Some(text));
+        if !report.outcome.ok {
+            return report;
+        }
+        if let Err(e) = self.profiles.write_override(profile_id, text) {
+            // Kernel is running the candidate override, but override.yaml could
+            // not be updated: converge the kernel back to the stored override so
+            // disk and runtime do not silently diverge.
+            let rollback = self.reapply_locked(profile_id, true, None);
+            let extra = if rollback.outcome.ok {
+                String::new()
+            } else {
+                format!(" (converging back to stored override also failed: {})", rollback.error.unwrap_or_default())
+            };
+            return fail(
+                profile_id,
+                format!("override applied but failed to persist override.yaml: {e}{extra}"),
+            );
+        }
+        report
     }
+}
+
+fn next_url_str(url: &Option<String>) -> &str {
+    url.as_deref().unwrap_or("")
+}
+
+/// Retry a small atomic metadata write a few times to ride out transient
+/// Windows file-lock contention (AV / search indexer); real errors still
+/// surface to the caller after the bounded retries.
+fn with_io_retry<T>(mut f: impl FnMut() -> CoreResult<T>) -> CoreResult<T> {
+    let mut attempt = 0;
+    loop {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                attempt += 1;
+                if attempt >= 3 {
+                    return Err(e);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25 * attempt as u64));
+            }
+        }
+    }
+}
+
+fn write_link_with_retry(
+    profile_dir: &Path,
+    link: &LocalSourceLink,
+) -> CoreResult<()> {
+    with_io_retry(|| write_local_source_link(profile_dir, link))
 }
 
 fn free_port() -> Option<u16> {
@@ -949,6 +1626,17 @@ fn local_fail(profile_id: &str, error: String) -> LocalImportReport {
     }
 }
 
+/// Guard against applying a different immutable directory than the one the
+/// candidate `final.yaml` (and node-list self-reference paths) was rendered for.
+fn ensure_written_version_matches(expected: VersionId, written: VersionId) -> Result<(), String> {
+    if written != expected {
+        return Err(format!(
+            "written version {written} does not match rendered version {expected}; refusing to apply"
+        ));
+    }
+    Ok(())
+}
+
 /// Decide whether `write_and_apply` may short-circuit with "same content"
 /// (skipping the kernel restart).
 ///
@@ -956,8 +1644,10 @@ fn local_fail(profile_id: &str, error: String) -> LocalImportReport {
 /// * this is not a forced restart (a kernel binary update swaps the executable
 ///   while the rendered config stays byte-identical, so the skip would leave
 ///   the old process running);
-/// * the running sidecar serves this profile at that exact `last_good` version;
-/// * the rendered `final.yaml` is byte-identical to the stored one.
+/// * the running sidecar serves this profile at that exact `last_good` version.
+///
+/// Content equality (both normalised `source.yaml` and `final.yaml` rendered
+/// for `last_good`) is verified by the caller *before* calling this helper.
 fn same_content_skip(
     force_restart: bool,
     profile_id: &str,
@@ -965,16 +1655,13 @@ fn same_content_skip(
     running_profile: Option<&str>,
     running_version: Option<VersionId>,
     active: crate::kernel::ActiveKernel,
-    prev_final: Option<&[u8]>,
-    rendered_final: &[u8],
 ) -> bool {
     if force_restart {
         return false;
     }
-    let serving_this = running_profile == Some(profile_id)
+    running_profile == Some(profile_id)
         && running_version == Some(last_good)
-        && active == crate::kernel::ActiveKernel::Sidecar;
-    serving_this && prev_final == Some(rendered_final)
+        && active == crate::kernel::ActiveKernel::Sidecar
 }
 
 /// Shared handle type used by the Tauri app state.
@@ -1330,17 +2017,1111 @@ mod tests {
     #[test]
     fn identical_content_skips_the_restart_only_when_not_forced() {
         let v = VersionId::new(3);
-        let same = b"final: yaml";
-        // Baseline: same profile + same version + running sidecar + identical bytes.
-        assert!(same_content_skip(false, "p1", v, Some("p1"), Some(v), ActiveKernel::Sidecar, Some(same), same));
+        // Baseline: same profile + same version + running sidecar.
+        assert!(same_content_skip(false, "p1", v, Some("p1"), Some(v), ActiveKernel::Sidecar));
         // A forced restart (kernel binary update) must never short-circuit.
-        assert!(!same_content_skip(true, "p1", v, Some("p1"), Some(v), ActiveKernel::Sidecar, Some(same), same));
-        // Different rendered config: never skipped.
-        assert!(!same_content_skip(false, "p1", v, Some("p1"), Some(v), ActiveKernel::Sidecar, Some(same), b"other"));
+        assert!(!same_content_skip(true, "p1", v, Some("p1"), Some(v), ActiveKernel::Sidecar));
         // A different profile / version / kernel kind is never skipped either.
-        assert!(!same_content_skip(false, "p1", v, Some("p2"), Some(v), ActiveKernel::Sidecar, Some(same), same));
-        assert!(!same_content_skip(false, "p1", v, Some("p1"), Some(VersionId::new(2)), ActiveKernel::Sidecar, Some(same), same));
-        assert!(!same_content_skip(false, "p1", v, Some("p1"), Some(v), ActiveKernel::Tun, Some(same), same));
-        assert!(!same_content_skip(false, "p1", v, None, None, ActiveKernel::None, None, same));
+        assert!(!same_content_skip(false, "p1", v, Some("p2"), Some(v), ActiveKernel::Sidecar));
+        assert!(!same_content_skip(false, "p1", v, Some("p1"), Some(VersionId::new(2)), ActiveKernel::Sidecar));
+        assert!(!same_content_skip(false, "p1", v, Some("p1"), Some(v), ActiveKernel::Tun));
+        assert!(!same_content_skip(false, "p1", v, None, None, ActiveKernel::None));
     }
+
+    fn real_mihomo_exe() -> Option<PathBuf> {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let candidates = [
+            manifest.join("../../../data/cores/v1.19.35/mihomo.exe"),
+            manifest.join("../../../../data/cores/v1.19.35/mihomo.exe"),
+            manifest.join("data/cores/v1.19.35/mihomo.exe"),
+        ];
+        if let Some(found) = candidates.iter().find(|p| p.is_file()) {
+            return Some(found.clone());
+        }
+        None
+    }
+
+    fn real_workflow(tag: &str) -> Option<(TempDir, Workflow)> {
+        let exe = real_mihomo_exe()?;
+        let tmp = TempDir::new(tag);
+        let data = tmp.path().join("data");
+        // Pick a free loopback mixed port so tests never collide with a dev
+        // instance already listening on 7890.
+        let mixed = free_port()?;
+        let km = KernelManager::new(data.clone(), exe);
+        *km.mixed_port.lock().unwrap_or_else(|p| p.into_inner()) = mixed;
+        Some((tmp, Workflow::new(data, km)))
+    }
+
+    fn clash_with_node(node_name: &str) -> String {
+        format!(
+            "mixed-port: 0\nproxies:\n  - name: {node_name}\n    type: ss\n    server: 127.0.0.1\n    port: 12345\n    cipher: aes-256-gcm\n    password: secretpass\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [{node_name}, DIRECT]\nrules:\n  - MATCH,Proxy\n"
+        )
+    }
+
+    fn active_ids(wf: &Workflow) -> Vec<String> {
+        wf.profiles
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.active)
+            .map(|p| p.id)
+            .collect()
+    }
+
+    fn node_list_with_port(port: u16) -> String {
+        format!("ss://YWVzLTI1Ni1nY206cHc@127.0.0.1:{port}#HK-01\n")
+    }
+
+    struct StaticGetter {
+        body: Vec<u8>,
+        userinfo: Option<&'static str>,
+    }
+
+    impl HttpGetter for StaticGetter {
+        fn get(
+            &self,
+            _url: &str,
+            _headers: &[(String, String)],
+            _timeout_ms: u32,
+        ) -> Result<aether_core::profile::fetch::HttpGetResponse, String> {
+            let mut headers = Vec::new();
+            if let Some(ui) = self.userinfo {
+                headers.push(("subscription-userinfo".to_string(), ui.to_string()));
+            }
+            Ok(aether_core::profile::fetch::HttpGetResponse {
+                status: 200,
+                headers,
+                body: self.body.clone(),
+            })
+        }
+    }
+
+    fn url_meta(id: &str, name: &str) -> ProfileMeta {
+        let mut meta = ProfileMeta::new(id, name);
+        meta.url = Some("http://127.0.0.1:9/sub".to_string());
+        meta
+    }
+
+    fn assert_g1_to_g5_ran(outcome: &ApplyOutcome) {
+        for gate in ["G1", "staging -t", "staging G2", "staging G3", "G2", "G3", "G4", "G5"] {
+            assert!(
+                outcome.gates.iter().any(|g| g.gate == gate && g.ok),
+                "expected {gate} to run and pass, got {:?}",
+                outcome.gates
+            );
+        }
+    }
+
+    #[test]
+    fn restart_reuses_settled_last_good_without_rewriting_and_runs_full_gates() {
+        let Some((_tmp, wf)) = real_workflow("reuse-restart") else {
+            eprintln!("skipping: mihomo.exe not found");
+            return;
+        };
+        wf.profiles.upsert(url_meta("sub", "Sub")).unwrap();
+        let body = clash_with_node("n1");
+        let getter = StaticGetter { body: body.as_bytes().to_vec(), userinfo: None };
+
+        let r1 = wf.refresh_profile("sub", &getter, None);
+        assert!(r1.outcome.ok, "initial refresh failed: {:?}", r1.error);
+        assert_eq!(r1.version.as_deref(), Some("v0001"));
+        assert_g1_to_g5_ran(&r1.outcome);
+        let v1_dir = wf.store_for("sub").version_dir(VersionId(1));
+        let v1_meta_before = fs::read(v1_dir.join("meta.json")).unwrap();
+
+        // Simulate an application restart: kernel stopped, running_target None.
+        wf.kernel.stop_active();
+        assert_eq!(wf.kernel.active_kernel(), ActiveKernel::None);
+
+        let r2 = wf.refresh_profile("sub", &getter, None);
+        assert!(r2.outcome.ok, "post-restart refresh failed: {:?}", r2.error);
+        assert_eq!(r2.version.as_deref(), Some("v0001"), "must reuse last_good version");
+        assert_g1_to_g5_ran(&r2.outcome);
+        assert_eq!(wf.store_for("sub").list_versions().unwrap(), vec![VersionId(1)]);
+        assert_eq!(fs::read(v1_dir.join("meta.json")).unwrap(), v1_meta_before);
+        assert!(wf.store_for("sub").read_state().unwrap().is_settled());
+        assert_eq!(active_ids(&wf), vec!["sub".to_string()]);
+
+        // Non-forced same-content reapply while the exact sidecar is running
+        // still skips restart (and writes no version).
+        let r3 = wf.reapply_override("sub");
+        assert!(r3.outcome.ok, "{:?}", r3.error);
+        assert_eq!(r3.version.as_deref(), Some("v0001"));
+        assert!(r3.outcome.gates.is_empty(), "live sidecar same-content skips restart");
+        assert_eq!(wf.store_for("sub").list_versions().unwrap().len(), 1);
+
+        wf.kernel.stop_active();
+    }
+
+    #[test]
+    fn subscription_refresh_same_content_running_skips_restart_but_forced_and_switch_back_do_not() {
+        let Some((_tmp, wf)) = real_workflow("reuse-forced-switch") else {
+            eprintln!("skipping: mihomo.exe not found");
+            return;
+        };
+        wf.profiles.upsert(url_meta("p1", "One")).unwrap();
+        wf.profiles.upsert(url_meta("p2", "Two")).unwrap();
+        let g1 = StaticGetter { body: clash_with_node("n1").into_bytes(), userinfo: None };
+        let g2 = StaticGetter { body: clash_with_node("n2").into_bytes(), userinfo: None };
+
+        assert!(wf.refresh_profile("p1", &g1, None).outcome.ok);
+        // Unchanged background/manual refresh while p1 sidecar serves v0001:
+        // reuses v0001 and skips restart (G1-G5 not needed because already running).
+        let r_same = wf.refresh_profile("p1", &g1, None);
+        assert!(r_same.outcome.ok, "{:?}", r_same.error);
+        assert_eq!(r_same.version.as_deref(), Some("v0001"));
+        assert!(r_same.outcome.gates.is_empty());
+        assert_eq!(wf.store_for("p1").list_versions().unwrap(), vec![VersionId(1)]);
+
+        // Forced restart on the SAME profile must run G1-G5 and reuse v0001.
+        let r_forced = wf.reapply_override_forced("p1");
+        assert!(r_forced.outcome.ok, "{:?}", r_forced.error);
+        assert_eq!(r_forced.version.as_deref(), Some("v0001"));
+        assert_g1_to_g5_ran(&r_forced.outcome);
+        assert_eq!(wf.store_for("p1").list_versions().unwrap(), vec![VersionId(1)]);
+
+        // Switch to p2 then switch back to p1: must run G1-G5 on p1 v0001 and
+        // not write a new version for p1.
+        assert!(wf.switch_profile("p2").outcome.ok || {
+            // p2 needs content first.
+            assert!(wf.refresh_profile("p2", &g2, None).outcome.ok);
+            wf.switch_profile("p2").outcome.ok
+        });
+        assert_eq!(active_ids(&wf), vec!["p2".to_string()]);
+
+        let r_back = wf.switch_profile("p1");
+        assert!(r_back.outcome.ok, "switch back failed: {:?}", r_back.error);
+        assert_eq!(r_back.version.as_deref(), Some("v0001"));
+        assert_g1_to_g5_ran(&r_back.outcome);
+        assert_eq!(active_ids(&wf), vec!["p1".to_string()]);
+        assert_eq!(wf.kernel.running_target(), (Some("p1".to_string()), Some(VersionId(1))));
+        assert_eq!(wf.store_for("p1").list_versions().unwrap(), vec![VersionId(1)]);
+
+        wf.kernel.stop_active();
+    }
+
+    #[test]
+    fn source_change_hidden_by_override_still_writes_new_version() {
+        let Some((_tmp, wf)) = real_workflow("source-changed-override") else {
+            eprintln!("skipping: mihomo.exe not found");
+            return;
+        };
+        wf.profiles.upsert(url_meta("sub", "Sub")).unwrap();
+        // Override replaces `proxies` completely, hiding any source node edits.
+        wf.profiles
+            .write_override(
+                "sub",
+                Some(
+                    "proxies:\n  - name: fixed\n    type: direct\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [fixed, DIRECT]\n",
+                ),
+            )
+            .unwrap();
+        let body_a = clash_with_node("nodeA");
+        let body_b = clash_with_node("nodeB");
+        let ga = StaticGetter { body: body_a.into_bytes(), userinfo: Some("upload=1; download=2; total=100") };
+        let gb = StaticGetter { body: body_b.into_bytes(), userinfo: Some("upload=3; download=4; total=100") };
+
+        let r1 = wf.refresh_profile("sub", &ga, None);
+        assert!(r1.outcome.ok, "{:?}", r1.error);
+        assert_eq!(r1.version.as_deref(), Some("v0001"));
+
+        // Source changes, final.yaml does NOT change because override masks it.
+        // Must NOT reuse v0001 or drop the source update.
+        let r2 = wf.refresh_profile("sub", &gb, None);
+        assert!(r2.outcome.ok, "{:?}", r2.error);
+        assert_eq!(r2.version.as_deref(), Some("v0002"), "source change must create a new version");
+        assert_g1_to_g5_ran(&r2.outcome);
+        assert_eq!(wf.store_for("sub").list_versions().unwrap(), vec![VersionId(1), VersionId(2)]);
+        assert_ne!(
+            wf.store_for("sub").read_version_file(VersionId(1), "source.yaml").unwrap(),
+            wf.store_for("sub").read_version_file(VersionId(2), "source.yaml").unwrap()
+        );
+
+        // Re-fetching gb again (now settled at v0002) reuses v0002 with zero new dirs.
+        let r3 = wf.refresh_profile("sub", &gb, None);
+        assert!(r3.outcome.ok, "{:?}", r3.error);
+        assert_eq!(r3.version.as_deref(), Some("v0002"));
+        assert_eq!(wf.store_for("sub").list_versions().unwrap().len(), 2);
+
+        wf.kernel.stop_active();
+    }
+
+    #[test]
+    fn node_list_reuses_last_good_via_old_dir_render_and_creates_new_on_source_change() {
+        let Some((_tmp, wf)) = real_workflow("node-list-reuse") else {
+            eprintln!("skipping: mihomo.exe not found");
+            return;
+        };
+        wf.profiles.upsert(url_meta("nl", "Nodes")).unwrap();
+        let g1 = StaticGetter { body: node_list_with_port(12345).into_bytes(), userinfo: None };
+        let r1 = wf.refresh_profile("nl", &g1, None);
+        assert!(r1.outcome.ok, "node list initial apply failed: {:?}", r1.error);
+        assert_eq!(r1.kind, Some(SourceKind::NodeList));
+        assert_eq!(r1.version.as_deref(), Some("v0001"));
+        let final_v1 = wf.store_for("nl").read_version_file(VersionId(1), "final.yaml").unwrap();
+        assert!(String::from_utf8_lossy(&final_v1).contains("v0001/source.yaml"));
+
+        // Stop kernel and re-fetch identical node list: final.yaml rendered for
+        // a new dir would differ in path; rendering with v0001 must match.
+        wf.kernel.stop_active();
+        let r2 = wf.refresh_profile("nl", &g1, None);
+        assert!(r2.outcome.ok, "node list reuse failed: {:?}", r2.error);
+        assert_eq!(r2.version.as_deref(), Some("v0001"));
+        assert_g1_to_g5_ran(&r2.outcome);
+        assert_eq!(wf.store_for("nl").list_versions().unwrap(), vec![VersionId(1)]);
+
+        // Changed node list creates a new version with its own self path.
+        let g2 = StaticGetter { body: node_list_with_port(23456).into_bytes(), userinfo: None };
+        let r3 = wf.refresh_profile("nl", &g2, None);
+        assert!(r3.outcome.ok, "node list change failed: {:?}", r3.error);
+        assert_eq!(r3.version.as_deref(), Some("v0002"));
+        let final_v2 = wf.store_for("nl").read_version_file(VersionId(2), "final.yaml").unwrap();
+        assert!(String::from_utf8_lossy(&final_v2).contains("v0002/source.yaml"));
+
+        wf.kernel.stop_active();
+    }
+
+    #[test]
+    fn unsettled_or_tampered_last_good_is_not_reused_and_failure_recovery_uses_existing_version() {
+        let Some((_tmp, wf)) = real_workflow("reuse-recovery") else {
+            eprintln!("skipping: mihomo.exe not found");
+            return;
+        };
+        wf.profiles.upsert(url_meta("sub", "Sub")).unwrap();
+        let body = clash_with_node("n1");
+        let getter = StaticGetter { body: body.clone().into_bytes(), userinfo: None };
+        assert!(wf.refresh_profile("sub", &getter, None).outcome.ok);
+
+        // Unsettled state (active=v0002, last_good=v0001): must NOT reuse v0001
+        // as settled history; apply_candidate will recover and verify.
+        let store = wf.store_for("sub");
+        store
+            .commit_state(&aether_core::profile::store::StatePointer::new(
+                VersionId(2), VersionId(1), 7,
+            ))
+            .unwrap();
+        wf.kernel.stop_active();
+        let r_unsettled = wf.refresh_profile("sub", &getter, None);
+        assert!(r_unsettled.outcome.ok, "{:?}", r_unsettled.error);
+        assert!(r_unsettled.outcome.gates.iter().any(|g| g.gate == "G5"));
+
+        // Tamper with last_good's source.yaml on disk (manifest hash mismatch).
+        // Integrity check must reject it so it is never reused as `last_good`.
+        let current_lg = store.read_state().unwrap().last_good;
+        fs::write(
+            store.version_dir(current_lg).join("source.yaml"),
+            b"proxies:\n  - {name: tampered, type: direct}\n",
+        )
+        .unwrap();
+        assert!(!store.version_is_usable(current_lg));
+        wf.kernel.stop_active();
+        let r_tampered = wf.refresh_profile("sub", &getter, None);
+        assert!(r_tampered.outcome.ok, "tampered last_good refresh failed: {:?}", r_tampered.error);
+        assert_ne!(r_tampered.version.as_deref(), Some(current_lg.to_string().as_str()));
+        let new_lg = store.read_state().unwrap().last_good;
+        assert!(store.version_is_usable(new_lg));
+
+        // Failure recovery: a bad override makes the next refresh fail G1, then
+        // clearing the override and re-applying unchanged source must reuse the
+        // intact settled last_good and pass full G1-G5.
+        wf.profiles
+            .write_override("sub", Some("proxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [NOPE_MISSING]\n"))
+            .unwrap();
+        let before_failed = store.list_versions().unwrap();
+        let bad = wf.refresh_profile("sub", &getter, None);
+        assert!(!bad.outcome.ok, "bad override must fail G1");
+        assert_eq!(
+            store.read_state().unwrap().last_good,
+            new_lg,
+            "failed apply must not move last_good"
+        );
+        wf.profiles.write_override("sub", None).unwrap();
+        let recovered = wf.reapply_override("sub");
+        assert!(recovered.outcome.ok, "reapply after failure failed: {:?}", recovered.error);
+        assert!(store.version_is_usable(VersionId::parse(recovered.version.as_deref().unwrap()).unwrap()));
+        assert!(store.read_state().unwrap().is_settled());
+        assert!(
+            store.list_versions().unwrap().iter().any(|v| !before_failed.contains(v))
+                || recovered.version.as_deref() == Some(new_lg.to_string().as_str()),
+            "retry must produce or reuse a verified version"
+        );
+
+        wf.kernel.stop_active();
+    }
+
+    #[test]
+    fn local_pending_apply_is_not_short_circuited_onto_last_good() {
+        let Some((_tmp, wf)) = real_workflow("pending-reuse-guard") else {
+            eprintln!("skipping: mihomo.exe not found");
+            return;
+        };
+        // First apply a pasted Clash YAML as last_good v0001.
+        let r1 = wf.import_pasted("p1", "P1", &clash_with_node("n1"), None);
+        assert!(r1.outcome.ok, "{:?}", r1.error);
+
+        // Import a local file whose content equals v0001's source (so applying
+        // it would otherwise look like a same-content skip). Reapply must run
+        // through write_and_apply with pending present and mark pending applied.
+        let src_path = _tmp.path().join("same-local.yaml");
+        fs::write(&src_path, clash_with_node("n1")).unwrap();
+        let imp = wf.import_local_file("p1", "P1", src_path.to_str().unwrap());
+        assert!(imp.error.is_none(), "{:?}", imp.error);
+        assert_eq!(imp.version.as_deref(), Some("v0002"));
+        assert!(wf.local_source_for("p1").unwrap().is_pending());
+
+        wf.kernel.stop_active();
+        let applied = wf.reapply_override("p1");
+        assert!(applied.outcome.ok, "{:?}", applied.error);
+        assert!(!wf.local_source_for("p1").unwrap().is_pending());
+        assert_eq!(wf.local_source_for("p1").unwrap().applied_version, Some(VersionId(3)));
+        assert_eq!(applied.version.as_deref(), Some("v0003"));
+
+        wf.kernel.stop_active();
+    }
+
+    #[test]
+    fn base64_and_plain_yaml_share_canonical_source_and_reuse_version() {
+        fn to_b64(bytes: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let b0 = u32::from(chunk[0]);
+                let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+                let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+                out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+            }
+            out
+        }
+        let Some((_tmp, wf)) = real_workflow("base64-reuse") else {
+            eprintln!("skipping: mihomo.exe not found");
+            return;
+        };
+        wf.profiles.upsert(url_meta("sub", "Sub")).unwrap();
+        let plain = clash_with_node("b64node");
+        let b64 = to_b64(plain.as_bytes());
+        let g_b64 = StaticGetter { body: b64.into_bytes(), userinfo: None };
+        let g_plain = StaticGetter { body: plain.into_bytes(), userinfo: None };
+
+        let r1 = wf.refresh_profile("sub", &g_b64, None);
+        assert!(r1.outcome.ok, "{:?}", r1.error);
+        assert_eq!(r1.kind, Some(SourceKind::ClashYamlBase64));
+        assert_eq!(r1.version.as_deref(), Some("v0001"));
+
+        // Plain YAML equals the canonical source.yaml of the base64 version:
+        // must reuse v0001 without rendering prev_source again.
+        wf.kernel.stop_active();
+        let r2 = wf.refresh_profile("sub", &g_plain, None);
+        assert!(r2.outcome.ok, "{:?}", r2.error);
+        assert_eq!(r2.version.as_deref(), Some("v0001"));
+        assert_eq!(wf.store_for("sub").list_versions().unwrap(), vec![VersionId(1)]);
+
+        wf.kernel.stop_active();
+    }
+
+    #[test]
+    fn written_version_id_mismatch_is_rejected_before_apply() {
+        let v = VersionId(7);
+        assert!(ensure_written_version_matches(v, v).is_ok());
+        let err = ensure_written_version_matches(v, VersionId(8)).unwrap_err();
+        assert!(err.contains("v0008") && err.contains("v0007"), "{err}");
+    }
+
+    #[test]
+    fn failed_switch_without_prior_active_never_leaves_residue_active() {
+        let (_tmp, wf) = local_workflow("switch-no-prior-active");
+        let good_path = _tmp.path().join("good.yaml");
+        fs::write(&good_path, b"proxies: []\n").unwrap();
+        let local = wf.import_local_file("good-local", "Good", good_path.to_str().unwrap());
+        assert!(local.error.is_none());
+
+        // Empty profile (no versions, no local link, no URL): never touches
+        // active even when an unadopted local pending version exists elsewhere.
+        wf.save_profile_meta(ProfileMeta::new("empty-one", "Empty")).unwrap();
+        let r = wf.switch_profile("empty-one");
+        assert!(!r.outcome.ok);
+        assert!(r.error.is_some());
+        assert!(active_ids(&wf).is_empty(), "empty switch must leave no active profile");
+        assert!(!wf.profiles.get("empty-one").unwrap().unwrap().active);
+
+        // Switch to a profile with a pending local version: apply fails at G1
+        // (mihomo.exe missing in local_workflow) -> pending kept, not active.
+        let r2 = wf.switch_profile("good-local");
+        assert!(!r2.outcome.ok);
+        assert!(active_ids(&wf).is_empty());
+        let link = wf.local_source_for("good-local").unwrap();
+        assert_eq!(link.pending_version, Some(VersionId(1)), "failed apply keeps pending");
+        assert!(link.applied_version.is_none());
+
+        // Non-existent profile id and invalid id.
+        assert!(wf.switch_profile("does-not-exist").error.is_some());
+        assert!(wf.switch_profile("../evil").error.is_some());
+        assert!(active_ids(&wf).is_empty());
+    }
+
+    #[test]
+    fn failed_switch_with_prior_active_keeps_previous_active_and_metadata_intact() {
+        let (_tmp, wf) = local_workflow("switch-prior-active");
+        wf.profiles.upsert(ProfileMeta::new("p1", "One")).unwrap();
+        wf.profiles.set_active("p1").unwrap();
+        wf.save_profile_meta(ProfileMeta::new("p2", "Two")).unwrap();
+
+        let r = wf.switch_profile("p2");
+        assert!(!r.outcome.ok);
+        assert_eq!(active_ids(&wf), vec!["p1".to_string()]);
+
+        // Rename on p1 keeps active; active flags in caller meta are ignored.
+        let mut rename = ProfileMeta::new("p1", "Renamed One");
+        rename.url = Some("https://sub.example.com/new?token=abc".to_string());
+        wf.save_profile_meta(rename).unwrap();
+        let m = wf.profiles.get("p1").unwrap().unwrap();
+        assert_eq!(m.name, "Renamed One");
+        assert!(m.active);
+        assert_eq!(m.url.as_deref(), Some("https://sub.example.com/new?token=abc"));
+        assert_eq!(active_ids(&wf), vec!["p1".to_string()]);
+    }
+
+    #[test]
+    fn save_profile_meta_preserves_existing_state_and_handles_url_changes() {
+        use aether_core::profile::manager::SubscriptionUserinfo;
+        let (_tmp, wf) = local_workflow("save-meta");
+        let mut meta = ProfileMeta::new("sub", "Original Auto Name");
+        meta.url = Some("https://old.example.com/sub".to_string());
+        meta.user_agent = Some("UA-1".to_string());
+        meta.automatic_name = Some("Original Auto Name".to_string());
+        meta.userinfo = Some(SubscriptionUserinfo {
+            upload: Some(10),
+            download: Some(20),
+            total: Some(1000),
+            expire: Some(1_900_000_000),
+        });
+        meta.updated_at = 1_700_000_000;
+        meta.last_error = Some("old error".to_string());
+        wf.profiles.upsert(meta).unwrap();
+        wf.profiles.set_active("sub").unwrap();
+
+        // Simulate commands::save_profile: fresh ProfileMeta::new, same URL.
+        let mut incoming = ProfileMeta::new("sub", "My Custom Name");
+        incoming.url = Some("  https://old.example.com/sub  ".to_string());
+        incoming.user_agent = Some(" UA-2 ".to_string());
+        incoming.active = false;
+        wf.save_profile_meta(incoming).unwrap();
+        let m = wf.profiles.get("sub").unwrap().unwrap();
+        assert_eq!(m.name, "My Custom Name");
+        assert!(m.active, "rename/save must preserve active");
+        assert_eq!(m.userinfo.as_ref().and_then(|u| u.download), Some(20));
+        assert_eq!(m.updated_at, 1_700_000_000);
+        assert_eq!(m.last_error.as_deref(), Some("old error"));
+        assert_eq!(m.user_agent.as_deref(), Some("UA-2"));
+
+        // URL change resets quota/timestamp/error; custom rename in the same
+        // call stays custom (automatic_name = None).
+        let mut change = ProfileMeta::new("sub", "Another Custom");
+        change.url = Some("https://new.example.com/sub?token=abc".to_string());
+        wf.save_profile_meta(change).unwrap();
+        let m = wf.profiles.get("sub").unwrap().unwrap();
+        assert!(m.active);
+        assert_eq!(m.name, "Another Custom");
+        assert_eq!(m.automatic_name, None);
+        assert_eq!(m.userinfo, None);
+        assert_eq!(m.updated_at, 0);
+        assert_eq!(m.last_error, None);
+        assert_eq!(m.url.as_deref(), Some("https://new.example.com/sub?token=abc"));
+
+        // URL change without rename marks name automatic so new title applies.
+        let mut change2 = ProfileMeta::new("sub", "Another Custom");
+        change2.url = Some("https://third.example.com/sub".to_string());
+        wf.save_profile_meta(change2).unwrap();
+        let mut m = wf.profiles.get("sub").unwrap().unwrap();
+        assert_eq!(m.automatic_name.as_deref(), Some("Another Custom"));
+        m.update_suggested_name(Some("Third Airport"));
+        assert_eq!(m.name, "Third Airport");
+
+        // Rename sending only name (url=None, user_agent=None) preserves URL and UA.
+        let mut name_only = ProfileMeta::new("sub", "Another Custom");
+        name_only.url = None;
+        name_only.user_agent = None;
+        wf.save_profile_meta(name_only).unwrap();
+        let m = wf.profiles.get("sub").unwrap().unwrap();
+        assert_eq!(m.url.as_deref(), Some("https://third.example.com/sub"));
+        assert_eq!(m.user_agent.as_deref(), Some("UA-2"));
+        assert_eq!(m.name, "Another Custom");
+        assert!(m.active);
+
+        // Explicit blank URL clears URL + resets URL-scoped metadata, keeps active.
+        let mut clear = ProfileMeta::new("sub", "Another Custom");
+        clear.url = Some("   ".to_string());
+        wf.save_profile_meta(clear).unwrap();
+        let m = wf.profiles.get("sub").unwrap().unwrap();
+        assert_eq!(m.url, None);
+        assert!(m.active);
+        assert_eq!(m.userinfo, None);
+
+        // Non-blank invalid URLs are rejected and never persisted.
+        for bad in ["ftp://x", "https://?token=1", "https://host:badport/sub", "https://"] {
+            let mut invalid = ProfileMeta::new("sub", "Bad");
+            invalid.url = Some(bad.to_string());
+            assert!(wf.save_profile_meta(invalid).is_err(), "should reject {bad:?}");
+        }
+        assert_eq!(wf.profiles.get("sub").unwrap().unwrap().url.as_deref(), None);
+        assert_eq!(
+            wf.profiles.get("sub").unwrap().unwrap().name,
+            "Another Custom",
+            "rejected URL change must not partially apply name either"
+        );
+
+        // New profile saved via save_profile_meta never starts out active.
+        let mut fresh = ProfileMeta::new("brand-new", "New");
+        fresh.active = true;
+        wf.save_profile_meta(fresh).unwrap();
+        assert_eq!(active_ids(&wf), vec!["sub".to_string()]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unwritable_profiles_json_surfaces_error_and_never_touches_kernel() {
+        let (_tmp, wf) = local_workflow("ro-profiles-json");
+        wf.profiles.upsert(ProfileMeta::new("p1", "One")).unwrap();
+        wf.profiles.set_active("p1").unwrap();
+        // Give p1 a state.json with last_good so same_content_skip would skip on
+        // metadata alone if it ignored kernel state.
+        let path = wf.profiles.file_path();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms.clone()).unwrap();
+
+        // Local import metadata update fails and is surfaced (not ignored).
+        let src = _tmp.path().join("local.yaml");
+        fs::write(&src, b"proxies:\n  - name: a\n    type: direct\n").unwrap();
+        let imp = wf.import_local_file("new-local", "NewLocal", src.to_str().unwrap());
+        assert!(imp.error.is_some(), "local import upsert error must not be swallowed");
+        assert!(wf.profiles.get("new-local").unwrap().is_none());
+
+        // Switch to p2 fails fast before apply while profiles.json is read-only.
+        perms.set_readonly(false);
+        fs::set_permissions(&path, perms.clone()).unwrap();
+        wf.profiles.upsert(ProfileMeta::new("p2", "Two")).unwrap();
+        wf.profiles.set_active("p1").unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms).unwrap();
+
+        let sw = wf.switch_profile("p2");
+        assert!(!sw.outcome.ok);
+        assert!(sw.error.is_some());
+        assert_eq!(wf.kernel.active_kernel(), ActiveKernel::None);
+        assert_eq!(active_ids(&wf), vec!["p1".to_string()]);
+
+        // restore permissions so TempDir cleanup and further reads succeed
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&path, perms).unwrap();
+    }
+
+    #[test]
+    fn corrupt_profiles_json_is_surfaced_not_swallowed() {
+        let (_tmp, wf) = local_workflow("corrupt-profiles");
+        wf.profiles.upsert(ProfileMeta::new("p1", "One")).unwrap();
+        fs::write(wf.profiles.file_path(), b"{ broken json").unwrap();
+        assert!(wf.save_profile_meta(ProfileMeta::new("p1", "X")).is_err());
+        assert!(!wf.switch_profile("p1").outcome.ok);
+        assert!(wf.remove_profile("p1").is_err());
+    }
+
+    #[test]
+    fn save_override_validates_before_writing_and_rejects_bad_override() {
+        let (_tmp, wf) = local_workflow("ov-validate");
+        let mut meta = ProfileMeta::new("p1", "One");
+        meta.url = Some("https://example.com/sub".to_string());
+        wf.profiles.upsert(meta).unwrap();
+        wf.profiles.write_override("p1", Some("log-level: info\n")).unwrap();
+
+        for bad in [
+            "mode: [unclosed",
+            "- item1\n- item2\n",
+            "just-a-scalar\n",
+            "true\n",
+            "null\n", // null is valid (no-op override) -> reaches kernel apply -> fails with missing mihomo
+        ] {
+            let r = wf.save_override("p1", Some(bad));
+            assert!(!r.outcome.ok);
+            assert_eq!(
+                wf.profiles.read_override("p1").unwrap().as_deref(),
+                Some("log-level: info\n"),
+                "override {bad:?} must NOT be persisted when apply fails"
+            );
+            assert!(active_ids(&wf).is_empty(), "failed override must not set active");
+        }
+        // Above loop persisted null only after apply succeeded, which didn't happen:
+        assert_eq!(
+            wf.profiles.read_override("p1").unwrap().as_deref(),
+            Some("log-level: info\n")
+        );
+
+        // Invalid YAML never persists even when profile has no history.
+        let r2 = wf.save_override("p1", Some("proxies: ["));
+        assert!(!r2.outcome.ok);
+        assert_eq!(
+            wf.profiles.read_override("p1").unwrap().as_deref(),
+            Some("log-level: info\n")
+        );
+    }
+
+    #[test]
+    fn override_yaml_unwritable_fails_before_pending_is_marked_applied() {
+        let (_tmp, wf) = local_workflow("ov-readonly-pending");
+        let src = _tmp.path().join("cfg.yaml");
+        fs::write(&src, b"proxies: []\n").unwrap();
+        wf.import_local_file("loc", "Loc", src.to_str().unwrap());
+        let ov_path = wf.profiles.override_path("loc");
+        fs::write(&ov_path, b"log-level: warning\n").unwrap();
+        let mut perms = fs::metadata(&ov_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ov_path, perms).unwrap();
+
+        let r = wf.save_override("loc", Some("log-level: debug\n"));
+        assert!(!r.outcome.ok);
+        assert!(r.error.as_deref().unwrap_or("").contains("not writable"), "{:?}", r.error);
+        let link = wf.local_source_for("loc").unwrap();
+        assert_eq!(link.pending_version, Some(VersionId(1)), "pending untouched");
+
+        let mut perms = fs::metadata(&ov_path).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&ov_path, perms).unwrap();
+    }
+
+    #[test]
+    fn local_pending_retry_and_corruption_heal_consistently() {
+        let (_tmp, wf) = local_workflow("pending-heal");
+        let src = _tmp.path().join("cfg.yaml");
+        let body1 = b"proxies:\n  - name: one\n    type: direct\n";
+        fs::write(&src, body1).unwrap();
+        assert!(wf.import_local_file("loc", "Loc", src.to_str().unwrap()).error.is_none());
+
+        // Same content re-sync with intact pending -> unchanged, same version.
+        let again = wf.sync_local_file("loc");
+        assert!(again.error.is_none());
+        assert!(!again.changed);
+        assert_eq!(again.version.as_deref(), Some("v0001"));
+
+        // Delete/corrupt the pending version directory: unchanged-digest sync
+        // must NOT return changed:false with a broken pending; it writes a new
+        // usable pending version.
+        fs::remove_dir_all(wf.store_for("loc").version_dir(VersionId(1))).unwrap();
+        let healed = wf.sync_local_file("loc");
+        assert!(healed.error.is_none(), "{:?}", healed.error);
+        assert!(healed.changed);
+        assert!(healed.pending);
+        let healed_v = healed.version.as_deref().unwrap();
+        let healed_id = VersionId::parse(healed_v).unwrap();
+        assert!(wf.store_for("loc").version_is_usable(healed_id));
+        assert_eq!(wf.local_source_for("loc").unwrap().pending_version, Some(healed_id));
+
+        // Corrupt (rather than delete) the pending version directory so it still
+        // occupies its slot: next_version_id allocates a fresh id and link moves on.
+        let healed_dir = wf.store_for("loc").version_dir(healed_id);
+        fs::write(healed_dir.join("source.yaml"), b"corrupted bytes\n").unwrap();
+        let healed2 = wf.sync_local_file("loc");
+        assert!(healed2.error.is_none(), "{:?}", healed2.error);
+        assert!(healed2.changed);
+        assert_ne!(healed2.version.as_deref(), Some(healed_v));
+        let healed2_id = VersionId::parse(healed2.version.as_deref().unwrap()).unwrap();
+        assert!(wf.store_for("loc").version_is_usable(healed2_id));
+
+        // Corrupt local_source.json -> surfaced in reapply and sync, not ignored.
+        let link_path = wf.profiles.profile_dir("loc").join("local_source.json");
+        let saved = fs::read(&link_path).unwrap();
+        fs::write(&link_path, b"{ not json").unwrap();
+        let r = wf.reapply_override("loc");
+        assert!(!r.outcome.ok);
+        assert!(r.error.as_deref().unwrap_or("").contains("local source link"), "{:?}", r.error);
+        assert!(wf.sync_local_file("loc").error.is_some());
+        assert!(wf.import_local_file("loc", "Loc", src.to_str().unwrap()).error.is_some());
+        assert!(active_ids(&wf).is_empty());
+        fs::write(&link_path, saved).unwrap();
+    }
+
+    #[test]
+    fn pending_version_missing_blocks_reapply_with_clear_error_instead_of_stale_fallback() {
+        let (_tmp, wf) = local_workflow("pending-missing");
+        let src = _tmp.path().join("cfg.yaml");
+        fs::write(&src, b"proxies:\n  - name: v2\n    type: direct\n").unwrap();
+        // Simulate a profile that already has last_good v1, then gets pending v2.
+        let store = wf.store_for("p1");
+        store
+            .write_new_version(&[("source.yaml", b"proxies: []\n"), ("final.yaml", b"proxies: []\n")])
+            .unwrap();
+        store
+            .commit_state(&aether_core::profile::store::StatePointer::new(VersionId(1), VersionId(1), 1))
+            .unwrap();
+        wf.profiles.upsert(ProfileMeta::new("p1", "P1")).unwrap();
+        let mut link = LocalSourceLink::default();
+        link.source_path = src.to_string_lossy().to_string();
+        link.mark_synced(src.to_string_lossy().to_string(), sha256_hex(b"proxies:\n  - name: v2\n    type: direct\n"), Some(VersionId(2)), 123);
+        write_local_source_link(&wf.profiles.profile_dir("p1"), &link).unwrap();
+
+        // Pending v2 doesn't exist on disk: must fail with explicit pending error,
+        // not silently apply stale last_good and claim success.
+        let r = wf.reapply_override("p1");
+        assert!(!r.outcome.ok);
+        assert!(r.error.as_deref().unwrap_or("").contains("pending local version"), "{:?}", r.error);
+        assert_eq!(wf.local_source_for("p1").unwrap().pending_version, Some(VersionId(2)));
+    }
+
+    #[test]
+    fn import_pasted_failed_brand_new_profile_leaves_no_ghost_card() {
+        let (_tmp, wf) = local_workflow("paste-ghost");
+        let r = wf.import_pasted("brand-new", "Brand New", &clash_with_node("n1"), None);
+        assert!(!r.outcome.ok);
+        assert!(wf.profiles.get("brand-new").unwrap().is_none(), "failed new paste must clean up profile entry");
+        assert!(active_ids(&wf).is_empty());
+
+        // Re-importing into an existing profile keeps the existing profile.
+        wf.save_profile_meta(ProfileMeta::new("existing", "Existing")).unwrap();
+        let r2 = wf.import_pasted("existing", "Existing", &clash_with_node("n1"), None);
+        assert!(!r2.outcome.ok);
+        assert!(wf.profiles.get("existing").unwrap().is_some());
+    }
+
+    #[test]
+    fn public_mutations_block_for_entire_commit_lock_hold_without_disconnect() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let (_tmp, wf) = local_workflow("lock-continuity");
+        let wf = Arc::new(wf);
+        wf.save_profile_meta(ProfileMeta::new("p1", "One")).unwrap();
+
+        // Pre-fill override.yaml with known good content.
+        wf.profiles.write_override("p1", Some("log-level: info\n")).unwrap();
+
+        // Hold the commit lock on this thread and prove NO public entry point
+        // can complete while it is held (they all acquire self.lock() first and
+        // never drop it mid-operation).
+        let guard = wf.lock();
+        let (done_tx, done_rx) = channel();
+        let wf_clone = Arc::clone(&wf);
+        let worker = std::thread::spawn(move || {
+            let mut results = Vec::new();
+            results.push(wf_clone.switch_profile("p1").outcome.ok);
+            results.push(wf_clone.save_override("p1", Some("log-level: debug\n")).outcome.ok);
+            results.push(wf_clone.reapply_override("p1").outcome.ok);
+            results.push(
+                wf_clone
+                    .save_profile_meta(ProfileMeta::new("p1", "WhileLocked"))
+                    .is_ok(),
+            );
+            done_tx.send(results).unwrap();
+        });
+
+        // All four calls must still be queued behind commit_lock.
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "public mutations completed while commit_lock was held by another operation"
+        );
+        // Override on disk must still be the original untouched value.
+        assert_eq!(
+            wf.profiles.read_override("p1").unwrap().as_deref(),
+            Some("log-level: info\n")
+        );
+
+        drop(guard);
+        let results = done_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        // local_workflow has no mihomo binary, so applies fail cleanly; metadata
+        // write succeeds and override is still never overwritten by failed apply.
+        assert_eq!(results, vec![false, false, false, true]);
+        worker.join().unwrap();
+        assert_eq!(
+            wf.profiles.read_override("p1").unwrap().as_deref(),
+            Some("log-level: info\n")
+        );
+        assert_eq!(wf.profiles.get("p1").unwrap().unwrap().name, "WhileLocked");
+        assert!(active_ids(&wf).is_empty());
+    }
+
+    #[test]
+    fn retry_after_first_apply_failure_uses_recorded_source_and_verifies() {
+        let Some((_tmp, wf)) = real_workflow("retry-first-failure") else {
+            eprintln!("skipping: mihomo.exe not found");
+            return;
+        };
+        // Seed a syntactically valid YAML mapping override that mihomo rejects
+        // on merge (nonexistent group member), simulating a bad saved override.
+        wf.profiles
+            .write_override("retry-p", Some("proxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [NOPE]\n"))
+            .unwrap();
+        // Save metadata only (not via save_override which would fail) to emulate
+        // a legacy install that already had a bad override persisted on disk.
+        wf.save_profile_meta(ProfileMeta::new("retry-p", "Retry")).unwrap();
+
+        // First import_pasted writes v0001 source+final, but apply fails G1, so
+        // no state.json / last_good and active is not set.
+        let r1 = wf.import_pasted("retry-p", "Retry", &clash_with_node("n1"), None);
+        assert!(!r1.outcome.ok);
+        assert!(wf.store_for("retry-p").read_state().is_err(), "no last_good committed on failed G1");
+        assert!(wf.store_for("retry-p").version_is_usable(VersionId(1)), "complete v0001 source exists");
+        assert!(active_ids(&wf).is_empty());
+
+        // Fix override on disk by removing override.yaml externally (legacy bad
+        // override cleanup), then call reapply_override WITHOUT re-pasting.
+        wf.profiles.write_override("retry-p", None).unwrap();
+        let r2 = wf.reapply_override("retry-p");
+        assert!(r2.outcome.ok, "reapply retry after first failure should succeed: {:?}", r2.error);
+        assert_eq!(active_ids(&wf), vec!["retry-p".to_string()]);
+        assert_eq!(wf.kernel.running_target().0.as_deref(), Some("retry-p"));
+        assert!(wf.store_for("retry-p").read_state().unwrap().is_settled());
+
+        wf.kernel.stop_active();
+    }
+
+    #[test]
+    fn real_mihomo_concurrent_override_switch_rename_keep_disk_and_runtime_consistent() {
+        let Some((_tmp, wf)) = real_workflow("real-concurrency") else {
+            eprintln!("skipping: mihomo.exe not found");
+            return;
+        };
+        let r0 = wf.import_pasted("p1", "P1", &clash_with_node("n1"), None);
+        assert!(r0.outcome.ok, "{:?}", r0.error);
+        wf.save_profile_meta(ProfileMeta::new("empty", "Empty")).unwrap();
+
+        let wf = Arc::new(wf);
+        let mut handles = Vec::new();
+        for tid in 0..4 {
+            let wf = Arc::clone(&wf);
+            handles.push(std::thread::spawn(move || {
+                for round in 0..2 {
+                    match tid {
+                        0 => {
+                            // Valid overrides.
+                            let lvl = if round % 2 == 0 { "debug" } else { "warning" };
+                            let ov = format!("log-level: {lvl}\n");
+                            let r = wf.save_override("p1", Some(&ov));
+                            assert!(r.outcome.ok, "valid override failed concurrently: {:?}", r.error);
+                            assert!(r.error.is_none());
+                        }
+                        1 => {
+                            // Invalid overrides (syntax, non-mapping, mihomo G1 failure).
+                            let bads = [
+                                "mode: [unclosed",
+                                "- not\n- mapping\n",
+                                "proxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [GHOST_NODE]\n",
+                            ];
+                            for b in bads {
+                                let r = wf.save_override("p1", Some(b));
+                                assert!(!r.outcome.ok, "bad override unexpectedly applied: {b}");
+                                assert!(r.error.is_some() && r.outcome.error.is_some());
+                            }
+                        }
+                        2 => {
+                            // Switch to empty profile always fails and must never
+                            // leave active pointing at it or disturb concurrent applies.
+                            let r = wf.switch_profile("empty");
+                            assert!(!r.outcome.ok);
+                            // Reapply current active profile concurrently.
+                            let rr = wf.reapply_override("p1");
+                            assert!(rr.outcome.ok, "reapply failed: {:?}", rr.error);
+                        }
+                        _ => {
+                            // Rename via save_profile_meta (ProfileMeta::new).
+                            let mut m = ProfileMeta::new("p1", format!("P1-{tid}-{round}"));
+                            m.url = None;
+                            wf.save_profile_meta(m).unwrap();
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(active_ids(&wf), vec!["p1".to_string()], "p1 must remain sole active profile");
+        assert_eq!(wf.kernel.running_target().0.as_deref(), Some("p1"));
+        assert_eq!(wf.kernel.active_kernel(), ActiveKernel::Sidecar);
+
+        // Persisted override must be one of the valid overrides (never a failed
+        // candidate), and the running kernel's last_good final.yaml must carry
+        // the same log-level (no kernel/disk divergence from lock disconnect).
+        let stored_ov = wf.profiles.read_override("p1").unwrap().unwrap_or_default();
+        let ov_doc: serde_yaml::Value = serde_yaml::from_str(&stored_ov).unwrap();
+        let disk_lvl = ov_doc.get("log-level").and_then(|v| v.as_str());
+        assert!(matches!(disk_lvl, Some("debug") | Some("warning") | None), "unexpected override persisted: {stored_ov:?}");
+
+        let state = wf.store_for("p1").read_state().unwrap();
+        assert!(state.is_settled(), "state.json active != last_good after concurrent ops");
+        let final_bytes = wf.store_for("p1").read_version_file(state.last_good, "final.yaml").unwrap();
+        let final_doc: serde_yaml::Value = serde_yaml::from_slice(&final_bytes).unwrap();
+        assert_eq!(
+            final_doc.get("log-level").and_then(|v| v.as_str()),
+            disk_lvl,
+            "running last_good final.yaml log-level diverged from persisted override.yaml"
+        );
+
+        wf.kernel.stop_active();
+    }
+
+    #[test]
+    fn remove_profile_on_missing_or_inactive_leaves_other_profiles_alone() {
+        let (_tmp, wf) = local_workflow("remove-basic");
+        wf.profiles.upsert(ProfileMeta::new("a", "A")).unwrap();
+        wf.profiles.set_active("a").unwrap();
+        wf.remove_profile("not-there").unwrap();
+        assert_eq!(active_ids(&wf), vec!["a".to_string()]);
+        assert!(wf.remove_profile("../bad").is_err());
+    }
+
+    #[test]
+    fn real_mihomo_switch_empty_profile_and_failed_overrides_keep_active_consistent() {
+        let Some((_tmp, wf)) = real_workflow("real-switch") else {
+            eprintln!("skipping: mihomo.exe not found");
+            return;
+        };
+        let r = wf.import_pasted("p1", "One", &clash_with_node("n1"), None);
+        assert!(r.outcome.ok, "initial apply p1 failed: {:?}", r.error);
+        assert_eq!(active_ids(&wf), vec!["p1".to_string()]);
+        assert!(wf.profiles.list().unwrap().iter().all(|p| p.active == (p.id == "p1")));
+
+        // Switch to an empty profile (the exact case the parent reproduced).
+        wf.save_profile_meta(ProfileMeta::new("empty", "Empty")).unwrap();
+        let sw = wf.switch_profile("empty");
+        assert!(!sw.outcome.ok, "switching to empty profile must fail");
+        assert_eq!(active_ids(&wf), vec!["p1".to_string()]);
+        assert_eq!(wf.kernel.running_target().0.as_deref(), Some("p1"));
+        assert_eq!(wf.kernel.active_kernel(), ActiveKernel::Sidecar);
+
+        // Switch to a local pending profile with a broken proxy cipher (fails G1).
+        let src = _tmp.path().join("bad-local.yaml");
+        fs::write(&src, clash_with_node("n2").replace("aes-256-gcm", "invalid-cipher")).unwrap();
+        let imp = wf.import_local_file("bad-local", "BadLocal", src.to_str().unwrap());
+        assert!(imp.error.is_none(), "{:?}", imp.error);
+        let sw2 = wf.switch_profile("bad-local");
+        assert!(!sw2.outcome.ok);
+        assert_eq!(active_ids(&wf), vec!["p1".to_string()]);
+        assert_eq!(wf.kernel.running_target().0.as_deref(), Some("p1"));
+        assert_eq!(wf.local_source_for("bad-local").unwrap().pending_version, Some(VersionId(1)));
+
+        // save_override: syntactically valid YAML that mihomo rejects after merge.
+        let bad_ov = "proxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [NO_SUCH_NODE]\n";
+        let r_ov = wf.save_override("p1", Some(bad_ov));
+        assert!(!r_ov.outcome.ok, "mihomo must reject nonexistent group member");
+        assert_eq!(wf.profiles.read_override("p1").unwrap(), None, "bad override must not be persisted");
+        assert_eq!(active_ids(&wf), vec!["p1".to_string()]);
+        assert_eq!(wf.kernel.running_target().0.as_deref(), Some("p1"));
+
+        // Invalid YAML override must not touch kernel or override.yaml.
+        let r_bad_yaml = wf.save_override("p1", Some("- list\n- not-map\n"));
+        assert!(!r_bad_yaml.outcome.ok);
+        assert_eq!(wf.profiles.read_override("p1").unwrap(), None);
+
+        // Valid override applies and persists.
+        let r_good = wf.save_override("p1", Some("log-level: info\n"));
+        assert!(r_good.outcome.ok, "good override failed: {:?}", r_good.error);
+        assert_eq!(
+            wf.profiles.read_override("p1").unwrap().as_deref(),
+            Some("log-level: info\n")
+        );
+        assert_eq!(active_ids(&wf), vec!["p1".to_string()]);
+
+        // Reapply after failed override works and keeps override.
+        let r_re = wf.reapply_override("p1");
+        assert!(r_re.outcome.ok, "{:?}", r_re.error);
+        assert_eq!(active_ids(&wf), vec!["p1".to_string()]);
+
+        // Rename via save_profile_meta (ProfileMeta::new as in commands.rs) keeps active.
+        let rename = ProfileMeta::new("p1", "Renamed P1");
+        wf.save_profile_meta(rename).unwrap();
+        assert_eq!(active_ids(&wf), vec!["p1".to_string()]);
+        assert_eq!(wf.profiles.get("p1").unwrap().unwrap().name, "Renamed P1");
+
+        // Delete inactive p1 while... p1 IS active: deleting active p1 stops its kernel and removes dir.
+        assert!(wf.remove_profile("p1").is_ok());
+        assert!(wf.profiles.get("p1").unwrap().is_none());
+        assert!(!wf.profiles.profile_dir("p1").exists());
+        assert_eq!(wf.kernel.active_kernel(), ActiveKernel::None);
+        assert!(active_ids(&wf).is_empty());
+
+        wf.kernel.stop_active();
+    }
+
+    #[test]
+    fn real_mihomo_switch_first_time_with_no_prior_active_leaves_none_on_failure() {
+        let Some((_tmp, wf)) = real_workflow("real-no-prior") else {
+            eprintln!("skipping: mihomo.exe not found");
+            return;
+        };
+        // Fresh profile with pending local config, no prior active profile, kernel stopped.
+        let src = _tmp.path().join("c1.yaml");
+        fs::write(&src, clash_with_node("n1")).unwrap();
+        assert!(wf.import_local_file("loc", "Loc", src.to_str().unwrap()).error.is_none());
+
+        // Switch fails while override candidate is invalid -> none active, kernel not serving target.
+        wf.save_profile_meta(ProfileMeta::new("loc", "Loc")).unwrap();
+        // Put an invalid override.yaml directly on disk (simulating external corruption)
+        // to force render failure inside switch_profile.
+        wf.profiles.write_override("loc", Some("- broken\n")).unwrap();
+        let r = wf.switch_profile("loc");
+        assert!(!r.outcome.ok);
+        assert!(active_ids(&wf).is_empty(), "failed switch with no prior active must clear/leave active empty");
+        assert_eq!(wf.kernel.active_kernel(), ActiveKernel::None);
+
+        // Remove corrupt override and retry: succeeds, pending cleared, active set.
+        wf.profiles.write_override("loc", None).unwrap();
+        let r2 = wf.switch_profile("loc");
+        assert!(r2.outcome.ok, "retry failed: {:?}", r2.error);
+        assert_eq!(active_ids(&wf), vec!["loc".to_string()]);
+        assert_eq!(wf.local_source_for("loc").unwrap().pending_version, None);
+
+        // Switch to empty profile when none was active beforehand and kernel is stopped.
+        wf.kernel.stop_active();
+        wf.profiles.clear_active().unwrap();
+        wf.save_profile_meta(ProfileMeta::new("empty2", "Empty2")).unwrap();
+        let r3 = wf.switch_profile("empty2");
+        assert!(!r3.outcome.ok);
+        assert!(active_ids(&wf).is_empty());
+
+        wf.kernel.stop_active();
+    }
+
+    #[test]
+    fn refresh_url_change_mid_fetch_never_applies_old_subscription_bytes() {
+        use std::sync::atomic::AtomicBool;
+        struct ChangingGetter<'a> {
+            wf: &'a Workflow,
+            changed: AtomicBool,
+        }
+        impl<'a> HttpGetter for ChangingGetter<'a> {
+            fn get(
+                &self,
+                _url: &str,
+                _headers: &[(String, String)],
+                _timeout_ms: u32,
+            ) -> Result<aether_core::profile::fetch::HttpGetResponse, String> {
+                self.changed.store(true, Ordering::SeqCst);
+                let mut meta = ProfileMeta::new("sub", "Sub");
+                meta.url = Some("https://new.example.com/sub".to_string());
+                self.wf.save_profile_meta(meta).unwrap();
+                Ok(aether_core::profile::fetch::HttpGetResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: b"proxies: []\n".to_vec(),
+                })
+            }
+        }
+        let (_tmp, wf) = local_workflow("url-change-mid-fetch");
+        let mut m = ProfileMeta::new("sub", "Sub");
+        m.url = Some("https://old.example.com/sub".to_string());
+        wf.save_profile_meta(m).unwrap();
+        let getter = ChangingGetter { wf: &wf, changed: AtomicBool::new(false) };
+        let r = wf.refresh_profile("sub", &getter, None);
+        assert!(getter.changed.load(Ordering::SeqCst));
+        assert!(!r.outcome.ok);
+        assert!(r.error.as_deref().unwrap_or("").contains("url changed"), "{:?}", r.error);
+        assert!(wf.store_for("sub").list_versions().unwrap().is_empty(), "old URL bytes must not be applied to new URL");
+    }
+
 }

@@ -99,6 +99,52 @@ fn owner_sid_path(exe: &Path) -> PathBuf {
     exe.with_file_name(OWNER_SID_FILE)
 }
 
+/// Maximum accepted size of a single pipe request line (16 KiB).
+const MAX_REQUEST_BYTES: usize = 16 * 1024;
+
+/// Incremental line framer for the named-pipe protocol.
+///
+/// A single `ReadFile` may return only part of a line (or more than one line),
+/// and non-ASCII paths can be split across multi-byte UTF-8 boundaries. We
+/// accumulate raw bytes until `\n` and decode UTF-8 **only after** the whole
+/// line has arrived, so multi-byte characters are never corrupted by
+/// `from_utf8_lossy` on a partial read.
+struct LineFramer {
+    buf: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FeedOutcome {
+    Line(String),
+    NeedMore,
+    TooLong,
+}
+
+impl LineFramer {
+    fn new() -> Self {
+        Self { buf: Vec::with_capacity(256) }
+    }
+
+    fn feed(&mut self, chunk: &[u8]) -> FeedOutcome {
+        if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+            if self.buf.len() + nl > MAX_REQUEST_BYTES {
+                self.buf.clear();
+                return FeedOutcome::TooLong;
+            }
+            self.buf.extend_from_slice(&chunk[..nl]);
+            let line = String::from_utf8_lossy(&self.buf).trim().to_string();
+            self.buf.clear();
+            return FeedOutcome::Line(line);
+        }
+        if self.buf.len() + chunk.len() > MAX_REQUEST_BYTES {
+            self.buf.clear();
+            return FeedOutcome::TooLong;
+        }
+        self.buf.extend_from_slice(chunk);
+        FeedOutcome::NeedMore
+    }
+}
+
 /// Install the service through the Win32 Service Control Manager (no `sc.exe`
 /// subprocess) and start it.
 ///
@@ -187,6 +233,56 @@ mod tests {
             Path::new(r"E:\app").join(OWNER_SID_FILE)
         );
     }
+
+    #[test]
+    fn line_framer_reassembles_fragmented_multibyte_utf8_and_long_paths() {
+        // A path longer than the old 1024-byte single ReadFile buffer, with
+        // multi-byte UTF-8 characters deliberately split across chunks.
+        let long_dir = format!("C:\\配置目录\\{}", "子目录".repeat(600));
+        let request = format!("START\t{long_dir}\\config.yaml\t{long_dir}\ttoken-1\r\n");
+        assert!(request.len() > 1024);
+        let bytes = request.as_bytes();
+        for chunk_size in [1usize, 2, 3, 7, 64, 1024] {
+            let mut framer = LineFramer::new();
+            let mut got = None;
+            for chunk in bytes.chunks(chunk_size) {
+                match framer.feed(chunk) {
+                    FeedOutcome::Line(line) => {
+                        assert!(got.is_none(), "line emitted twice");
+                        got = Some(line);
+                    }
+                    FeedOutcome::NeedMore => {}
+                    FeedOutcome::TooLong => panic!("valid request rejected as too long"),
+                }
+            }
+            assert_eq!(
+                got.as_deref(),
+                Some(format!("START\t{long_dir}\\config.yaml\t{long_dir}\ttoken-1").as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn line_framer_rejects_overlong_lines_without_buffering_forever() {
+        let mut framer = LineFramer::new();
+        let chunk = vec![b'a'; 4096];
+        for _ in 0..(MAX_REQUEST_BYTES / 4096) {
+            assert_eq!(framer.feed(&chunk), FeedOutcome::NeedMore);
+        }
+        assert_eq!(framer.feed(&chunk), FeedOutcome::TooLong);
+        // Even a chunk whose newline arrives later after exceeding the cap is
+        // rejected rather than emitting a truncated command.
+        let mut framer2 = LineFramer::new();
+        let over = vec![b'b'; MAX_REQUEST_BYTES + 10];
+        let mut with_nl = over.clone();
+        with_nl.push(b'\n');
+        assert_eq!(framer2.feed(&with_nl), FeedOutcome::TooLong);
+        // Framer recovers cleanly for the next connection's request.
+        assert_eq!(
+            framer2.feed(b"STATUS\n"),
+            FeedOutcome::Line("STATUS".to_string())
+        );
+    }
 }
 
 // ===========================================================================
@@ -252,6 +348,10 @@ mod platform {
     const ERROR_SERVICE_DOES_NOT_EXIST: DWORD = 1060;
     const ERROR_SERVICE_NOT_ACTIVE: DWORD = 1062;
     const ERROR_SERVICE_MARKED_FOR_DELETE: DWORD = 1072;
+    /// Marker inside `<data_root>\cores\<version>` shared with desktop
+    /// `paths::KERNEL_QUARANTINE_MARKER`: a failed/in-progress update version
+    /// must never be selected by the helper.
+    const KERNEL_QUARANTINE_MARKER: &str = ".aether-quarantined";
 
     /// Access rights the installer needs on the service handle.
     const SERVICE_CONFIG_ACCESS: DWORD =
@@ -818,13 +918,17 @@ mod platform {
     static STATE: Mutex<Option<ServiceState>> = Mutex::new(None);
 
     fn set_status(state: DWORD, controls: DWORD) {
+        set_status_with_exit(state, controls, 0);
+    }
+
+    fn set_status_with_exit(state: DWORD, controls: DWORD, win32_exit_code: DWORD) {
         let guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(s) = guard.as_ref() {
             let status = ServiceStatus {
                 service_type: SERVICE_WIN32_OWN_PROCESS,
                 current_state: state,
                 controls_accepted: controls,
-                win32_exit_code: 0,
+                win32_exit_code,
                 service_specific_exit_code: 0,
                 check_point: 0,
                 wait_hint: 3000,
@@ -899,17 +1003,26 @@ mod platform {
             });
         }
         set_status(SERVICE_START_PENDING, 0);
+        // Create the first pipe instance BEFORE reporting SERVICE_RUNNING:
+        // if CreateNamedPipeW fails, report STOPPED with a non-zero exit code
+        // instead of pretending the service started cleanly (exit code 0).
+        let first_pipe = make_pipe();
+        if first_pipe == INVALID_HANDLE_VALUE {
+            eprintln!("CreateNamedPipeW failed ({}) at service startup", unsafe { GetLastError() });
+            set_status_with_exit(SERVICE_STOPPED, 0, 1);
+            return;
+        }
         set_status(SERVICE_RUNNING, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN);
-        serve_loop();
+        let ok = serve_loop(first_pipe);
         // The loop ended (stop requested, or the pipe is gone): never leave a
         // kernel behind — it would keep the TUN adapter, the routes and the DNS
-        // hijack. This also covers a START that was still in flight when the
-        // control handler ran (its child was stored after the handler had
-        // already terminated whatever was tracked at that moment).
+        // hijack. Hold OP_LOCK so we wait for any worker's in-flight START to
+        // finish spawning before terminating (never miss a racing child).
+        let _op = OP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         if !stop_child() {
             eprintln!("service shutdown: the kernel did not exit in time");
         }
-        set_status(SERVICE_STOPPED, 0);
+        set_status_with_exit(SERVICE_STOPPED, 0, if ok { 0 } else { 1 });
     }
 
     pub fn run_service() -> i32 {
@@ -948,12 +1061,18 @@ mod platform {
                 });
             }
         }
-        serve_loop();
+        let first_pipe = make_pipe();
+        if first_pipe == INVALID_HANDLE_VALUE {
+            eprintln!("CreateNamedPipeW failed ({}) at foreground startup", unsafe { GetLastError() });
+            return 1;
+        }
+        let ok = serve_loop(first_pipe);
         // Same rule as the service path: nothing may outlive the pipe loop.
+        let _op = OP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         if !stop_child() {
             eprintln!("foreground exit: the kernel did not exit in time");
         }
-        0
+        if ok { 0 } else { 1 }
     }
 
     /// Build the SDDL: SYSTEM full access + owner SID (or Administrators) rw.
@@ -1017,13 +1136,25 @@ mod platform {
     }
 
     fn read_line(pipe: HANDLE) -> Option<String> {
-        let mut buf = [0u8; 1024];
-        let mut read: DWORD = 0;
-        let ok = unsafe { ReadFile(pipe, buf.as_mut_ptr(), buf.len() as DWORD, &mut read, ptr::null_mut()) };
-        if ok == 0 || read == 0 {
-            return None;
+        let mut framer = LineFramer::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut read: DWORD = 0;
+            let ok = unsafe {
+                ReadFile(pipe, buf.as_mut_ptr(), buf.len() as DWORD, &mut read, ptr::null_mut())
+            };
+            if ok == 0 || read == 0 {
+                return None;
+            }
+            match framer.feed(&buf[..read as usize]) {
+                FeedOutcome::Line(line) => return Some(line),
+                FeedOutcome::NeedMore => continue,
+                FeedOutcome::TooLong => {
+                    eprintln!("pipe request exceeded {MAX_REQUEST_BYTES} bytes; dropping client");
+                    return None;
+                }
+            }
         }
-        Some(String::from_utf8_lossy(&buf[..read as usize]).trim().to_string())
     }
 
     /// Send `line` (plus a newline) and wait until the client has **consumed**
@@ -1067,55 +1198,119 @@ mod platform {
         true
     }
 
-    fn serve_loop() {
-        let pipe = make_pipe();
-        if pipe == INVALID_HANDLE_VALUE {
-            eprintln!("CreateNamedPipeW failed ({})", unsafe { GetLastError() });
-            return;
-        }
-        loop {
-            let connected = unsafe { ConnectNamedPipe(pipe, ptr::null_mut()) } != 0
-                || unsafe { GetLastError() } == 535; // ERROR_PIPE_CONNECTED
-            if !connected {
-                break;
-            }
-            if let Some(request) = read_line(pipe) {
-                let (reply, started) = handle_request(&request);
-                if !write_reply(pipe, &reply) && started {
-                    // The client never learned that its START succeeded, so it
-                    // will treat the start as failed and bring its own kernel
-                    // back. A kernel left running here would keep the TUN
-                    // adapter, routes and DNS hijack: undo it instead.
-                    eprintln!("reply could not be delivered; stopping the kernel that was just started");
-                    if !stop_child() {
-                        eprintln!("the kernel that was just started could not be stopped");
-                    }
-                }
-            }
+    /// RAII wrapper so a pipe handle is always disconnected and closed even
+    /// if a worker thread unwinds.
+    struct PipeHandle(HANDLE);
+    unsafe impl Send for PipeHandle {}
+    impl Drop for PipeHandle {
+        fn drop(&mut self) {
             unsafe {
-                DisconnectNamedPipe(pipe);
+                DisconnectNamedPipe(self.0);
+                CloseHandle(self.0);
             }
-            let stop = STATE
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .as_ref()
-                .map(|s| s.stop)
-                .unwrap_or(true);
-            if stop {
-                break;
-            }
-        }
-        unsafe {
-            CloseHandle(pipe);
         }
     }
 
-    /// `(reply, a kernel was started by this request)`.
+    /// Serialises START / STOP (and the service's final child cleanup).
+    ///
+    /// Lock order is ALWAYS `OP_LOCK` -> `STATE`. Never acquire `OP_LOCK`
+    /// while holding `STATE`. STATUS only takes `STATE` briefly so status
+    /// probes keep answering while another client's START is running.
+    static OP_LOCK: Mutex<()> = Mutex::new(());
+
+    fn stop_requested() -> bool {
+        STATE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|s| s.stop)
+            .unwrap_or(true)
+    }
+
+    fn serve_loop(first_pipe: HANDLE) -> bool {
+        let mut next_pipe = first_pipe;
+        let mut pipe_ok = true;
+        loop {
+            let connected = unsafe { ConnectNamedPipe(next_pipe, ptr::null_mut()) } != 0
+                || unsafe { GetLastError() } == 535; // ERROR_PIPE_CONNECTED
+            if !connected {
+                unsafe { CloseHandle(next_pipe) };
+                pipe_ok = false;
+                break;
+            }
+            if stop_requested() {
+                unsafe {
+                    DisconnectNamedPipe(next_pipe);
+                    CloseHandle(next_pipe);
+                }
+                break;
+            }
+            // Hand this connection to its own thread and immediately listen
+            // on a fresh pipe instance: a client that connects and never sends
+            // (or never reads its reply) can no longer stall STATUS/STOP for
+            // every other client or block service shutdown.
+            let pipe = PipeHandle(next_pipe);
+            std::thread::spawn(move || {
+                serve_one_client(pipe);
+            });
+            if stop_requested() {
+                break;
+            }
+            next_pipe = make_pipe();
+            if next_pipe == INVALID_HANDLE_VALUE {
+                eprintln!("CreateNamedPipeW failed ({}) in accept loop", unsafe { GetLastError() });
+                pipe_ok = false;
+                break;
+            }
+        }
+        pipe_ok
+    }
+
+    fn serve_one_client(_guard: PipeHandle) {
+        let pipe = _guard.0;
+        if stop_requested() {
+            let _ = write_reply(pipe, "ERR\tservice is stopping");
+            return;
+        }
+        if let Some(request) = read_line(pipe) {
+            let (reply, started_pid) = handle_request(&request);
+            if !write_reply(pipe, &reply) {
+                if let Some(pid) = started_pid {
+                    // The client never learned that its START succeeded. Only
+                    // stop the child if it is STILL the one this request
+                    // started — never kill a newer kernel started meanwhile.
+                    let still_ours = STATE
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .and_then(|s| s.child.as_ref())
+                        .map(|c| c.pid == pid)
+                        .unwrap_or(false);
+                    if still_ours {
+                        let _op = OP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+                        // Re-check under OP_LOCK before terminating.
+                        let still_ours_now = STATE
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .and_then(|s| s.child.as_ref())
+                            .map(|c| c.pid == pid)
+                            .unwrap_or(false);
+                        if still_ours_now && !stop_child() {
+                            eprintln!("the kernel that was just started could not be stopped");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `(reply, Some(pid) when THIS request started a kernel)`.
     ///
     /// `STATUS` reports the **live** process state (not the cached PID) and
     /// echoes the token of the last accepted `START`, so a client whose reply
     /// was lost can tell its own kernel from one left by an earlier start.
-    fn handle_request(request: &str) -> (String, bool) {
+    fn handle_request(request: &str) -> (String, Option<u32>) {
         let mut parts = request.split('\t');
         match parts.next().unwrap_or("").trim() {
             "STATUS" => {
@@ -1135,25 +1330,30 @@ mod platform {
                     }
                     None => "OK\tSTOPPED".to_string(),
                 };
-                (reply, false)
+                (reply, None)
             }
             "STOP" => {
+                let _op = OP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
                 if stop_child() {
-                    ("OK\tSTOPPED".to_string(), false)
+                    ("OK\tSTOPPED".to_string(), None)
                 } else {
                     (
                         "ERR\tkernel did not exit; it is still running".to_string(),
-                        false,
+                        None,
                     )
                 }
             }
             "START" => {
+                let _op = OP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+                if stop_requested() {
+                    return ("ERR\tservice is stopping".to_string(), None);
+                }
                 let config_path = parts.next().unwrap_or("").trim();
                 let data_root = parts.next().unwrap_or("").trim();
                 if config_path.is_empty() || data_root.is_empty() {
                     return (
                         "ERR\tSTART requires <config_path> and <data_root>".to_string(),
-                        false,
+                        None,
                     );
                 }
                 // Optional 3rd field: the client's token for this start. Kept
@@ -1167,11 +1367,11 @@ mod platform {
                     .take(64)
                     .collect();
                 match start_child(config_path, data_root, &token) {
-                    Ok(pid) => (format!("OK\tRUNNING\t{pid}\t{token}"), true),
-                    Err(msg) => (format!("ERR\t{msg}"), false),
+                    Ok(pid) => (format!("OK\tRUNNING\t{pid}\t{token}"), Some(pid)),
+                    Err(msg) => (format!("ERR\t{msg}"), None),
                 }
             }
-            _ => ("ERR\tunknown request".to_string(), false),
+            _ => ("ERR\tunknown request".to_string(), None),
         }
     }
 
@@ -1199,6 +1399,7 @@ mod platform {
             .ok()?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.is_dir())
+            .filter(|p| !p.join(KERNEL_QUARANTINE_MARKER).exists())
             .filter_map(|p| Some((p.file_name()?.to_string_lossy().into_owned(), p)))
             .collect();
         dirs.sort_by(|a, b| version_cmp(&a.0, &b.0));
@@ -1240,6 +1441,11 @@ mod platform {
     }
 
     fn start_child(config_path: &str, data_root: &str, token: &str) -> Result<u32, String> {
+        // Caller holds OP_LOCK. Refuse if the service is already stopping so
+        // a late START cannot spawn a kernel after shutdown's cleanup ran.
+        if stop_requested() {
+            return Err("service is stopping".to_string());
+        }
         // The previous kernel must be **gone** — not merely asked to go — before
         // another one is spawned: it still holds the TUN adapter, the routes and
         // the ports until it has exited.
@@ -1292,6 +1498,16 @@ mod platform {
             };
             match guard.as_mut() {
                 Some(s) => {
+                    if s.stop {
+                        // Stop was requested while CreateProcessW was running:
+                        // terminate the just-spawned child before returning.
+                        unsafe {
+                            TerminateProcess(pi.h_process, 1);
+                            WaitForSingleObject(pi.h_process, CHILD_EXIT_TIMEOUT_MS);
+                            CloseHandle(pi.h_process);
+                        }
+                        return Err("service is stopping; aborted kernel start".to_string());
+                    }
                     s.child = Some(child);
                     s.last_start_token = token.to_string();
                 }

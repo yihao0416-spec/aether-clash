@@ -21,9 +21,7 @@
   const TEST_URL = 'https://www.gstatic.com/generate_204';
 
   let proxies = $derived(store.proxyCatalog);
-  let kernelUp = $derived(
-    store.status?.kernel_state === 'running' || store.status?.kernel_state === 'verifying',
-  );
+  let kernelUp = $derived(store.kernelIsRunning());
 
   let delays = $derived(store.proxyDelays);
   let testingNodes = $state<Record<string, boolean>>({});
@@ -144,12 +142,13 @@
 
   async function testOne(name: string): Promise<void> {
     if (testingNodes[name]) return;
+    const session = store.sessionId;
     setNodeTesting(name, true);
     try {
       const ms = await api.proxyDelay(name, TEST_URL, DELAY_TIMEOUT_MS);
-      store.setProxyDelay(name, ms);
+      if (session === store.sessionId && store.kernelIsRunning()) store.setProxyDelay(name, ms);
     } catch {
-      store.setProxyDelay(name, -1);
+      if (session === store.sessionId && store.kernelIsRunning()) store.setProxyDelay(name, -1);
     } finally {
       setNodeTesting(name, false);
     }

@@ -70,9 +70,7 @@
 
   let isWindows = $derived((store.info?.platform ?? 'unknown') === 'windows');
   let prefs = $derived(store.prefs);
-  let kernelRunning = $derived(
-    store.status?.kernel_state === 'running' || store.status?.kernel_state === 'verifying',
-  );
+  let kernelRunning = $derived(store.kernelIsRunning());
 
   async function loadAutostart(): Promise<void> {
     try {
@@ -967,7 +965,7 @@
                   class="primary sm"
                   disabled={!appUpd.canAutoUpdate}
                   onclick={() => {
-                    store.updateModalOpen = true;
+                    store.openAppUpdateModal();
                     void store.startAppUpdateDownload();
                   }}
                 >
@@ -979,7 +977,7 @@
                   class="primary sm"
                   disabled={!appUpd.canAutoUpdate}
                   onclick={() => {
-                    store.updateModalOpen = true;
+                    store.openAppUpdateModal();
                     void store.applyAppUpdate();
                   }}
                 >

@@ -22,6 +22,7 @@ const {
   quotaBarWidth,
   formatQuotaPercent,
   smoothTraffic,
+  slugifyId,
 } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 );
@@ -34,6 +35,23 @@ test('formatCompactRate keeps the floating ball read-out short and bounded', () 
   assert.equal(formatCompactRate(1), '1B');
   assert.equal(formatCompactRate(512), '512B');
   assert.equal(formatCompactRate(1023), '1023B');
+});
+
+test('slugifyId never collides for Chinese names at the same millisecond and respects existing ids', () => {
+  const now = 1_750_000_000_000;
+  const a = slugifyId('我的机场', [], () => 0.1, now);
+  const b = slugifyId('另一个中文名', [a], () => 0.1, now);
+  assert.notEqual(a, b, 'same-ms constant random must still produce distinct id when first is taken');
+  const ids = new Set([a]);
+  const c = slugifyId('第三个', ids, () => 0.1, now);
+  assert.ok(!ids.has(c));
+  for (const id of [a, b, c, slugifyId('Airport 01!!', undefined, Math.random, now), slugifyId('!!!')]) {
+    assert.match(id, /^[A-Za-z0-9_-]{1,64}$/);
+  }
+  // Two random draws with real Math.random at identical Date.now() are distinct.
+  const r1 = slugifyId('p', [], undefined, now);
+  const r2 = slugifyId('p', [], undefined, now);
+  assert.notEqual(r1, r2);
 });
 
 test('formatCompactRate uses K / M / G with at most one decimal above 10', () => {

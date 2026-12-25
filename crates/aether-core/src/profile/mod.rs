@@ -9,15 +9,18 @@ pub mod staging;
 pub mod store;
 pub mod vpn_scan;
 
-pub use fetch::{fetch_subscription, FetchOutcome, HttpGetResponse, HttpGetter, DEFAULT_USER_AGENT};
+pub use fetch::{
+    fetch_subscription, validate_subscription_url, FetchOutcome, HttpGetResponse, HttpGetter,
+    DEFAULT_USER_AGENT,
+};
 pub use local_import::{
     read_local_config, read_local_source_link, source_path_key, write_local_source_link,
     LocalSourceLink, LOCAL_SOURCE_FILE, MAX_LOCAL_CONFIG_BYTES,
 };
 pub use manager::{now_epoch_secs, ProfileManager, ProfileMeta, ProfilesFile, SubscriptionUserinfo};
 pub use render::{
-    apply_runtime, deep_merge, detect_kind, local_file_paths, render, RenderInput, Rendered,
-    RuntimeSettings, SourceKind,
+    apply_runtime, deep_merge, detect_kind, local_file_paths, render, validate_override, RenderInput,
+    Rendered, RuntimeSettings, SourceKind,
 };
 pub use staging::{
     build_plan, derive_staging_config, diff_paths, is_whitelisted, StagingPlan, StagingPorts,

@@ -9,6 +9,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,8 @@ use crate::profile::store::atomic_write;
 
 pub const PROFILES_FILE: &str = "profiles.json";
 pub const OVERRIDE_FILE: &str = "override.yaml";
+
+static REMOVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Current unix time in seconds (0 if the clock is before the epoch).
 pub fn now_epoch_secs() -> u64 {
@@ -213,6 +216,10 @@ impl ProfileMeta {
 
 pub fn clean_profile_name(name: &str) -> Option<String> {
     let name = name.trim().trim_matches('"');
+    // Cut query/fragment suffixes before stripping directories: handles both
+    // '.../sub?token=secret' and 'https://host?token=secret' (no '/' before '?'),
+    // which must never expose the query token in a display name.
+    let name = name.split(['?', '#']).next().unwrap_or(name);
     let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let name = [".yaml", ".yml"].iter().find_map(|suffix| {
         name.to_ascii_lowercase().ends_with(suffix).then(|| &name[..name.len() - suffix.len()])
@@ -328,11 +335,17 @@ impl ProfileManager {
     }
 
     /// Add or replace a profile's metadata (atomic `profiles.json` write).
+    /// Setting `meta.active = true` clears the flag on all other profiles.
     pub fn upsert(&self, meta: ProfileMeta) -> CoreResult<()> {
         Self::validate_id(&meta.id)?;
         let _guard = self.lock();
         let mut doc = self.load()?;
         fs::create_dir_all(self.profile_dir(&meta.id))?;
+        if meta.active {
+            for p in &mut doc.profiles {
+                p.active = false;
+            }
+        }
         match doc.profiles.iter_mut().find(|p| p.id == meta.id) {
             Some(existing) => *existing = meta,
             None => doc.profiles.push(meta),
@@ -341,16 +354,53 @@ impl ProfileManager {
     }
 
     /// Remove a profile and its directory (`versions/`, `state.json`, override).
-    /// The directory is removed recursively; a missing directory is fine.
+    ///
+    /// The profile directory is first renamed to a sibling staging name outside
+    /// `profiles/`, then `profiles.json` is atomically updated. If saving the
+    /// metadata fails, the rename is rolled back so the profile remains intact
+    /// and retryable. A directory still held open by another process therefore
+    /// fails the rename *before* `profiles.json` claims the profile is gone.
     pub fn remove(&self, id: &str) -> CoreResult<()> {
         Self::validate_id(id)?;
         let _guard = self.lock();
         let mut doc = self.load()?;
-        doc.profiles.retain(|p| p.id != id);
-        self.save(&doc)?;
+        let listed = doc.profiles.iter().any(|p| p.id == id);
         let dir = self.profile_dir(id);
+        if !listed && !dir.exists() {
+            return Ok(());
+        }
+        let mut staged_dir: Option<PathBuf> = None;
         if dir.exists() {
-            fs::remove_dir_all(&dir)?;
+            let parent = self.root.parent().unwrap_or(&self.root);
+            let n = REMOVE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let staging = parent.join(format!(
+                ".profile-removing-{}-{}-{}",
+                std::process::id(),
+                n,
+                id
+            ));
+            fs::rename(&dir, &staging)?;
+            staged_dir = Some(staging);
+        }
+        doc.profiles.retain(|p| p.id != id);
+        if let Err(err) = self.save(&doc) {
+            if let Some(staging) = &staged_dir {
+                if let Err(restore_err) = fs::rename(staging, &dir) {
+                    return Err(CoreError::Io(std::io::Error::new(
+                        ErrorKind::Other,
+                        format!("{err}; restoring profile directory failed: {restore_err}"),
+                    )));
+                }
+            }
+            return Err(err);
+        }
+        if let Some(staging) = staged_dir {
+            if let Err(e) = fs::remove_dir_all(&staging) {
+                eprintln!(
+                    "profile remove warning: metadata removed but {} could not be deleted: {e}",
+                    staging.display()
+                );
+            }
         }
         Ok(())
     }
@@ -369,15 +419,34 @@ impl ProfileManager {
     /// Mark `id` as the single active profile (clears the flag on others).
     pub fn set_active(&self, id: &str) -> CoreResult<()> {
         Self::validate_id(id)?;
+        self.set_active_id(Some(id))
+    }
+
+    /// Clear `active` on every profile (used when a switch with no previously
+    /// active profile fails, or when the active profile is removed).
+    pub fn clear_active(&self) -> CoreResult<()> {
+        self.set_active_id(None)
+    }
+
+    fn set_active_id(&self, active_id: Option<&str>) -> CoreResult<()> {
         let _guard = self.lock();
         let mut doc = self.load()?;
-        if !doc.profiles.iter().any(|p| p.id == id) {
-            return Err(CoreError::InvalidInput(format!(
-                "profile {id:?} does not exist"
-            )));
+        if let Some(id) = active_id {
+            if !doc.profiles.iter().any(|p| p.id == id) {
+                return Err(CoreError::InvalidInput(format!(
+                    "profile {id:?} does not exist"
+                )));
+            }
+        }
+        if doc
+            .profiles
+            .iter()
+            .all(|p| p.active == active_id.is_some_and(|id| p.id == id))
+        {
+            return Ok(());
         }
         for p in &mut doc.profiles {
-            p.active = p.id == id;
+            p.active = active_id.is_some_and(|id| p.id == id);
         }
         self.save(&doc)
     }
@@ -494,6 +563,9 @@ mod tests {
         local.update_suggested_name(Some("🐶"));
         assert_eq!(local.name, "🐶");
         assert_eq!(clean_profile_name("C:/file/机场.yaml").as_deref(), Some("机场"));
+        assert_eq!(clean_profile_name("https://host/sub.yaml?token=abc#x").as_deref(), Some("sub"));
+        assert_eq!(clean_profile_name("example.com?token=abc").as_deref(), Some("example.com"));
+        assert_eq!(clean_profile_name("?token=only"), None);
     }
 
     #[test]
@@ -649,5 +721,58 @@ mod tests {
         let mgr = ProfileManager::open(tmp.path()).unwrap();
         fs::write(mgr.file_path(), b"{ not json").unwrap();
         assert!(mgr.load().is_err());
+    }
+
+    #[test]
+    fn clear_active_and_active_upsert_keep_single_active_invariant() {
+        let tmp = TempDir::new("active-invariants");
+        let mgr = ProfileManager::open(tmp.path()).unwrap();
+        mgr.upsert(ProfileMeta::new("p1", "One")).unwrap();
+        mgr.upsert(ProfileMeta::new("p2", "Two")).unwrap();
+        mgr.set_active("p1").unwrap();
+
+        let mut replacement = ProfileMeta::new("p2", "Two updated");
+        replacement.active = true;
+        mgr.upsert(replacement).unwrap();
+        let active: Vec<_> = mgr
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.active)
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(active, vec!["p2".to_string()]);
+
+        mgr.clear_active().unwrap();
+        assert!(mgr.list().unwrap().iter().all(|p| !p.active));
+        mgr.set_active("p1").unwrap();
+        mgr.clear_active().unwrap();
+        assert!(mgr.list().unwrap().iter().all(|p| !p.active));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_restores_profile_directory_when_metadata_save_fails() {
+        let tmp = TempDir::new("remove-rollback");
+        let mgr = ProfileManager::open(tmp.path()).unwrap();
+        mgr.upsert(ProfileMeta::new("p1", "One")).unwrap();
+        fs::write(mgr.profile_dir("p1").join("marker"), b"keep").unwrap();
+
+        let mut perms = fs::metadata(mgr.file_path()).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(mgr.file_path(), perms).unwrap();
+
+        let result = mgr.remove("p1");
+
+        let mut perms = fs::metadata(mgr.file_path()).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(mgr.file_path(), perms).unwrap();
+
+        assert!(result.is_err());
+        assert!(mgr.get("p1").unwrap().is_some());
+        assert_eq!(
+            fs::read(mgr.profile_dir("p1").join("marker")).unwrap(),
+            b"keep"
+        );
     }
 }

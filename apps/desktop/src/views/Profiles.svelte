@@ -1,15 +1,14 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { listen } from '@tauri-apps/api/event';
   import * as api from '../lib/ipc';
   import { partitionProfiles } from '../lib/ipc';
   import { store } from '../lib/store.svelte';
+  import { isProxyEngaged, isProfileServing } from '../lib/profile-lifecycle';
   import {
     formatBytes,
     formatUnixTime,
     formatAgo,
     daysUntil,
-    slugifyId,
     quotaPercent,
     quotaBarWidth,
     formatQuotaPercent,
@@ -50,6 +49,7 @@
 
   // Local VPN scan state
   let vpnReport = $state<VpnScanReport | null>(null);
+  let vpnScanned = $state(false);
   let vpnScanning = $state(false);
   let vpnScanError = $state<string | null>(null);
 
@@ -69,10 +69,17 @@
   let myProfiles = $derived(partitioned.mine);
   let discoveredProfiles = $derived(partitioned.discovered);
   let skippedDuplicates = $derived(partitioned.skippedDuplicates);
+  let showDirectBanner = $derived(
+    store.kernelIsRunning() && store.status?.mode === 'direct' && !isProxyEngaged(store.status),
+  );
+
+  function setDiscoveredOpen(open: boolean): void {
+    discoveredOpen = open;
+    saveDiscoveredOpen(open);
+  }
 
   function toggleDiscovered(): void {
-    discoveredOpen = !discoveredOpen;
-    saveDiscoveredOpen(discoveredOpen);
+    setDiscoveredOpen(!discoveredOpen);
   }
 
   function toggleDetails(id: string): void {
@@ -118,26 +125,9 @@
   }
 
   onMount(() => {
+    // Manual-only local VPN scan: do NOT auto-scan on mount (user clicks 扫描).
+    // Already-imported subscriptions are still refreshed normally.
     void store.refreshProfiles();
-    let unlisten: (() => void) | undefined;
-    let disposed = false;
-    void listen<VpnScanReport>('aether://vpn-sync', (event) => {
-      vpnReport = event.payload;
-      vpnScanError = null;
-      void store.refreshProfiles();
-      const changed = event.payload.imported + event.payload.updated;
-      if (changed > 0) {
-        store.notify('ok', `已自动同步 ${changed} 个 VPN 配置为待应用版本`);
-      }
-    }).then((stop) => {
-      if (disposed) stop();
-      else unlisten = stop;
-    });
-    void scanVpn(true);
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
   });
 
   function afterReport(r: UpdateReport | null, label: string): void {
@@ -165,44 +155,35 @@
   }
 
   async function adopt(id: string, name: string): Promise<void> {
-    if (!!store.busy) return;
-    try {
-      await api.adoptLocalProfile(id);
-      store.notify('ok', `已将「${name}」同步到我的订阅`);
-      await store.refreshProfiles();
-    } catch (e) {
-      store.notify('err', `同步失败：${e instanceof Error ? e.message : String(e)}`);
-    }
+    if (!!store.busy || store.backendSwitching) return;
+    await store.profileActions.adoptById(id, name);
   }
 
   async function importUrl(): Promise<void> {
+    if (submitting || !!store.busy) return;
     const name = urlName.trim();
     const url = urlValue.trim();
+    const userAgent = urlAgent.trim();
     if (!url) {
       store.notify('err', '请输入订阅链接');
       return;
     }
     submitting = true;
     try {
-      const id = slugifyId(name || 'sub');
-      await api.saveProfile(id, name, url, urlAgent.trim() || null);
-      const r = await store.runExclusive('订阅导入', () => api.refreshProfile(id));
-      if (!r) return;
-      afterReport(r, '订阅导入');
-      if (r.outcome.ok) {
+      const ok = await store.profileActions.importUrlProfile({ name, url, userAgent });
+      if (ok) {
         urlName = '';
         urlValue = '';
         urlAgent = '';
         activeModal = null;
       }
-    } catch (e) {
-      store.notify('err', `订阅导入失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       submitting = false;
     }
   }
 
   async function importPaste(): Promise<void> {
+    if (submitting || !!store.busy) return;
     const content = pasteContent.trim();
     if (!content) {
       store.notify('err', '请粘贴订阅内容（Clash YAML / Base64 / 节点链接）');
@@ -210,19 +191,12 @@
     }
     submitting = true;
     try {
-      const id = slugifyId(pasteName.trim() || 'paste');
-      const r = await store.runExclusive('粘贴导入', () =>
-        api.importPasted(id, pasteName.trim() || id, content),
-      );
-      if (!r) return;
-      afterReport(r, '粘贴导入');
-      if (r.outcome.ok) {
+      const ok = await store.profileActions.importPastedProfile({ name: pasteName.trim(), content });
+      if (ok) {
         pasteName = '';
         pasteContent = '';
         activeModal = null;
       }
-    } catch (e) {
-      store.notify('err', `粘贴导入失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       submitting = false;
     }
@@ -233,13 +207,14 @@
       store.notify('err', `${label}失败：${r.error}`);
       return false;
     }
-    if (!r.changed) {
-      store.notify(
-        'info',
-        r.pending ? `配置未变化，待应用版本 ${r.version ?? '—'} 仍保留` : '配置内容未变化',
-      );
+    if (!r.changed && !r.pending) {
+      store.notify('info', '配置内容未变化，当前版本已是最新');
+    } else if (r.pending) {
+      store.notify('ok', `${label}成功：已生成待应用版本 ${r.version ?? '—'}`, {
+        detail: '点击卡片或右侧 ▶ 按钮即可应用该版本',
+      });
     } else {
-      store.notify('ok', `${label}成功：已生成待应用版本 ${r.version ?? '—'}`);
+      store.notify('ok', `${label}成功`, { detail: `版本 ${r.version ?? '—'}` });
     }
     void store.refreshProfiles();
     void store.refreshStatus();
@@ -247,7 +222,7 @@
   }
 
   async function syncLocal(id: string): Promise<void> {
-    if (!!store.busy) return;
+    if (!!store.busy || busyCardId) return;
     busyCardId = id;
     const minSpin = new Promise((resolve) => setTimeout(resolve, 580));
     try {
@@ -256,30 +231,44 @@
     } catch (e) {
       store.notify('err', `VPN 配置同步失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
+      await store.refreshProfiles();
       if (busyCardId === id) busyCardId = null;
     }
   }
 
-  async function scanVpn(initial = false): Promise<void> {
-    if (vpnScanning) return;
+  async function scanVpn(): Promise<void> {
+    if (vpnScanning || !!store.busy) return;
     addMenuOpen = false;
     vpnScanning = true;
     vpnScanError = null;
     try {
       const r = await api.scanVpnProfiles();
       vpnReport = r;
+      vpnScanned = true;
       await store.refreshProfiles();
+      setDiscoveredOpen(true);
       const changed = r.imported + r.updated;
       if (changed > 0) {
-        store.notify('ok', `已自动同步 ${changed} 个 VPN 配置为待应用版本`);
-      } else if (!initial && r.failed > 0) {
-        store.notify('err', `扫描完成，但 ${r.failed} 个配置导入失败`);
-      } else if (!initial) {
-        store.notify('info', `扫描完成：发现 ${r.found} 个配置，无新增或变化`);
+        store.notify('ok', `扫描完成：新发现 ${r.imported} 个、更新 ${r.updated} 个本机配置`, {
+          detail: '在下方点击「同步」加入我的订阅（不启动内核），或点击「启用」立即应用',
+          durationMs: 6000,
+        });
+      } else if (r.failed > 0) {
+        store.notify('err', `扫描完成，${r.failed} 个配置导入失败`, {
+          detail: firstScanError(r) ?? '可展开下方区域查看错误详情',
+          durationMs: 6500,
+        });
+      } else if (r.found === 0) {
+        store.notify('info', '未检测到本机 Clash 兼容的 VPN 配置', {
+          detail: '可通过右上角「+」从订阅链接或粘贴 YAML 导入。',
+        });
+      } else {
+        store.notify('info', '扫描完成：无新增或变化的配置');
       }
     } catch (e) {
+      vpnScanned = true;
       vpnScanError = e instanceof Error ? e.message : String(e);
-      if (!initial) store.notify('err', `VPN 自动扫描失败：${vpnScanError}`);
+      store.notify('err', `VPN 配置扫描失败：${vpnScanError}`);
     } finally {
       vpnScanning = false;
     }
@@ -290,19 +279,16 @@
   }
 
   async function activate(id: string): Promise<void> {
-    const r = await store.runExclusive('切换订阅', () => api.switchProfile(id));
-    if (r) afterReport(r, '切换订阅');
+    if (!!store.busy || store.backendSwitching) return;
+    await store.profileActions.switchProfileById(id);
   }
 
   async function refresh(id: string): Promise<void> {
+    if (busyCardId || !!store.busy) return;
     busyCardId = id;
     const minSpin = new Promise((resolve) => setTimeout(resolve, 580));
     try {
-      const [r] = await Promise.all([
-        store.runExclusive('刷新订阅', () => api.refreshProfile(id)),
-        minSpin,
-      ]);
-      if (r) afterReport(r, '刷新订阅');
+      await Promise.all([store.profileActions.refreshProfileContent(id), minSpin]);
     } finally {
       if (busyCardId === id) busyCardId = null;
     }
@@ -382,6 +368,7 @@
         if (failCount === 0 && okCount > 0) {
           store.notify('ok', okCount === 1 ? '订阅更新成功' : `已更新 ${okCount} 个订阅`, {
             badges: activeBadges,
+            detail: '当前订阅已重新应用；未启用的订阅已更新待应用版本',
           });
         } else if (failCount > 0 && okCount > 0) {
           store.notify('info', `已更新 ${okCount} 个订阅，${failCount} 个失败`, {
@@ -466,7 +453,7 @@
 
   async function saveOverride(): Promise<void> {
     const id = overrideFor;
-    if (!id || overrideLoading) return;
+    if (!id || overrideLoading || !!store.busy) return;
     const r = await store.runExclusive('保存覆写', () =>
       api.saveOverride(id, overrideText.trim() ? overrideText : null),
     );
@@ -480,8 +467,8 @@
   }
 
   async function reapply(id: string): Promise<void> {
-    const r = await store.runExclusive('重新应用', () => api.reapplyProfile(id));
-    if (r) afterReport(r, '重新应用');
+    if (!!store.busy || store.backendSwitching) return;
+    await store.profileActions.reapplyById(id);
   }
 
   function quota(ui: { upload?: number | null; download?: number | null; total?: number | null; expire?: number | null } | null) {
@@ -549,7 +536,7 @@
               <span>粘贴 YAML / Base64</span>
             </button>
             <div class="menu-sep" role="separator"></div>
-            <button type="button" role="menuitem" class="menu-item" disabled={vpnScanning} onclick={() => void scanVpn()}>
+            <button type="button" role="menuitem" class="menu-item" disabled={vpnScanning || !!store.busy} onclick={() => void scanVpn()}>
               <Icon name="refresh" size={15} class={vpnScanning ? 'spin' : ''} />
               <span>{vpnScanning ? '正在扫描…' : '扫描本机 VPN 配置'}</span>
             </button>
@@ -559,14 +546,42 @@
     </div>
   </header>
 
+  {#if showDirectBanner}
+    <section class="panel proxy-direct-banner row wrap">
+      <Icon name="alert" size={16} />
+      <div class="banner-text">
+        <strong>内核运行中，但尚未开启代理</strong>
+        <span class="muted small">当前为直连模式，应用流量不经过代理。开启「系统代理」或「虚拟网卡」后才会走代理。</span>
+      </div>
+      <span class="spacer"></span>
+      <button
+        type="button"
+        class="primary sm"
+        disabled={!!store.busy || store.backendSwitching}
+        onclick={() => void store.setMode('system_proxy')}
+      >
+        开启系统代理
+      </button>
+      <button type="button" class="ghost sm" onclick={() => store.go('dashboard')}>前往仪表盘</button>
+    </section>
+  {/if}
+
   {#if !myProfiles.length}
     <section class="panel empty-state">
       <span class="empty-icon"><Icon name="layers" size={22} /></span>
-      <strong>还没有已同步的订阅</strong>
-      <p class="muted small">点击右上角「+」通过链接或粘贴导入，或展开下方「本机 VPN 自动发现」。</p>
-      <button type="button" class="primary sm" onclick={openUrlModal}>
-        <Icon name="link" size={13} />从链接导入
-      </button>
+      <strong>还没有已导入的订阅</strong>
+      <p class="muted small">从订阅链接导入或粘贴配置内容；也可以手动扫描本机已安装的其他 Clash 兼容 VPN 配置。</p>
+      <div class="row wrap empty-actions">
+        <button type="button" class="primary sm" onclick={openUrlModal}>
+          <Icon name="link" size={13} />从链接导入
+        </button>
+        <button type="button" class="ghost sm" onclick={openPasteModal}>
+          <Icon name="clipboard" size={13} />粘贴导入
+        </button>
+        <button type="button" class="ghost sm" onclick={() => void scanVpn()} disabled={vpnScanning || !!store.busy}>
+          <Icon name="refresh" size={13} class={vpnScanning ? 'spin' : ''} />{vpnScanning ? '扫描中…' : '扫描本机 VPN'}
+        </button>
+      </div>
     </section>
   {:else}
     <div class="profiles">
@@ -575,13 +590,16 @@
         {@const link = p.local_source}
         {@const isExpanded = !!detailsOpen[p.meta.id]}
         {@const expDate = expireDate(p.meta.userinfo?.expire)}
-        <article class="profile" class:active={p.meta.active} class:clickable={!p.meta.active}>
+        {@const isServing = isProfileServing(p, store.status)}
+        {@const hasVersion = !!p.last_good || !!link?.pending_version}
+        {@const cardDisabled = isServing || !!store.busy || store.backendSwitching || !!busyCardId}
+        <article class="profile" class:active={p.meta.active} class:clickable={!isServing && !cardDisabled}>
           <button
             type="button"
             class="card-hit"
-            disabled={p.meta.active || !!store.busy}
-            title={p.meta.active ? '当前使用中' : `点击切换到「${p.meta.name}」`}
-            aria-label={p.meta.active ? `${p.meta.name} 当前使用中` : `切换到订阅 ${p.meta.name}`}
+            disabled={cardDisabled}
+            title={isServing ? (isProxyEngaged(store.status) ? '当前代理使用中' : '当前配置运行中（直连未开代理）') : p.meta.active ? '当前配置未运行，点击启用' : `点击切换到「${p.meta.name}」`}
+            aria-label={isServing ? `${p.meta.name} 当前使用中` : `启用订阅 ${p.meta.name}`}
             onclick={() => activate(p.meta.id)}
           ></button>
           <div class="p-head">
@@ -600,15 +618,17 @@
               <span class="badge soft-warn tiny" title={`新版本 ${link.pending_version} 待应用`}>有更新</span>
             {:else if link?.pending_version}
               <span class="badge tiny" title={`版本 ${link.pending_version} 待启用`}>待启用</span>
-            {:else if !p.last_good}
-              <span class="badge tiny">未应用</span>
+            {:else if !hasVersion}
+              <span class="badge soft-bad tiny" title="尚未生成可用配置版本，请刷新订阅或同步本地文件">无可用配置</span>
             {/if}
             <span class="spacer"></span>
             <span class="faint ago num" title={formatUnixTime(p.meta.updated_at)}>{formatAgo(p.meta.updated_at)}</span>
-            {#if p.meta.active}
-              <span class="active-check" aria-hidden="true">
+            {#if isServing}
+              <span class="active-check" title={isProxyEngaged(store.status) ? '代理运行中' : '内核运行中（当前直连）'} aria-hidden="true">
                 <Icon name="check" size={12} stroke={2.4} />
               </span>
+            {:else if p.meta.active}
+              <span class="badge tiny" title="当前选中的配置，内核尚未运行">当前配置</span>
             {/if}
           </div>
 
@@ -644,21 +664,21 @@
                 <button
                   type="button"
                   class="icon-act"
-                  title="同步本地配置"
+                  title="从本地文件同步新配置（生成待应用版本）"
                   aria-label={`同步 ${p.meta.name}`}
                   onclick={() => syncLocal(p.meta.id)}
-                  disabled={!!store.busy}
+                  disabled={!!store.busy || !!busyCardId}
                 >
                   <Icon name="refresh" size={13} class={busyCardId === p.meta.id ? 'spin' : ''} />
                 </button>
-              {:else}
+              {:else if p.meta.url}
                 <button
                   type="button"
                   class="icon-act"
-                  title="刷新订阅"
+                  title={p.meta.active ? '刷新订阅并重新应用' : '刷新订阅（会切换并启用该订阅）'}
                   aria-label={`刷新 ${p.meta.name}`}
                   onclick={() => refresh(p.meta.id)}
-                  disabled={!!store.busy}
+                  disabled={!!store.busy || !!busyCardId}
                 >
                   <Icon name="refresh" size={13} class={busyCardId === p.meta.id ? 'spin' : ''} />
                 </button>
@@ -667,10 +687,10 @@
                 type="button"
                 class="icon-act"
                 class:highlight={!!link?.pending_version}
-                title={link?.pending_version ? '应用更新' : '重新应用'}
+                title={!hasVersion ? '无可用配置版本' : link?.pending_version ? '应用待启用版本' : '应用此配置'}
                 aria-label={link?.pending_version ? `应用更新 ${p.meta.name}` : `重新应用 ${p.meta.name}`}
                 onclick={() => reapply(p.meta.id)}
-                disabled={!!store.busy}
+                disabled={!hasVersion || !!store.busy || store.backendSwitching}
               >
                 <Icon name="play" size={12} />
               </button>
@@ -749,22 +769,22 @@
         onclick={toggleDiscovered}
       >
         <span class="chev" class:open={discoveredOpen}><Icon name="chevron" size={13} /></span>
-        <h2>本机 VPN 自动发现</h2>
+        <h2>本机 VPN 发现</h2>
       </button>
       <span class="badge num {discoveredProfiles.length ? 'soft-warn' : ''}">{discoveredProfiles.length}</span>
       {#if vpnReport?.detected_clients.length}
         <span class="badge soft-ok"><Icon name="check" size={11} />已识别 {vpnReport.detected_clients.join('、')}</span>
       {/if}
       <span class="spacer"></span>
-      <button type="button" class="sm ghost" onclick={() => scanVpn()} disabled={vpnScanning}>
-        <Icon name="refresh" size={13} class={vpnScanning ? 'spin' : ''} />{vpnScanning ? '扫描中…' : '重新扫描'}
+      <button type="button" class="sm ghost" onclick={() => scanVpn()} disabled={vpnScanning || !!store.busy}>
+        <Icon name="refresh" size={13} class={vpnScanning ? 'spin' : ''} />{vpnScanning ? '扫描中…' : vpnReport ? '重新扫描' : '扫描'}
       </button>
     </div>
 
     {#if discoveredOpen}
       <div class="discovered-meta">
         <p class="hint" style="margin:0">
-          自动检测本机其他 Clash 兼容 VPN（每分钟检查变化）。点击「同步」后才会加入上方列表，不会影响当前代理。
+          点击上方「扫描」手动检测本机其他 Clash 兼容 VPN 的配置，不会自动扫描。「同步」仅加入上方「我的订阅」（不启动内核），「启用」会立即应用并启动内核；已导入的配置会一直保留在上方列表。
         </p>
         {#if vpnReport?.imported}<span class="badge soft-ok tiny">新发现 {vpnReport.imported}</span>{/if}
         {#if vpnReport?.updated}<span class="badge soft-ok tiny">已更新 {vpnReport.updated}</span>{/if}
@@ -773,7 +793,7 @@
 
       {#if skippedDuplicates.length}
         <p class="faint small dup-note">
-          已自动排除 {skippedDuplicates.length} 个与「我的订阅」重复的配置（{skippedDuplicates.map((d) => d.meta.name).join('、')}）。
+          已忽略 {skippedDuplicates.length} 个与「我的订阅」重复的配置（{skippedDuplicates.map((d) => d.meta.name).join('、')}）。
         </p>
       {/if}
 
@@ -785,7 +805,11 @@
 
       {#if !discoveredProfiles.length}
         <p class="faint small no-discovered">
-          {vpnScanning ? '正在扫描已安装 VPN 的配置目录…' : '当前没有待同步的本机 VPN 配置。'}
+          {vpnScanning
+            ? '正在扫描已安装 VPN 的配置目录…'
+            : vpnScanned
+              ? '本次扫描没有待同步的新配置（已导入的订阅保留在上方）。'
+              : '尚未扫描本机 VPN 配置，点击上方「扫描」开始检测。'}
         </p>
       {:else}
         <div class="profiles">
@@ -820,10 +844,10 @@
               {/if}
 
               <div class="p-foot">
-                <button type="button" class="btn-activate xs" onclick={() => adopt(p.meta.id, p.meta.name)} disabled={!!store.busy}>
+                <button type="button" class="btn-activate xs" onclick={() => adopt(p.meta.id, p.meta.name)} disabled={!!store.busy || store.backendSwitching} title="加入「我的订阅」，不启动内核">
                   <Icon name="download" size={12} />同步
                 </button>
-                <button type="button" class="btn-soft xs" onclick={() => activate(p.meta.id)} disabled={!!store.busy}>
+                <button type="button" class="btn-soft xs" onclick={() => activate(p.meta.id)} disabled={!!store.busy || store.backendSwitching} title="立即应用并启动内核">
                   <Icon name="play" size={11} />启用
                 </button>
                 <span class="spacer"></span>
@@ -928,8 +952,8 @@
 
         <div class="modal-foot">
           <button type="button" class="pill-cancel" disabled={submitting} onclick={closeModal}>取消</button>
-          <button type="submit" class="pill-submit" disabled={submitting || !urlValue.trim()}>
-            {submitting ? '导入中…' : '导入并生效'}
+          <button type="submit" class="pill-submit" disabled={submitting || !!store.busy || !urlValue.trim()}>
+            {submitting ? '导入中…' : '导入并应用'}
           </button>
         </div>
       </form>
@@ -948,8 +972,8 @@
 
         <div class="modal-foot">
           <button type="button" class="pill-cancel" disabled={submitting} onclick={closeModal}>取消</button>
-          <button type="submit" class="pill-submit" disabled={submitting || !pasteContent.trim()}>
-            {submitting ? '导入中…' : '导入并生效'}
+          <button type="submit" class="pill-submit" disabled={submitting || !!store.busy || !pasteContent.trim()}>
+            {submitting ? '导入中…' : '导入并应用'}
           </button>
         </div>
       </form>
@@ -1059,6 +1083,30 @@
 
   .empty-state p {
     margin: 0 0 4px;
+    max-width: 520px;
+  }
+
+  .empty-actions {
+    justify-content: center;
+  }
+
+  .proxy-direct-banner {
+    padding: 12px 16px;
+    gap: 10px;
+    border-color: color-mix(in srgb, var(--warn) 40%, var(--line));
+    background: color-mix(in srgb, var(--warn-soft) 45%, var(--card));
+  }
+
+  .proxy-direct-banner > :global(.icon) {
+    color: var(--warn);
+    flex: none;
+  }
+
+  .proxy-direct-banner .banner-text {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 200px;
   }
 
   .empty-icon {

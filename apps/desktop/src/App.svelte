@@ -3,7 +3,8 @@
   import { fade, fly, scale } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import { listen } from '@tauri-apps/api/event';
-  import { store, kernelStateLabel, ruleModeLabel, type Tab } from './lib/store.svelte';
+  import { store, ruleModeLabel, type Tab } from './lib/store.svelte';
+  import { isKernelTransitioning, isProxyEngaged, kernelStatusText } from './lib/profile-lifecycle';
   import {
     theme,
     THEME_PRESETS,
@@ -104,11 +105,11 @@
       // confirmation is never buried under a slide-over (the z-index scale
       // also keeps the dialog above every drawer).
       store.closeDrawer();
-      closeRemember = false;
-      closeBusy = false;
-      closeAsk = true;
+      if (!closeBusy) {
+        closeRemember = false;
+        closeAsk = true;
+      }
     });
-    const unlistenVpnSync = listen('aether://vpn-sync', () => void store.refreshProfiles());
     const unlistenMetadata = listen('aether://profiles-updated', () => void store.refreshProfiles());
     const unlistenTraffic = listen<api.TrafficPoint>('aether://traffic', (e) =>
       store.pushLiveTraffic(e.payload),
@@ -121,11 +122,9 @@
     return () => {
       disposed = true;
       store.stopPolling();
-      store.stopAutoUpdateLoop();
-      store.stopAutoKernelUpdateLoop();
+      store.stopAllUpdateTimers();
       store.disposeTheme();
       void unlisten.then((off) => off());
-      void unlistenVpnSync.then((off) => off());
       void unlistenMetadata.then((off) => off());
       void unlistenTraffic.then((off) => off());
       void unlistenState.then((off) => off());
@@ -138,8 +137,11 @@
     closeBusy = true;
     try {
       if (closeRemember) await store.setPrefs({ closeAction: 'tray' });
-      closeAsk = false;
       await api.appCloseToTray();
+      closeAsk = false;
+    } catch (e) {
+      closeAsk = true;
+      store.notify('err', `最小化到托盘失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       closeBusy = false;
     }
@@ -151,8 +153,11 @@
     closeBusy = true;
     try {
       if (closeRemember) await store.setPrefs({ closeAction: 'exit' });
-      closeAsk = false;
       await api.appQuit();
+      closeAsk = false;
+    } catch (e) {
+      closeAsk = true;
+      store.notify('err', `退出应用失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       closeBusy = false;
     }
@@ -170,24 +175,18 @@
   });
 
   let latest = $derived(store.traffic.length ? store.traffic[store.traffic.length - 1] : null);
-  let kernelRunning = $derived(
-    store.status?.kernel_state === 'running' || store.status?.kernel_state === 'verifying',
-  );
+  let kernelRunning = $derived(store.kernelIsRunning());
+  let proxyEngaged = $derived(isProxyEngaged(store.status));
   let stateCls = $derived(
-    store.status?.kernel_state === 'running'
+    proxyEngaged
       ? 'ok'
       : store.status?.kernel_state === 'failed'
         ? 'bad'
-        : store.status?.kernel_state === 'starting' ||
-            store.status?.kernel_state === 'verifying' ||
-            store.status?.kernel_state === 'reloading' ||
-            store.status?.kernel_state === 'rolling_back'
+        : kernelRunning || isKernelTransitioning(store.status)
           ? 'warn'
           : 'idle',
   );
-  let stateText = $derived(
-    store.status ? (kernelStateLabel[store.status.kernel_state] ?? store.status.kernel_state) : '未连接',
-  );
+  let stateText = $derived(kernelStatusText(store.status));
 
   async function togglePin(): Promise<void> {
     pinned = !pinned;
@@ -237,7 +236,7 @@
         class="tb-ver num"
         title={store.hasAppUpdate() ? `发现新版本 v${store.appUpdate?.latestVersion}（点击查看）` : '点击检查应用更新'}
         onclick={() => {
-          store.updateModalOpen = true;
+          store.openAppUpdateModal();
           if (!store.appUpdate || store.appUpdate.status === 'idle') {
             void store.checkAppUpdates();
           }
@@ -257,7 +256,7 @@
       <span class="dot {stateCls}" class:pulse={stateCls === 'ok'}></span>
       <span class="tb-state">{stateText}</span>
       {#if kernelRunning}
-        <span class="tb-mode">{ruleModeLabel(store.ruleMode)}</span>
+        <span class="tb-mode">{proxyEngaged ? ruleModeLabel(store.ruleMode) : '未开代理'}</span>
         <span class="tb-rates num">
           <span class="up"><Icon name="upload" size={10} />{formatRate(latest?.up ?? 0)}</span>
           <span class="down"><Icon name="download" size={10} />{formatRate(latest?.down ?? 0)}</span>
@@ -265,14 +264,14 @@
       {/if}
     </button>
 
-    {#if store.hasAppUpdate() && store.appUpdate}
+    {#if store.appUpdate && store.hasAppUpdate() && (!store.isAppUpdateSkipped() || store.appUpdate.status === 'downloading' || store.appUpdate.status === 'applying')}
       {@const upd = store.appUpdate}
       <button
         type="button"
         class="tb-update num"
         class:ready={upd.status === 'ready'}
         title="点击查看更新详情"
-        onclick={() => (store.updateModalOpen = true)}
+        onclick={() => store.openAppUpdateModal()}
       >
         {#if upd.status === 'ready'}
           <Icon name="check" size={11} />更新就绪 v{upd.latestVersion}
@@ -289,7 +288,7 @@
         type="button"
         class="tb-update kernel num"
         title="点击查看内核更新详情"
-        onclick={() => (store.kernelUpdateModalOpen = true)}
+        onclick={() => store.openKernelUpdateModal()}
       >
         {#if store.kernelUpdating}
           <Icon name="refresh" size={11} class="spin" />更新内核中…

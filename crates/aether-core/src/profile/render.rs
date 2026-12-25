@@ -24,6 +24,7 @@
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value as Yaml;
+use std::collections::HashSet;
 
 use crate::error::{CoreError, CoreResult};
 
@@ -306,6 +307,213 @@ fn node_list_skeleton(profile_id: &str, version_dir: &str, runtime: &RuntimeSett
     root
 }
 
+fn yaml_key(key: &str) -> Yaml {
+    Yaml::String(key.to_string())
+}
+
+/// Non-empty, de-duplicated inline proxy names in declared order.
+fn inline_proxy_names(map: &serde_yaml::Mapping) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    if let Some(seq) = map.get(&yaml_key("proxies")).and_then(Yaml::as_sequence) {
+        for proxy in seq {
+            if let Some(name) = proxy.get("name").and_then(Yaml::as_str) {
+                if !name.is_empty() && seen.insert(name.to_string()) {
+                    out.push(name.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Provider keys that mihomo can reference through a group's `use` list.
+///
+/// `default` is reserved by mihomo and only `file`/`http`/`inline` vehicles
+/// exist; skipping malformed entries keeps `use` clean.
+fn eligible_provider_names(map: &serde_yaml::Mapping) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(providers) = map
+        .get(&yaml_key("proxy-providers"))
+        .and_then(Yaml::as_mapping)
+    {
+        for (key, value) in providers {
+            let Some(name) = key.as_str() else { continue };
+            if name.is_empty() || name == "default" || value.as_mapping().is_none() {
+                continue;
+            }
+            let vehicle = value
+                .get(&yaml_key("type"))
+                .and_then(Yaml::as_str)
+                .unwrap_or("");
+            if matches!(vehicle, "file" | "http" | "inline") {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Pick a group name that does not clash with inline nodes, provider keys,
+/// built-in outbounds or an already-chosen generated group name.
+fn unique_group_name(base: &str, occupied: &mut HashSet<String>) -> String {
+    if !occupied.contains(base) {
+        occupied.insert(base.to_string());
+        return base.to_string();
+    }
+    for n in 1u32.. {
+        let candidate = format!("{base} {n}");
+        if !occupied.contains(&candidate) {
+            occupied.insert(candidate.clone());
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn build_default_groups(
+    proxy_names: &[String],
+    provider_names: &[String],
+    occupied: &mut HashSet<String>,
+) -> Vec<Yaml> {
+    let s = |v: &str| Yaml::String(v.to_string());
+
+    if proxy_names.is_empty() && provider_names.is_empty() {
+        let select_name = unique_group_name("🚀 节点选择", occupied);
+        let mut select = serde_yaml::Mapping::new();
+        select.insert(yaml_key("name"), s(&select_name));
+        select.insert(yaml_key("type"), s("select"));
+        select.insert(yaml_key("proxies"), Yaml::Sequence(vec![s("DIRECT")]));
+        return vec![Yaml::Mapping(select)];
+    }
+
+    let auto_name = unique_group_name("⚡ 自动选择", occupied);
+    let select_name = unique_group_name("🚀 节点选择", occupied);
+    let use_seq = || Yaml::Sequence(provider_names.iter().map(|n| s(n)).collect());
+
+    // Inline nodes are referenced by name in `proxies`, providers via mihomo's
+    // `use` list. mihomo prepends `proxies` before `use` providers, so both
+    // inline nodes and provider nodes end up in both groups.
+    let mut auto = serde_yaml::Mapping::new();
+    auto.insert(yaml_key("name"), s(&auto_name));
+    auto.insert(yaml_key("type"), s("url-test"));
+    if !proxy_names.is_empty() {
+        auto.insert(
+            yaml_key("proxies"),
+            Yaml::Sequence(proxy_names.iter().map(|n| s(n)).collect()),
+        );
+    }
+    if !provider_names.is_empty() {
+        auto.insert(yaml_key("use"), use_seq());
+    }
+    auto.insert(
+        yaml_key("url"),
+        s("https://www.gstatic.com/generate_204"),
+    );
+    auto.insert(yaml_key("interval"), Yaml::Number(300u64.into()));
+
+    let mut select_members: Vec<Yaml> = Vec::new();
+    select_members.push(s(&auto_name));
+    for name in proxy_names {
+        if name != "DIRECT" {
+            select_members.push(s(name));
+        }
+    }
+    select_members.push(s("DIRECT"));
+
+    let mut select = serde_yaml::Mapping::new();
+    select.insert(yaml_key("name"), s(&select_name));
+    select.insert(yaml_key("type"), s("select"));
+    select.insert(yaml_key("proxies"), Yaml::Sequence(select_members));
+    if !provider_names.is_empty() {
+        select.insert(yaml_key("use"), use_seq());
+    }
+
+    vec![Yaml::Mapping(select), Yaml::Mapping(auto)]
+}
+
+/// Choose a sensible existing group for a default `MATCH` rule when the
+/// subscription omitted rules (or left them empty): prefer `🚀 节点选择`, then
+/// root `select` groups (not referenced by other groups), then any `select`,
+/// then other proxy groups.
+fn default_rule_group(groups: &serde_yaml::Sequence) -> Option<&str> {
+    let mut referenced = HashSet::new();
+    let mut candidates: Vec<(&str, bool)> = Vec::new();
+    for group in groups {
+        let Some(map) = group.as_mapping() else { continue };
+        let Some(name) = map.get(&yaml_key("name")).and_then(Yaml::as_str) else {
+            continue;
+        };
+        if name.is_empty() || name.contains(',') {
+            continue;
+        }
+        let kind = map
+            .get(&yaml_key("type"))
+            .and_then(Yaml::as_str)
+            .unwrap_or("");
+        if let Some(proxies) = map.get(&yaml_key("proxies")).and_then(Yaml::as_sequence) {
+            for member in proxies.iter().filter_map(Yaml::as_str) {
+                referenced.insert(member);
+            }
+        }
+        if matches!(kind, "select" | "url-test" | "fallback" | "load-balance") {
+            candidates.push((name, kind == "select"));
+        }
+    }
+
+    candidates
+        .iter()
+        .find(|(name, is_select)| *is_select && *name == "🚀 节点选择" && !referenced.contains(name))
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|(name, is_select)| *is_select && !referenced.contains(name))
+        })
+        .or_else(|| candidates.iter().find(|(_, is_select)| *is_select))
+        .or_else(|| candidates.first())
+        .map(|(name, _)| *name)
+}
+
+fn needs_default_rules(map: &serde_yaml::Mapping) -> bool {
+    match map.get(&yaml_key("rules")) {
+        None | Some(Yaml::Null) => true,
+        Some(Yaml::Sequence(seq)) => seq.is_empty(),
+        _ => false,
+    }
+}
+
+/// Build default groups from the *final* effective `proxies` and
+/// `proxy-providers` in a Clash YAML document that has no usable groups.
+fn fill_default_clash_groups(map: &mut serde_yaml::Mapping) {
+    let groups_key = yaml_key("proxy-groups");
+    let proxy_names = inline_proxy_names(map);
+    let provider_names = eligible_provider_names(map);
+    let mut occupied: HashSet<String> =
+        ["GLOBAL", "DIRECT", "REJECT", "REJECT-DROP", "COMPATIBLE", "PASS", "PASS-RULE"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    occupied.extend(proxy_names.iter().cloned());
+    occupied.extend(provider_names.iter().cloned());
+    if let Some(providers) = map
+        .get(&yaml_key("proxy-providers"))
+        .and_then(Yaml::as_mapping)
+    {
+        for provider in providers.values() {
+            if let Some(payload) = provider.get("payload").and_then(Yaml::as_sequence) {
+                for node in payload {
+                    if let Some(name) = node.get("name").and_then(Yaml::as_str) {
+                        occupied.insert(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let groups = build_default_groups(&proxy_names, &provider_names, &mut occupied);
+    map.insert(groups_key, Yaml::Sequence(groups));
+}
+
 /// Render `final.yaml` (and the normalised `source.yaml`) for one candidate.
 pub fn render(input: &RenderInput<'_>) -> CoreResult<Rendered> {
     if input.profile_id.is_empty() || input.version_dir.is_empty() {
@@ -350,76 +558,72 @@ pub fn render(input: &RenderInput<'_>) -> CoreResult<Rendered> {
 
     if matches!(kind, SourceKind::ClashYaml | SourceKind::ClashYamlBase64) {
         inject_runtime(map, input.runtime);
-        // A full config that has no `proxy-groups` (some airports ship only a
-        // `proxies:` list) still needs a selectable group: build one from the
-        // real proxy names, with an auto-select group in front of them.
-        if !map.contains_key(&Yaml::String("proxy-groups".into())) {
-            let proxy_names: Vec<String> = map
-                .get(&Yaml::String("proxies".into()))
-                .and_then(|v| v.as_sequence())
-                .map(|seq| {
-                    seq.iter()
-                        .filter_map(|p| {
-                            p.get("name").and_then(|n| n.as_str()).map(|s| s.to_string())
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+    }
 
-            let mut groups: Vec<Yaml> = Vec::new();
-            let mut select_members: Vec<Yaml> = Vec::new();
-            if !proxy_names.is_empty() {
-                // ⚡ 自动选择 (url-test over the real nodes)
-                let mut auto = serde_yaml::Mapping::new();
-                auto.insert(Yaml::String("name".into()), Yaml::String("⚡ 自动选择".into()));
-                auto.insert(Yaml::String("type".into()), Yaml::String("url-test".into()));
-                auto.insert(
-                    Yaml::String("proxies".into()),
-                    Yaml::Sequence(
-                        proxy_names
-                            .iter()
-                            .map(|n| Yaml::String(n.clone()))
-                            .collect(),
-                    ),
-                );
-                auto.insert(
-                    Yaml::String("url".into()),
-                    Yaml::String("https://www.gstatic.com/generate_204".into()),
-                );
-                auto.insert(Yaml::String("interval".into()), Yaml::Number(300u64.into()));
-                groups.push(Yaml::Mapping(auto));
-                select_members.push(Yaml::String("⚡ 自动选择".into()));
-                select_members.extend(proxy_names.iter().map(|n| Yaml::String(n.clone())));
+    let mut override_sets_groups = false;
+    let mut override_sets_rules = false;
+    if let Some(override_text) = input.override_yaml {
+        if let Some(overlay) = parse_override(override_text)? {
+            if let Some(overlay_map) = overlay.as_mapping() {
+                override_sets_groups = overlay_map.contains_key(&yaml_key("proxy-groups"));
+                override_sets_rules = overlay_map.contains_key(&yaml_key("rules"));
             }
-            select_members.push(Yaml::String("DIRECT".into()));
-
-            let mut select = serde_yaml::Mapping::new();
-            select.insert(Yaml::String("name".into()), Yaml::String("🚀 节点选择".into()));
-            select.insert(Yaml::String("type".into()), Yaml::String("select".into()));
-            select.insert(
-                Yaml::String("proxies".into()),
-                Yaml::Sequence(select_members),
-            );
-            groups.insert(0, Yaml::Mapping(select));
-
-            map.insert(
-                Yaml::String("proxy-groups".into()),
-                Yaml::Sequence(groups),
-            );
-            if !map.contains_key(&Yaml::String("rules".into())) {
-                map.insert(
-                    Yaml::String("rules".into()),
-                    Yaml::Sequence(vec![Yaml::String("MATCH,🚀 节点选择".into())]),
-                );
-            }
+            deep_merge(&mut doc, &overlay);
         }
     }
 
-    if let Some(override_text) = input.override_yaml {
-        if !override_text.trim().is_empty() {
-            let overlay: Yaml = serde_yaml::from_str(override_text)
-                .map_err(|e| CoreError::InvalidInput(format!("invalid override.yaml: {e}")))?;
-            deep_merge(&mut doc, &overlay);
+    // Derive all defaults from the *final* document (after `override.yaml`),
+    // respecting explicit groups (including override `proxy-groups: []`) and
+    // explicit `rules` overrides.
+    let map = doc
+        .as_mapping_mut()
+        .expect("document mapping checked before override merge");
+    match kind {
+        SourceKind::ClashYaml | SourceKind::ClashYamlBase64 => {
+            if !override_sets_groups {
+                let groups_missing_or_empty = match map.get(&yaml_key("proxy-groups")) {
+                    None | Some(Yaml::Null) => true,
+                    Some(Yaml::Sequence(seq)) => seq.is_empty(),
+                    _ => false,
+                };
+                if groups_missing_or_empty {
+                    fill_default_clash_groups(map);
+                }
+            }
+
+            if !override_sets_rules && needs_default_rules(map) {
+                let target = map
+                    .get(&yaml_key("proxy-groups"))
+                    .and_then(Yaml::as_sequence)
+                    .and_then(default_rule_group)
+                    .unwrap_or("DIRECT");
+                map.insert(
+                    yaml_key("rules"),
+                    Yaml::Sequence(vec![Yaml::String(format!("MATCH,{target}"))]),
+                );
+            }
+        }
+        SourceKind::NodeList => {
+            // Skeleton rules end with `MATCH,🚀 节点选择`. When override replaces
+            // `proxy-groups` without providing its own `rules`, repoint that last
+            // automatic MATCH at the final effective group and keep the other
+            // conservative DIRECT rules untouched. Without overrides nothing is
+            // touched, so `final.yaml` stays byte-for-byte identical.
+            if !override_sets_rules && override_sets_groups {
+                let target = map
+                    .get(&yaml_key("proxy-groups"))
+                    .and_then(Yaml::as_sequence)
+                    .and_then(default_rule_group)
+                    .unwrap_or("DIRECT")
+                    .to_string();
+                if let Some(Yaml::Sequence(rules)) = map.get_mut(&yaml_key("rules")) {
+                    if let Some(last @ Yaml::String(_)) = rules.last_mut() {
+                        if last.as_str().is_some_and(|s| s.starts_with("MATCH,")) {
+                            *last = Yaml::String(format!("MATCH,{target}"));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -431,6 +635,32 @@ pub fn render(input: &RenderInput<'_>) -> CoreResult<Rendered> {
         kind,
         local_files,
     })
+}
+
+/// Validate an override document without applying it.
+///
+/// Accepts `None`/blank/comment-only documents (treated as no override) and YAML
+/// mappings; rejects sequences, scalars and malformed YAML so an invalid
+/// override can never replace the rendered config root or be persisted first.
+pub fn validate_override(override_text: Option<&str>) -> CoreResult<()> {
+    parse_override(override_text.unwrap_or("")).map(|_| ())
+}
+
+fn parse_override(override_text: &str) -> CoreResult<Option<Yaml>> {
+    if override_text.trim().is_empty() {
+        return Ok(None);
+    }
+    let overlay: Yaml = serde_yaml::from_str(override_text)
+        .map_err(|e| CoreError::InvalidInput(format!("invalid override.yaml: {e}")))?;
+    if overlay.is_null() {
+        return Ok(None);
+    }
+    if !overlay.is_mapping() {
+        return Err(CoreError::InvalidInput(
+            "invalid override.yaml: expected a YAML mapping".to_string(),
+        ));
+    }
+    Ok(Some(overlay))
 }
 
 /// Convenience wrapper used by tests and callers that already hold a rendered
@@ -665,6 +895,34 @@ rules:
     }
 
     #[test]
+    fn null_or_comment_only_override_is_ignored_and_scalar_override_rejected() {
+        let rt = runtime();
+        for override_yaml in ["# just a comment\n", "   ", "---\n", "null\n"] {
+            let out = render(&RenderInput {
+                profile_id: "p1",
+                version_dir: "v0001",
+                source: clash_yaml().as_bytes(),
+                override_yaml: Some(override_yaml),
+                runtime: &rt,
+            })
+            .unwrap();
+            let doc: Yaml = serde_yaml::from_slice(&out.final_yaml).unwrap();
+            assert!(doc.is_mapping(), "override {override_yaml:?} wiped config: {doc:?}");
+            assert_eq!(doc["proxies"].as_sequence().unwrap().len(), 1);
+        }
+        for bad in ["- a\n- b\n", "just-a-string\n", "42\n", "true\n"] {
+            let err = render(&RenderInput {
+                profile_id: "p1",
+                version_dir: "v0001",
+                source: clash_yaml().as_bytes(),
+                override_yaml: Some(bad),
+                runtime: &rt,
+            });
+            assert!(err.is_err(), "non-mapping override {bad:?} should be rejected");
+        }
+    }
+
+    #[test]
     fn full_yaml_without_groups_gets_groups_from_real_nodes() {
         let rt = runtime();
         let source = r#"
@@ -715,7 +973,76 @@ rules:
     #[test]
     fn full_yaml_without_groups_and_without_proxies_falls_back_to_direct() {
         let rt = runtime();
-        let source = "proxies: []\nrules:\n  - \"MATCH,DIRECT\"\n";
+        for source in [
+            "proxies: []\nrules:\n  - \"MATCH,DIRECT\"\n",
+            "proxies: []\n",
+            "proxies: []\nproxy-groups: []\nrules: []\n",
+            "proxies: []\nproxy-groups: []\n",
+        ] {
+            let out = render(&RenderInput {
+                profile_id: "p1",
+                version_dir: "v0001",
+                source: source.as_bytes(),
+                override_yaml: None,
+                runtime: &rt,
+            })
+            .unwrap();
+            let doc: Yaml = serde_yaml::from_slice(&out.final_yaml).unwrap();
+            let groups = doc["proxy-groups"].as_sequence().unwrap();
+            assert_eq!(groups.len(), 1, "source: {source}");
+            assert_eq!(groups[0]["name"].as_str(), Some("🚀 节点选择"));
+            let members: Vec<&str> = groups[0]["proxies"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(members, vec!["DIRECT"], "source: {source}");
+        }
+    }
+
+    #[test]
+    fn provider_only_yaml_uses_providers_in_groups_and_default_match() {
+        let rt = runtime();
+        for extra in ["", "proxy-groups: []\nrules: []\n", "proxy-groups: []\n"] {
+            let source = format!(
+                "proxy-providers:\n  p-a:\n    type: http\n    url: \"https://provider-a.example/sub\"\n  p-b:\n    type: inline\n    payload:\n      - {{ name: \"In-P\", type: ss, server: b.example.com, port: 443, cipher: aes-256-gcm, password: pw }}\n{extra}"
+            );
+            let out = render(&RenderInput {
+                profile_id: "p1",
+                version_dir: "v0001",
+                source: source.as_bytes(),
+                override_yaml: None,
+                runtime: &rt,
+            })
+            .unwrap();
+            let doc: Yaml = serde_yaml::from_slice(&out.final_yaml).unwrap();
+            let groups = doc["proxy-groups"].as_sequence().unwrap();
+            assert_eq!(groups.len(), 2);
+            assert_eq!(groups[0]["name"].as_str(), Some("🚀 节点选择"));
+            assert_eq!(groups[1]["name"].as_str(), Some("⚡ 自动选择"));
+            assert_eq!(groups[1]["use"][0].as_str(), Some("p-a"));
+            assert_eq!(groups[1]["use"][1].as_str(), Some("p-b"));
+            assert_eq!(groups[0]["use"][0].as_str(), Some("p-a"));
+            assert_eq!(groups[0]["use"][1].as_str(), Some("p-b"));
+            assert_eq!(groups[0]["proxies"][0].as_str(), Some("⚡ 自动选择"));
+            assert_eq!(
+                doc["rules"].as_sequence().unwrap().last().unwrap().as_str(),
+                Some("MATCH,🚀 节点选择")
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_inline_proxies_and_providers_are_both_kept() {
+        let rt = runtime();
+        let source = r#"
+proxies:
+  - { name: "Inline-1", type: ss, server: a.example.com, port: 443, cipher: aes-256-gcm, password: pw }
+proxy-providers:
+  prov1: { type: inline, payload: [{ name: "Prov-1", type: direct }] }
+rules: ["MATCH,DIRECT"]
+"#;
         let out = render(&RenderInput {
             profile_id: "p1",
             version_dir: "v0001",
@@ -726,14 +1053,270 @@ rules:
         .unwrap();
         let doc: Yaml = serde_yaml::from_slice(&out.final_yaml).unwrap();
         let groups = doc["proxy-groups"].as_sequence().unwrap();
-        assert_eq!(groups.len(), 1);
-        let members: Vec<&str> = groups[0]["proxies"]
+        assert_eq!(groups[0]["use"][0].as_str(), Some("prov1"));
+        assert_eq!(groups[1]["use"][0].as_str(), Some("prov1"));
+        let auto_proxies: Vec<&str> = groups[1]["proxies"]
             .as_sequence()
             .unwrap()
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert_eq!(members, vec!["DIRECT"]);
+        assert_eq!(auto_proxies, vec!["Inline-1"]);
+        let select_proxies: Vec<&str> = groups[0]["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(select_proxies, vec!["⚡ 自动选择", "Inline-1", "DIRECT"]);
+        // Explicit rules are respected untouched.
+        assert_eq!(doc["rules"][0].as_str(), Some("MATCH,DIRECT"));
+    }
+
+    #[test]
+    fn missing_or_empty_rules_route_to_existing_select_group() {
+        let rt = runtime();
+        for rules in ["", "rules: []\n"] {
+            let source = format!(
+                "proxies:\n  - {{ name: \"n1\", type: direct }}\nproxy-groups:\n  - {{ name: \"MySel\", type: select, proxies: [n1, DIRECT] }}\n{rules}"
+            );
+            let out = render(&RenderInput {
+                profile_id: "p1",
+                version_dir: "v0001",
+                source: source.as_bytes(),
+                override_yaml: None,
+                runtime: &rt,
+            })
+            .unwrap();
+            let doc: Yaml = serde_yaml::from_slice(&out.final_yaml).unwrap();
+            assert_eq!(doc["rules"][0].as_str(), Some("MATCH,MySel"));
+            // Existing groups were not replaced.
+            assert_eq!(doc["proxy-groups"].as_sequence().unwrap().len(), 1);
+            assert_eq!(doc["proxy-groups"][0]["name"].as_str(), Some("MySel"));
+        }
+    }
+
+    #[test]
+    fn default_rules_follow_override_groups_and_explicit_override_rules_win() {
+        let rt = runtime();
+        let source = "proxies:\n  - { name: \"n1\", type: direct }\nproxy-groups:\n  - { name: \"OldSel\", type: select, proxies: [n1] }\n";
+
+        // Override replaces proxy-groups without touching rules: the default
+        // MATCH must point at the *final* group, not the replaced OldSel.
+        let out = render(&RenderInput {
+            profile_id: "p1",
+            version_dir: "v0001",
+            source: source.as_bytes(),
+            override_yaml: Some("proxy-groups:\n  - { name: \"NewSel\", type: select, proxies: [n1, DIRECT] }\n"),
+            runtime: &rt,
+        })
+        .unwrap();
+        let doc: Yaml = serde_yaml::from_slice(&out.final_yaml).unwrap();
+        assert_eq!(doc["proxy-groups"][0]["name"].as_str(), Some("NewSel"));
+        assert_eq!(doc["rules"][0].as_str(), Some("MATCH,NewSel"));
+
+        // Explicit rules in override keep their priority (even `rules: []`).
+        for (rules_override, expected_len) in [("rules: [\"MATCH,DIRECT\"]\n", 1), ("rules: []\n", 0)] {
+            let ov = format!(
+                "proxy-groups:\n  - {{ name: \"NewSel\", type: select, proxies: [n1, DIRECT] }}\n{rules_override}"
+            );
+            let out = render(&RenderInput {
+                profile_id: "p1",
+                version_dir: "v0001",
+                source: source.as_bytes(),
+                override_yaml: Some(&ov),
+                runtime: &rt,
+            })
+            .unwrap();
+            let doc: Yaml = serde_yaml::from_slice(&out.final_yaml).unwrap();
+            let rules = doc["rules"].as_sequence().unwrap();
+            assert_eq!(rules.len(), expected_len, "override: {ov}");
+            if expected_len == 1 {
+                assert_eq!(rules[0].as_str(), Some("MATCH,DIRECT"));
+            }
+        }
+
+        // Override clearing all groups falls back to MATCH,DIRECT.
+        let out = render(&RenderInput {
+            profile_id: "p1",
+            version_dir: "v0001",
+            source: source.as_bytes(),
+            override_yaml: Some("proxy-groups: []\n"),
+            runtime: &rt,
+        })
+        .unwrap();
+        let doc: Yaml = serde_yaml::from_slice(&out.final_yaml).unwrap();
+        assert_eq!(doc["rules"][0].as_str(), Some("MATCH,DIRECT"));
+    }
+
+    #[test]
+    fn override_replacing_proxies_builds_default_groups_from_final_nodes() {
+        let rt = runtime();
+        let source = r#"
+proxies:
+  - { name: "Old-Node", type: ss, server: old.example.com, port: 443, cipher: aes-256-gcm, password: pw }
+"#;
+        let override_yaml = r#"
+proxies:
+  - { name: "New-Node", type: ss, server: new.example.com, port: 443, cipher: aes-256-gcm, password: pw }
+"#;
+        let out = render(&RenderInput {
+            profile_id: "p1",
+            version_dir: "v0001",
+            source: source.as_bytes(),
+            override_yaml: Some(override_yaml),
+            runtime: &rt,
+        })
+        .unwrap();
+        let doc: Yaml = serde_yaml::from_slice(&out.final_yaml).unwrap();
+        let groups = doc["proxy-groups"].as_sequence().unwrap();
+        assert_eq!(groups.len(), 2);
+        let auto_proxies: Vec<&str> = groups[1]["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(auto_proxies, vec!["New-Node"]);
+        let select_proxies: Vec<&str> = groups[0]["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(select_proxies, vec!["⚡ 自动选择", "New-Node", "DIRECT"]);
+        assert_eq!(doc["rules"][0].as_str(), Some("MATCH,🚀 节点选择"));
+
+        // Explicit override `proxy-groups: []` is respected even though the
+        // source omitted groups.
+        let out = render(&RenderInput {
+            profile_id: "p1",
+            version_dir: "v0001",
+            source: source.as_bytes(),
+            override_yaml: Some("proxy-groups: []\n"),
+            runtime: &rt,
+        })
+        .unwrap();
+        let doc: Yaml = serde_yaml::from_slice(&out.final_yaml).unwrap();
+        assert_eq!(doc["proxy-groups"].as_sequence().unwrap().len(), 0);
+        assert_eq!(doc["rules"][0].as_str(), Some("MATCH,DIRECT"));
+    }
+
+    #[test]
+    fn node_list_override_groups_repoint_last_match_and_keep_direct_rules() {
+        let rt = runtime();
+        let uris = "ss://YWVzLTI1Ni1nY206cHc@hk.example.com:443#HK-01\n";
+
+        // No override: byte-for-byte identical to rendering with None.
+        let base = render(&RenderInput {
+            profile_id: "p1",
+            version_dir: "v0003",
+            source: uris.as_bytes(),
+            override_yaml: None,
+            runtime: &rt,
+        })
+        .unwrap();
+        let blank_ov = render(&RenderInput {
+            profile_id: "p1",
+            version_dir: "v0003",
+            source: uris.as_bytes(),
+            override_yaml: Some("# nothing\n"),
+            runtime: &rt,
+        })
+        .unwrap();
+        assert_eq!(base.final_yaml, blank_ov.final_yaml);
+
+        // Override replaces groups only: keep DIRECT rules, repoint last MATCH.
+        let out = render(&RenderInput {
+            profile_id: "p1",
+            version_dir: "v0003",
+            source: uris.as_bytes(),
+            override_yaml: Some(
+                "proxy-groups:\n  - name: ValidListGroup\n    type: select\n    use: [p1]\n",
+            ),
+            runtime: &rt,
+        })
+        .unwrap();
+        let doc: Yaml = serde_yaml::from_slice(&out.final_yaml).unwrap();
+        let rules: Vec<&str> = doc["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                "DOMAIN-SUFFIX,local,DIRECT",
+                "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+                "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+                "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+                "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+                "MATCH,ValidListGroup",
+            ]
+        );
+
+        // Explicit override rules win untouched.
+        let out = render(&RenderInput {
+            profile_id: "p1",
+            version_dir: "v0003",
+            source: uris.as_bytes(),
+            override_yaml: Some(
+                "proxy-groups:\n  - name: ValidListGroup\n    type: select\n    use: [p1]\nrules: [\"MATCH,DIRECT\"]\n",
+            ),
+            runtime: &rt,
+        })
+        .unwrap();
+        let doc: Yaml = serde_yaml::from_slice(&out.final_yaml).unwrap();
+        assert_eq!(doc["rules"].as_sequence().unwrap().len(), 1);
+        assert_eq!(doc["rules"][0].as_str(), Some("MATCH,DIRECT"));
+    }
+
+    #[test]
+    fn generated_group_names_avoid_collisions_and_override_wins() {
+        let rt = runtime();
+        let source = r#"
+proxies:
+  - { name: "🚀 节点选择", type: direct }
+  - { name: "⚡ 自动选择", type: direct }
+proxy-providers:
+  p1: { type: inline, payload: [{ name: "P", type: direct }] }
+"#;
+        let out = render(&RenderInput {
+            profile_id: "p1",
+            version_dir: "v0001",
+            source: source.as_bytes(),
+            override_yaml: Some("rules: [\"MATCH,DIRECT\"]\n"),
+            runtime: &rt,
+        })
+        .unwrap();
+        let doc: Yaml = serde_yaml::from_slice(&out.final_yaml).unwrap();
+        let names: Vec<&str> = doc["proxy-groups"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|g| g["name"].as_str().unwrap())
+            .collect();
+        assert_ne!(names[0], "🚀 节点选择");
+        assert_ne!(names[1], "⚡ 自动选择");
+        assert_ne!(names[0], names[1]);
+        assert_eq!(
+            doc["rules"][0].as_str(),
+            Some("MATCH,DIRECT"),
+            "override rules win"
+        );
+        let out = render(&RenderInput {
+            profile_id: "p1",
+            version_dir: "v0001",
+            source: source.as_bytes(),
+            override_yaml: None,
+            runtime: &rt,
+        })
+        .unwrap();
+        let doc: Yaml = serde_yaml::from_slice(&out.final_yaml).unwrap();
+        let groups = doc["proxy-groups"].as_sequence().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(doc["rules"][0].as_str(), groups[0]["name"].as_str().map(|n| format!("MATCH,{n}")).as_deref());
     }
 
     #[test]

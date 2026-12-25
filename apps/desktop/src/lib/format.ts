@@ -169,12 +169,38 @@ export function delayClass(ms: number | null | undefined): string {
   return 'delay-bad';
 }
 
-export function slugifyId(name: string): string {
+/**
+ * Generate a unique profile id (`^[A-Za-z0-9_-]{1,64}$`).
+ *
+ * Uses the full millisecond timestamp in base36 plus random suffix characters
+ * (never `slice(-4)` of `Date.now()`, which repeats every ~28 minutes) and skips
+ * ids already present in `existingIds` so a non-ASCII name or rapid repeat can
+ * never overwrite an existing subscription.
+ */
+export function slugifyId(
+  name: string,
+  existingIds?: Iterable<string>,
+  random: () => number = Math.random,
+  nowMs: number = Date.now(),
+): string {
   const base = name
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 32);
-  const stamp = Date.now().toString(36).slice(-4);
-  return base ? `${base}-${stamp}` : `p-${stamp}`;
+    .slice(0, 24)
+    .replace(/-+$/g, '');
+  const taken = new Set(existingIds ?? []);
+  const stamp = Math.max(0, Math.floor(nowMs)).toString(36);
+  const head = base || 'p';
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const rand = Math.floor(random() * 36 ** 5)
+      .toString(36)
+      .padStart(5, '0')
+      .slice(0, 5);
+    const extra = attempt > 0 ? attempt.toString(36) : '';
+    const id = `${head}-${stamp}-${rand}${extra}`.slice(0, 64);
+    if (!taken.has(id)) return id;
+  }
+  // Deterministic fallback if `random` is stubbed to a constant and collides.
+  return `${head}-${stamp}-${Math.floor(Math.random() * 36 ** 6).toString(36).padStart(6, '0')}`.slice(0, 64);
 }

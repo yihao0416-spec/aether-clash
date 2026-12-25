@@ -53,44 +53,7 @@ pub fn load(workflow: &Workflow, id: &str) -> Result<ProxyPreview, String> {
     Ok(build_preview(&config, &workflow.data_root))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn preview_exposes_nodes_groups_and_global_without_runtime_selections() {
-        let config: Value = serde_yaml::from_str(
-            "proxies:\n  - {name: node-a, type: ss, password: hidden}\nproxy-groups:\n  - {name: airport, type: select, proxies: [node-a, DIRECT]}\n",
-        ).unwrap();
-        let result = build_preview(&config, Path::new("missing-root"));
-        assert_eq!(result.proxies["airport"].all.as_ref().unwrap(), &vec!["node-a", "DIRECT"]);
-        assert!(result.proxies["GLOBAL"].all.as_ref().unwrap().contains(&"airport".to_string()));
-        assert!(result.proxies.contains_key("node-a"));
-        assert!(!result.missing_providers);
-        let json = serde_json::to_string(&result).unwrap();
-        assert!(!json.contains("password"));
-        assert!(!json.contains("hidden"));
-        assert!(!json.contains("now"));
-    }
-
-    #[test]
-    fn pending_subscription_can_be_previewed_without_a_kernel_or_state_pointer() {
-        let root = std::env::temp_dir().join(format!("aether-preview-{}", std::process::id()));
-        let kernel = crate::kernel::KernelManager::new(root.clone(), root.join("absent.exe"));
-        let workflow = Workflow::new(root.clone(), kernel);
-        let source = root.join("test.yaml");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(&source, b"proxies:\n  - {name: node-a, type: direct}\n").unwrap();
-        let imported = workflow.import_local_file("test-preview", "Test", source.to_str().unwrap());
-        assert!(imported.error.is_none());
-        let preview = load(&workflow, "test-preview").unwrap();
-        assert!(preview.proxies.contains_key("node-a"));
-        assert!(preview.proxies.contains_key("GLOBAL"));
-        assert_eq!(workflow.kernel.active_kernel(), crate::kernel::ActiveKernel::None);
-        assert!(workflow.store_for("test-preview").read_state().is_err());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-}
 
 fn strings(value: Option<&Value>) -> impl Iterator<Item = &str> {
     value.and_then(Value::as_sequence).into_iter().flatten().filter_map(Value::as_str)
@@ -165,7 +128,6 @@ fn decode_name(name: &str) -> String {
 
 fn build_preview(config: &Value, data_root: &Path) -> ProxyPreview {
     let mut proxies = BTreeMap::new();
-    let mut node_names = Vec::new();
     let mut missing_providers = false;
     let root = data_root.canonicalize().ok();
     let inline = nodes(config);
@@ -192,24 +154,44 @@ fn build_preview(config: &Value, data_root: &Path) -> ProxyPreview {
         }
     }
     for (name, kind) in all_nodes {
-        if !proxies.contains_key(&name) {
-            node_names.push(name.clone());
-            proxies.insert(name, Entry { kind, all: None });
-        }
+        proxies.entry(name).or_insert(Entry { kind, all: None });
     }
-    for (name, kind) in [("DIRECT", "Direct"), ("REJECT", "Reject"), ("REJECT-DROP", "RejectDrop"), ("PASS", "Pass"), ("COMPATIBLE", "Compatible"), ("DNS", "Dns")] {
+    for (name, kind) in [
+        ("DIRECT", "Direct"),
+        ("REJECT", "Reject"),
+        ("REJECT-DROP", "RejectDrop"),
+        ("PASS", "Pass"),
+        ("PASS-RULE", "PassRule"),
+        ("COMPATIBLE", "Compatible"),
+    ] {
         proxies.insert(name.to_owned(), Entry { kind: kind.to_owned(), all: None });
     }
-    let global = vec!["DIRECT".to_owned(), "REJECT".to_owned()];
+    // Mihomo builds GLOBAL from its `default` compatible provider, whose order
+    // follows `proxyList`: DIRECT, REJECT, top-level `proxies` names, then group
+    // names in config order.
+    let mut global = vec!["DIRECT".to_owned(), "REJECT".to_owned()];
+    global.extend(inline_names.iter().cloned());
+    let mut group_names = Vec::new();
     for group in config.get("proxy-groups").and_then(Value::as_sequence).into_iter().flatten() {
         let Some(name) = group.get("name").and_then(Value::as_str) else { continue };
+        if group.get("type").and_then(Value::as_str) != Some("pass") {
+            group_names.push(name.to_owned());
+        }
         let mut members: Vec<_> = strings(group.get("proxies")).map(str::to_owned).collect();
         let include_all = group.get("include-all").and_then(Value::as_bool).unwrap_or(false);
         if include_all || group.get("include-all-proxies").and_then(Value::as_bool) == Some(true) {
-            members.extend(inline_names.iter().cloned());
+            // Mihomo passes AllProxies after slices.Sort into ParseProxyGroup.
+            let mut sorted_proxies = inline_names.clone();
+            sorted_proxies.sort();
+            members.extend(sorted_proxies);
         }
         if include_all || group.get("include-all-providers").and_then(Value::as_bool) == Some(true) {
-            members.extend(providers.values().flatten().cloned());
+            // Mihomo sorts AllProviders and `getProviders` preserves that order.
+            let mut provider_names: Vec<_> = providers.keys().copied().collect();
+            provider_names.sort_unstable();
+            for provider in provider_names {
+                members.extend(providers[provider].iter().cloned());
+            }
         } else {
             for provider in strings(group.get("use")) {
                 if let Some(names) = providers.get(provider) {
@@ -230,6 +212,110 @@ fn build_preview(config: &Value, data_root: &Path) -> ProxyPreview {
         };
         proxies.insert(name.to_owned(), Entry { kind: kind.to_owned(), all: Some(members) });
     }
-    proxies.entry("GLOBAL".into()).or_insert(Entry { kind: "Selector".into(), all: Some(global) });
+    global.extend(group_names);
+    let mut seen = std::collections::HashSet::new();
+    global.retain(|name| seen.insert(name.clone()));
+    // An explicit `GLOBAL` group from `proxy-groups` is a real group and must
+    // not be overwritten by Mihomo's implicit GLOBAL selector.
+    proxies.entry("GLOBAL".into()).or_insert_with(|| Entry { kind: "Selector".into(), all: Some(global) });
     ProxyPreview { proxies, missing_providers }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_exposes_nodes_groups_and_global_without_runtime_selections() {
+        let config: Value = serde_yaml::from_str(
+            "proxies:\n  - {name: node-a, type: ss, password: hidden}\nproxy-groups:\n  - {name: airport, type: select, proxies: [node-a, DIRECT]}\n",
+        ).unwrap();
+        let result = build_preview(&config, Path::new("missing-root"));
+        assert_eq!(result.proxies["airport"].all.as_ref().unwrap(), &vec!["node-a", "DIRECT"]);
+        assert!(result.proxies["GLOBAL"].all.as_ref().unwrap().contains(&"airport".to_string()));
+        assert!(result.proxies.contains_key("node-a"));
+        assert!(!result.missing_providers);
+        let json = serde_json::to_string(&result).unwrap();
+        assert!(!json.contains("password"));
+        assert!(!json.contains("hidden"));
+        assert!(!json.contains("now"));
+    }
+
+    #[test]
+    fn pending_subscription_can_be_previewed_without_a_kernel_or_state_pointer() {
+        let root = std::env::temp_dir().join(format!("aether-preview-{}", std::process::id()));
+        let kernel = crate::kernel::KernelManager::new(root.clone(), root.join("absent.exe"));
+        let workflow = Workflow::new(root.clone(), kernel);
+        let source = root.join("test.yaml");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&source, b"proxies:\n  - {name: node-a, type: direct}\n").unwrap();
+        let imported = workflow.import_local_file("test-preview", "Test", source.to_str().unwrap());
+        assert!(imported.error.is_none());
+        let preview = load(&workflow, "test-preview").unwrap();
+        assert!(preview.proxies.contains_key("node-a"));
+        assert!(preview.proxies.contains_key("GLOBAL"));
+        assert_eq!(workflow.kernel.active_kernel(), crate::kernel::ActiveKernel::None);
+        assert!(workflow.store_for("test-preview").read_state().is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn include_all_proxies_is_sorted_and_builtin_entries_match_mihomo() {
+        let config: Value = serde_yaml::from_str(
+            r#"
+proxies:
+  - {name: node-b, type: ss}
+  - {name: node-a, type: ss}
+proxy-groups:
+  - {name: all-proxies, type: select, include-all-proxies: true}
+"#,
+        )
+        .unwrap();
+        let preview = build_preview(&config, Path::new("missing-root"));
+        assert_eq!(
+            preview.proxies["all-proxies"].all.as_deref().unwrap(),
+            &["node-a", "node-b"]
+        );
+        assert!(!preview.proxies.contains_key("DNS"));
+        assert_eq!(
+            preview.proxies["GLOBAL"].all.as_deref().unwrap(),
+            &["DIRECT", "REJECT", "node-b", "node-a", "all-proxies"]
+        );
+    }
+
+    #[test]
+    fn implicit_global_includes_groups_and_nodes_and_keeps_explicit_global() {
+        let config: Value = serde_yaml::from_str(
+            r#"
+proxies:
+  - {name: node-b, type: ss}
+  - {name: node-a, type: ss}
+proxy-groups:
+  - {name: z-group, type: select, proxies: [node-b, DIRECT]}
+  - {name: a-group, type: url-test, proxies: [node-a]}
+"#,
+        )
+        .unwrap();
+        let preview = build_preview(&config, Path::new("missing-root"));
+        assert_eq!(
+            preview.proxies["GLOBAL"].all.as_deref().unwrap(),
+            &["DIRECT", "REJECT", "node-b", "node-a", "z-group", "a-group"]
+        );
+
+        let explicit: Value = serde_yaml::from_str(
+            r#"
+proxies:
+  - {name: node-a, type: ss}
+proxy-groups:
+  - {name: GLOBAL, type: select, proxies: [node-a, DIRECT]}
+"#,
+        )
+        .unwrap();
+        let preview = build_preview(&explicit, Path::new("missing-root"));
+        assert_eq!(preview.proxies["GLOBAL"].kind, "Selector");
+        assert_eq!(
+            preview.proxies["GLOBAL"].all.as_deref().unwrap(),
+            &["node-a", "DIRECT"]
+        );
+    }
 }

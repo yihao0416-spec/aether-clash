@@ -60,10 +60,14 @@ impl LocalSourceLink {
     }
 
     /// `true` when `digest` equals the last imported digest and that content is
-    /// either still pending or already applied (no new version is needed).
+    /// still pending and usable, or is already applied and does not differ from
+    /// the last applied digest. A stale `digest` field alone (e.g. after a partial
+    /// write or manual edit) never suppresses creating a fresh pending version.
     pub fn is_unchanged(&self, digest: &str) -> bool {
-        self.digest == digest
-            && (self.pending_version.is_some() || self.applied_digest.as_deref() == Some(digest))
+        if digest.is_empty() || self.digest != digest {
+            return false;
+        }
+        self.pending_version.is_some() || self.applied_digest.as_deref() == Some(digest)
     }
 
     /// Record a fresh read of `source_path` and the pending version it produced.

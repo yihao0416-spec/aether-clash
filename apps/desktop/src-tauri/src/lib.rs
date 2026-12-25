@@ -80,8 +80,9 @@ const FLOATING_VISIBILITY_EVENT: &str = "aether://floating-visibility";
 /// Emitted to the main window when the user closes it while `close_action` is
 /// `ask` (payload: none).
 const CLOSE_REQUESTED_EVENT: &str = "aether://close-requested";
-/// Emitted after a background VPN profile scan imports or updates configs.
-const VPN_SYNC_EVENT: &str = "aether://vpn-sync";
+/// Kernel-object namespace for the per-user GUI single-instance lock.
+#[cfg(windows)]
+const SINGLE_INSTANCE_SCOPE: &str = "desktop";
 
 /// Application state shared across Tauri commands.
 pub struct AppState {
@@ -95,6 +96,18 @@ pub struct AppState {
     /// Set once the app is shutting down: a mode switch that was queued behind
     /// the lock must not start a kernel again after the teardown.
     shutting_down: AtomicBool,
+    /// Ensures `modes::shutdown`'s teardown body runs at most once even when
+    /// several exit paths (tray quit, close dialog, app update, ExitRequested)
+    /// fire concurrently.
+    shutdown_started: AtomicBool,
+    /// Set once the teardown body of `modes::shutdown` has completed.
+    shutdown_finished: AtomicBool,
+    /// Exit code requested by the first `request_quit` caller.
+    quit_exit_code: std::sync::atomic::AtomicI32,
+    /// Set by `request_quit` before spawning its worker thread so concurrent
+    /// quit triggers (tray + IPC + window event + ExitRequested) only ever
+    /// spawn ONE teardown worker.
+    quit_worker_spawned: AtomicBool,
     /// Number of `switch_mode` calls in progress (including those queued for
     /// `mode_op`). Read by the `mode_switch_active` command so the UI can also
     /// see switches started from the tray or the launch-time restore.
@@ -125,9 +138,11 @@ impl AppState {
         let _ = kernel::ensure_geo_databases(&data_root);
         let kernel_exe = paths::find_kernel(&data_root)
             .unwrap_or_else(|| data_root.join("cores").join("mihomo.exe"));
-        if kernel_exe.is_file() {
-            let _ = kernel_update::prune_old_versions(&data_root, &kernel_exe);
-        }
+        // Never prune older kernel versions here: `kernel_exe` only exists on
+        // disk at this point and has NOT been started or verified in this
+        // session. Pruning runs after a real start passes G2/G3/G4
+        // (`prune_verified_kernel_if_running`) so an offline update that
+        // cannot start keeps its previous version available for rollback.
         let loaded_prefs = prefs::load(&data_root);
         let km = KernelManager::new(data_root.clone(), kernel_exe);
         km.set_desired_rule_mode(&loaded_prefs.last_rule_mode);
@@ -147,6 +162,10 @@ impl AppState {
             mode: Mutex::new(ModeMachine::new()),
             mode_op: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
+            shutdown_started: AtomicBool::new(false),
+            shutdown_finished: AtomicBool::new(false),
+            quit_exit_code: std::sync::atomic::AtomicI32::new(0),
+            quit_worker_spawned: AtomicBool::new(false),
             mode_switches: AtomicUsize::new(0),
             proxy: aether_sys::default_proxy_controller(),
             tun: aether_sys::default_tun_controller(),
@@ -205,6 +224,21 @@ impl AppState {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// `true` exactly once (the first caller wins); later exit paths return
+    /// `false` and leave teardown to the winner instead of running a second
+    /// concurrent cleanup or exiting before it finishes.
+    pub fn mark_shutdown_cleanup_started(&self) -> bool {
+        !self.shutdown_started.swap(true, Ordering::SeqCst)
+    }
+
+    pub fn mark_shutdown_cleanup_finished(&self) {
+        self.shutdown_finished.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_shutdown_cleanup_finished(&self) -> bool {
+        self.shutdown_finished.load(Ordering::SeqCst)
     }
 
     /// Current launch preferences (cheap clone).
@@ -1146,7 +1180,13 @@ where
 fn tray_set_rule_mode(app: &AppHandle, mode: &'static str) {
     spawn_tray_action(app, move |handle| {
         let state = handle.state::<AppState>();
+        if state.is_shutting_down() {
+            return;
+        }
         let _op = state.begin_mode_op();
+        if state.is_shutting_down() {
+            return;
+        }
         match state.workflow.kernel.patch_mode(mode) {
             Ok(()) => state.remember_rule_mode(mode),
             Err(e) => eprintln!("tray outbound mode {mode} failed: {e}"),
@@ -1169,14 +1209,14 @@ fn tray_switch_mode(app: &AppHandle, target: ProxyMode) {
 }
 
 /// Run a subscription apply started **outside the WebView** (tray menu) while
-/// holding the mode-op lock, and clean up when it left nothing serving.
+/// holding the mode-op lock, and converge collectors / cleanup afterwards.
 ///
-/// Same rule as the WebView path (`commands::attach_obs_after`): a failed apply
-/// normally rolls back to the previous kernel and the session is left alone.
-/// Only a **failed rollback** leaves the machine in `Failed` with the system
-/// proxy still pointing at a kernel that is gone — and the health monitor only
-/// acts on a `Running` claim, so without this cleanup the proxy would stay
-/// dangling until the next launch.
+/// Uses the same post-apply rule as the WebView path
+/// (`commands::attach_obs_after_locked`): a successful apply re-attaches
+/// collectors; a failed apply that rolled back successfully re-attaches to the
+/// restored kernel's new controller endpoint (or stops collectors when nothing
+/// is running); only a **failed rollback** converges to Direct and restores the
+/// system proxy.
 ///
 /// The lock is taken here, so the cleanup must use the `_locked` variant:
 /// re-entering `stop_kernel_and_converge` would deadlock.
@@ -1185,25 +1225,23 @@ fn apply_outside_webview(
     reason: &str,
     apply: impl FnOnce() -> crate::workflow::UpdateReport,
 ) {
-    let _op = state.begin_mode_op();
-    let report = apply();
-    if report.outcome.ok {
-        commands::attach_collectors(state);
+    if state.is_shutting_down() {
+        eprintln!("{reason}: app is shutting down, ignoring");
         return;
     }
-    let cleanup = if report.outcome.rollback_failed {
-        Some(match modes::stop_kernel_and_converge_locked(state, reason) {
-            Ok(note) => note,
-            Err(e) => format!("cleanup failed: {e}"),
-        })
-    } else {
-        None
-    };
-    eprintln!(
-        "{reason} failed: {}{}",
-        report.error.unwrap_or_else(|| "unknown error".to_string()),
-        cleanup.map(|n| format!("; {n}")).unwrap_or_default()
-    );
+    let _op = state.begin_mode_op();
+    if state.is_shutting_down() {
+        eprintln!("{reason}: app started shutting down while waiting for lock, ignoring");
+        return;
+    }
+    let report = apply();
+    commands::attach_obs_after_locked(state, &report);
+    if !report.outcome.ok {
+        eprintln!(
+            "{reason} failed: {}",
+            report.error.as_deref().unwrap_or("unknown error")
+        );
+    }
 }
 
 /// Start the kernel for the active subscription (full staging pipeline).
@@ -1285,9 +1323,7 @@ fn tray_reset_proxy(app: &AppHandle) {
 
 fn tray_quit(app: &AppHandle) {
     spawn_tray_action(app, |handle| {
-        let state = handle.state::<AppState>();
-        modes::shutdown(&state);
-        handle.exit(0);
+        request_quit(handle, 0);
     });
 }
 
@@ -1406,6 +1442,254 @@ fn spawn_health_monitor(app: AppHandle) {
     });
 }
 
+/// Prune older `cores/<version>/` binaries only when a kernel is actually
+/// running right now and (for the sidecar) is serving from `km.kernel_exe()`
+/// itself. Never called at mere startup from `AppState::new`.
+pub(crate) fn prune_verified_kernel_if_running(state: &AppState) {
+    let km = &state.workflow.kernel;
+    match km.active_kernel() {
+        kernel::ActiveKernel::Sidecar => {
+            if let Some(keep) = km.sidecar_exe() {
+                if km.controller_info().is_none() {
+                    return;
+                }
+                let _ = kernel_update::prune_old_versions(&km.data_root, &keep);
+            }
+        }
+        kernel::ActiveKernel::Tun => {
+            // The helper resolves the binary itself; only prune when a concrete
+            // binary in cores/<version>/ is configured and controller answers.
+            if km.controller_info().is_some() {
+                if let Some(keep) = paths::find_kernel(&km.data_root) {
+                    let _ = kernel_update::prune_old_versions(&km.data_root, &keep);
+                }
+            }
+        }
+        kernel::ActiveKernel::None => {}
+    }
+}
+
+/// List healthy (non-quarantined) kernel binaries under `cores/<version>/`
+/// sorted by semantic version, newest first. Excludes `exclude_exe`.
+fn list_alternative_kernels(
+    data_root: &std::path::Path,
+    exclude_exe: &std::path::Path,
+) -> Vec<(String, std::path::PathBuf)> {
+    let mut candidates: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(data_root.join("cores"))
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir() && !paths::is_quarantined_kernel_dir(p))
+        .filter_map(|p| {
+            let exe = p.join("mihomo.exe");
+            if !exe.is_file() || exe == exclude_exe {
+                return None;
+            }
+            let name = p.file_name()?.to_string_lossy().into_owned();
+            paths::parse_version(&name).map(|_| (name, exe))
+        })
+        .collect();
+    candidates.sort_by(|a, b| paths::semver_cmp(&b.0, &a.0));
+    candidates
+}
+
+/// Decide whether the binary ITSELF is defective (not config/port/IO errors).
+///
+/// A healthy kernel answers `-v` with exit code 0 and a version matching its
+/// `cores/<version>/` directory. Spawn failure, non-zero exit, timeout, or a
+/// version mismatch means the binary itself is broken.
+fn kernel_binary_self_check(exe: &std::path::Path) -> bool {
+    let Some(expected_ver) = paths::version_of_kernel_path(exe) else {
+        return false;
+    };
+    kernel_version_output_ok(&run_exe_version_output(exe), &expected_ver)
+}
+
+fn kernel_version_output_ok(output: &std::result::Result<String, String>, expected_ver: &str) -> bool {
+    let Ok(out) = output else {
+        return false;
+    };
+    out.split_whitespace().any(|tok| {
+        let cleaned = tok.trim_matches(|c: char| {
+            !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != '+'
+        });
+        let bare = cleaned.trim_start_matches(['v', 'V']);
+        if bare.starts_with(|c: char| c.is_ascii_digit()) && bare.split('.').count() >= 3 {
+            let expected = expected_ver.trim_start_matches(['v', 'V']);
+            bare == expected || bare.split(['-', '+']).next() == Some(expected)
+        } else {
+            false
+        }
+    })
+}
+
+fn run_exe_version_output(exe: &std::path::Path) -> std::result::Result<String, String> {
+    use std::io::Read;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("-v")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn {} -v: {e}", exe.display()))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(ref mut p) = stdout_pipe {
+            let _ = p.read_to_string(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(ref mut p) = stderr_pipe {
+            let _ = p.read_to_string(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("{} -v timed out", exe.display()));
+            }
+            Err(e) => break Err(format!("wait {} -v: {e}", exe.display())),
+        }
+    }?;
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format!("{} -v exited with {status}", exe.display()));
+    }
+    Ok(format!("{stdout}\n{stderr}"))
+}
+
+/// Pure policy: may `failed_exe` be quarantined after a failed start?
+///
+/// Quarantine is allowed ONLY when ALL hold:
+/// 1. `failed_exe` lives inside a versioned `cores/<version>/mihomo.exe`
+///    (a bundled/root binary is NEVER moved), AND
+/// 2. it is NOT the last remaining kernel version (an older alternative must
+///    exist, so the quarantined binary is a newly updated version and not the
+///    only usable kernel), AND
+/// 3. an independent binary self-check confirmed the binary itself is broken
+///    (`binary_defective == true`, never config / port / IO failure), AND
+/// 4. a fallback kernel actually started successfully (`fallback_started_ok`).
+fn may_quarantine_after_launch_failure(
+    data_root: &std::path::Path,
+    failed_exe: &std::path::Path,
+    binary_defective: bool,
+    fallback_started_ok: bool,
+) -> bool {
+    if !binary_defective || !fallback_started_ok {
+        return false;
+    }
+    let cores_dir = data_root.join("cores");
+    let under_versioned_core = failed_exe
+        .file_name()
+        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("mihomo.exe"))
+        .unwrap_or(false)
+        && failed_exe
+            .parent()
+            .and_then(|d| d.parent())
+            .map(|p| p == cores_dir.as_path())
+            .unwrap_or(false);
+    if !under_versioned_core {
+        return false;
+    }
+    !list_alternative_kernels(data_root, failed_exe).is_empty()
+}
+
+/// Recover from a failed launch-time start.
+///
+/// Policy (never lose the user's kernel):
+/// - A start failure alone never quarantines anything (config errors, port
+///   conflicts, or profile I/O errors fail identically on a healthy binary).
+/// - Try an older versioned alternative first. Only when BOTH the independent
+///   binary self-check failed AND the fallback started successfully do we
+///   quarantine the failed newer binary.
+/// - If the fallback also fails (or there is no fallback), restore the original
+///   `kernel_exe` selection and keep ALL versions on disk (never quarantine the
+///   sole remaining kernel).
+fn recover_failed_kernel_after_launch(state: &AppState, failed_exe: &std::path::Path) -> bool {
+    let data_root = &state.workflow.kernel.data_root;
+    let alternatives = list_alternative_kernels(data_root, failed_exe);
+    // Cheap exit: no alternative to try -> keep original selection untouched.
+    let Some((fallback_ver, fallback)) = alternatives.first() else {
+        state.workflow.kernel.set_kernel_exe(failed_exe.to_path_buf());
+        return false;
+    };
+    let binary_defective = !kernel_binary_self_check(failed_exe);
+    if !binary_defective {
+        // Binary answers -v fine: failure is config/port/environment. Do not
+        // quarantine or swap binaries behind the user's back.
+        state.workflow.kernel.set_kernel_exe(failed_exe.to_path_buf());
+        return false;
+    }
+    eprintln!(
+        "kernel {} failed self-check (-v); trying older fallback {} ({fallback_ver})",
+        failed_exe.display(),
+        fallback.display()
+    );
+    state.workflow.kernel.set_kernel_exe(fallback.clone());
+    let retry = state.workflow.ensure_running();
+    let fallback_started_ok = retry.outcome.ok
+        && state.workflow.kernel.active_kernel() != kernel::ActiveKernel::None
+        && state.workflow.kernel.controller_info().is_some();
+    if !may_quarantine_after_launch_failure(
+        data_root,
+        failed_exe,
+        binary_defective,
+        fallback_started_ok,
+    ) {
+        if fallback_started_ok {
+            // Keep the running older kernel, never remove the failed one.
+            eprintln!(
+                "fallback {fallback_ver} is running; keeping failed kernel binary untouched on disk"
+            );
+            return true;
+        }
+        // Fallback also failed: restore original selection and preserve every
+        // version directory untouched for the user to retry or diagnose.
+        eprintln!(
+            "fallback kernel start also failed ({}); restoring original kernel selection and keeping all versions",
+            retry.error.unwrap_or_else(|| "unknown".to_string())
+        );
+        state.workflow.kernel.set_kernel_exe(failed_exe.to_path_buf());
+        return false;
+    }
+    match kernel_update::quarantine_failed_kernel(data_root, failed_exe) {
+        Ok(_) => {
+            eprintln!(
+                "quarantined defective updated kernel {} after fallback {fallback_ver} verified running",
+                failed_exe.display()
+            );
+        }
+        Err(e) => {
+            eprintln!(
+                "fallback is running but quarantining defective {} failed: {e}",
+                failed_exe.display()
+            );
+        }
+    }
+    true
+}
+
 /// Launch-time auto start (runs on a background thread — never delays the
 /// first frame):
 ///
@@ -1430,40 +1714,62 @@ fn spawn_autostart(app: AppHandle) {
             request_tray_sync(&app);
             return;
         }
-        let report = state.workflow.ensure_running();
-        if !report.outcome.ok {
-            eprintln!(
-                "autostart: kernel start failed: {}",
-                report.error.unwrap_or_else(|| "unknown error".to_string())
-            );
-            // Nothing was serving before the launch either and the mode machine
-            // is still `Direct`, so there is no system proxy to restore — and the
-            // remembered mode must survive a transient failure (it is retried on
-            // the next launch).
-            request_tray_sync(&app);
-            commands::notify_state_changed(&app);
-            return;
-        }
-        if let Some((port, secret)) = state.workflow.kernel.controller_info() {
-            state
-                .collectors
-                .attach(port, secret, Arc::clone(&state.obs));
-        }
-        commands::notify_state_changed(&app);
-        if !prefs.restore_last_mode || prefs.last_mode == ProxyMode::Direct {
-            request_tray_sync(&app);
-            return;
-        }
-        if let Err(e) = modes::switch_mode(&state, prefs.last_mode) {
-            eprintln!(
-                "autostart: restoring mode {} failed ({e}); falling back to direct mode",
-                prefs.last_mode.as_str()
-            );
-            // `switch_mode` already aborts its transition on failure (the mode
-            // machine stays on `Direct`) and `modes::enable_tun` restores the
-            // normal kernel if the TUN start failed after the sidecar was
-            // stopped. The remembered preference is deliberately left untouched
-            // so a transient helper failure does not forget the user's choice.
+        // Run the whole launch sequence (ensure_running + restore_last_mode)
+        // under ONE hold of mode_op so a manual stop/switch/exit from the user
+        // cannot interleave between "kernel started" and "restoring mode".
+        {
+            let _op = state.begin_mode_op();
+            if state.is_shutting_down() {
+                return;
+            }
+            if state.workflow.kernel.active_kernel() == kernel::ActiveKernel::None {
+                let attempted_exe = state.workflow.kernel.kernel_exe();
+                let report = state.workflow.ensure_running();
+                if !report.outcome.ok {
+                    eprintln!(
+                        "autostart: kernel start failed: {}",
+                        report.error.as_deref().unwrap_or("unknown error")
+                    );
+                    // Never quarantine on a start failure alone (config / port /
+                    // I/O errors also fail start). Only isolate a defective
+                    // updated binary once an older fallback actually runs.
+                    if recover_failed_kernel_after_launch(&state, &attempted_exe) {
+                        // `attach_collectors` prunes verified kernels itself
+                        // once the fallback controller is up.
+                        commands::attach_collectors(&state);
+                        commands::notify_state_changed(&app);
+                    } else {
+                        // The remembered mode must survive a transient failure (it is
+                        // retried on the next launch).
+                        request_tray_sync(&app);
+                        commands::notify_state_changed(&app);
+                        return;
+                    }
+                } else {
+                    // Attach traffic/log collectors to the kernel that just
+                    // passed G2–G4; `attach_obs_after_locked` delegates to
+                    // `attach_collectors`, which also prunes older binaries.
+                    commands::attach_obs_after_locked(&state, &report);
+                }
+                commands::notify_state_changed(&app);
+            }
+            if state.is_shutting_down() {
+                return;
+            }
+            if prefs.restore_last_mode
+                && prefs.last_mode != ProxyMode::Direct
+                && state.mode_machine().mode() == ProxyMode::Direct
+            {
+                if let Err(e) = modes::switch_mode_with_lock_held(&state, prefs.last_mode) {
+                    eprintln!(
+                        "autostart: restoring mode {} failed ({e}); staying in direct mode",
+                        prefs.last_mode.as_str()
+                    );
+                    // switch_mode aborts/cleans up on failure; the remembered
+                    // preference is left untouched so a transient helper failure
+                    // does not forget the user's choice.
+                }
+            }
         }
         // The tray menu was built before the kernel came up: bring its check
         // marks and enabled items in line with what is running now.
@@ -1472,38 +1778,48 @@ fn spawn_autostart(app: AppHandle) {
     });
 }
 
-/// Automatic profile sync from installed Clash-compatible VPN clients.
+/// Unified, idempotent quit entry point used by tray quit, close-to-exit,
+/// the `app_quit` command and in-app updates.
 ///
-/// Runs immediately after the first frame and then once a minute. The scanner
-/// only reads known VPN profile roots and writes pending immutable versions:
-/// it never applies a profile, starts a kernel or changes system networking.
-fn spawn_vpn_auto_sync(app: AppHandle) {
+/// * sets `shutting_down` immediately so queued switches/autostart back off;
+/// * runs `modes::shutdown` on a worker thread (never on the WebView/UI thread);
+/// * only after teardown completes calls `app.exit(code)` on the event loop.
+///
+/// A second concurrent call does NOT run teardown again: it records the exit
+/// code and spawns a lightweight waiter that exits once teardown finishes.
+pub(crate) fn request_quit(app: &AppHandle, exit_code: i32) {
+    let Some(state) = app.try_state::<AppState>() else {
+        app.exit(exit_code);
+        return;
+    };
+    state.begin_shutdown();
+    if state
+        .quit_worker_spawned
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        // Another concurrent quit request already owns teardown and will call
+        // `app.exit(code)` once cleanup finishes.
+        return;
+    }
+    state.quit_exit_code.store(exit_code, std::sync::atomic::Ordering::SeqCst);
+    let handle = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(350));
-        loop {
-            let report = {
-                let Some(state) = app.try_state::<AppState>() else {
-                    break;
-                };
-                if state.is_shutting_down() {
-                    break;
-                }
-                state.workflow.scan_vpn_profiles()
-            };
-            if report.has_changes() || report.failed > 0 {
-                if let Err(e) = app.emit(VPN_SYNC_EVENT, &report) {
-                    eprintln!("vpn auto sync: emit report failed: {e}");
-                }
+        if let Some(state) = handle.try_state::<AppState>() {
+            crate::flush_main_window_bounds(&state);
+            modes::shutdown(&state);
+            if let Err(e) = state.stats.flush_if_due(true) {
+                eprintln!("traffic stats flush on exit: {e}");
             }
-            for _ in 0..60 {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                if app
-                    .try_state::<AppState>()
-                    .is_some_and(|state| state.is_shutting_down())
-                {
-                    return;
-                }
-            }
+            let code = state.quit_exit_code.load(std::sync::atomic::Ordering::SeqCst);
+            handle.exit(code);
+        } else {
+            handle.exit(exit_code);
         }
     });
 }
@@ -1563,6 +1879,35 @@ pub fn run() {
     if try_cli_reset_proxy() {
         return;
     }
+
+    // Enforce one GUI instance per Windows user BEFORE constructing AppState
+    // (which prunes cores / opens the DB) and BEFORE startup proxy recovery
+    // (which would otherwise wipe a live instance's system proxy!).
+    #[cfg(windows)]
+    let instance_guard: Option<Arc<aether_sys::single_instance::SingleInstanceGuard>>;
+    #[cfg(windows)]
+    {
+        match aether_sys::single_instance::SingleInstanceGuard::acquire(SINGLE_INSTANCE_SCOPE) {
+            Ok(Some(guard)) => instance_guard = Some(Arc::new(guard)),
+            Ok(None) => {
+                // Already running: ask it to show its main window and exit
+                // without touching proxy state, cores or profiles.
+                let _ = aether_sys::single_instance::SingleInstanceGuard::signal_existing(
+                    SINGLE_INSTANCE_SCOPE,
+                );
+                return;
+            }
+            Err(e) => {
+                // Fail-open only on OS object-creation failure so a user with
+                // restricted object ACLs can still launch the app.
+                eprintln!("warning: could not create single-instance mutex: {e}");
+                instance_guard = None;
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    let setup_instance_guard = instance_guard.clone();
 
     let app = tauri::Builder::default()
         .manage(AppState::new())
@@ -1634,7 +1979,7 @@ pub fn run() {
             commands::traffic_stats,
             commands::reset_traffic_stats,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             let state = app.state::<AppState>();
             state.install_tun_hooks();
             {
@@ -1646,6 +1991,17 @@ pub fn run() {
             // Startup housekeeping: recover leftover proxy snapshot, clean runtime dirs.
             if let Some(msg) = modes::recover_proxy_on_startup(&state) {
                 eprintln!("{msg}");
+            }
+            // Keep the single-instance mutex owned by this process for its
+            // whole lifetime (and wake our main window if a second launch
+            // signals the activation event).
+            #[cfg(windows)]
+            if let Some(guard) = setup_instance_guard.clone() {
+                let handle = app.handle().clone();
+                guard.start_listener(move || {
+                    request_show_main_window(&handle);
+                });
+                app.manage(InstanceGuardKeepAlive(std::sync::Mutex::new(Some(guard))));
             }
             // Reflect on-disk state in the lifecycle machine (last_good validity).
             let _ = state.workflow.kernel.sync_machine_from_state();
@@ -1663,9 +2019,9 @@ pub fn run() {
             // Launch-time auto start (kernel + last mode) on a background thread
             // so the first window frame is never delayed.
             spawn_autostart(app.handle().clone());
-            // Discover and import profiles from installed VPN clients without
-            // requiring the user to locate any config files.
-            spawn_vpn_auto_sync(app.handle().clone());
+            // Startup TUN orphan sweep (worker thread, serialised by mode_op)
+            // in case a previous session ended during Windows shutdown.
+            spawn_startup_tun_cleanup(app.handle().clone());
             spawn_subscription_metadata_refresh(app.handle().clone());
             // Traffic statistics sampler + periodic flush.
             spawn_stats_sampler(app.handle().clone());
@@ -1675,6 +2031,8 @@ pub fn run() {
                 let prefs = state.prefs_snapshot();
                 apply_main_window_icon(&main_window, false);
                 restore_main_window_bounds(&main_window, &prefs);
+                #[cfg(windows)]
+                install_session_end_proxy_restore(app.handle(), &main_window);
                 let _ = main_window.show();
                 let _ = main_window.set_focus();
                 state.main_window_ready.store(true, Ordering::SeqCst);
@@ -1709,15 +2067,7 @@ pub fn run() {
                     let prefs = state.prefs_snapshot();
                     match prefs.close_action {
                         prefs::CloseAction::Exit => {
-                            // Tearing down (proxy restore, TUN stop) can wait
-                            // briefly for an in-flight mode operation: never do
-                            // that on the event-loop thread.
-                            let handle = app.clone();
-                            std::thread::spawn(move || {
-                                let state = handle.state::<AppState>();
-                                modes::shutdown(&state);
-                                handle.exit(0);
-                            });
+                            request_quit(app, 0);
                         }
                         prefs::CloseAction::Tray => {
                             let _ = window.hide();
@@ -1757,20 +2107,164 @@ pub fn run() {
         .expect("failed to build Aether Clash application");
 
     app.run(|app_handle, event| {
-        if let RunEvent::ExitRequested { api, code, .. } = event {
-            if code.is_none() {
-                api.prevent_exit();
-            } else {
-                let state = app_handle.state::<AppState>();
-                flush_main_window_bounds(&state);
-                modes::shutdown(&state);
-                // Persist the traffic statistics before the process exits.
-                if let Err(e) = state.stats.flush_if_due(true) {
-                    eprintln!("traffic stats flush on exit: {e}");
+        match event {
+            RunEvent::ExitRequested { api, code, .. } => {
+                let state = app_handle.try_state::<AppState>();
+                let shutdown_done = state
+                    .as_ref()
+                    .map(|s| s.is_shutdown_cleanup_finished())
+                    .unwrap_or(false);
+                if shutdown_done {
+                    // Teardown already ran on a worker thread; let the event
+                    // loop exit immediately (never run teardown here again).
+                    if let Some(state) = state {
+                        flush_main_window_bounds(&state);
+                    }
+                    return;
+                }
+                if let Some(state) = &state {
+                    flush_main_window_bounds(state);
+                }
+                if code.is_none() {
+                    // Last window closed while running in tray mode: stay alive
+                    // in the tray unless we are actively shutting down.
+                    if !state.as_ref().map(|s| s.is_shutting_down()).unwrap_or(false) {
+                        api.prevent_exit();
+                    }
+                } else {
+                    // Someone called `app.exit(code)` directly (or OS asked to
+                    // exit): never run kernel/pipe teardown on the UI thread.
+                    // Prevent this round and finish teardown on a worker thread.
+                    api.prevent_exit();
+                    request_quit(app_handle, code.unwrap_or(0));
+                }
+            }
+            RunEvent::Exit => {
+                // Last-resort persistence only (non-blocking); never touch
+                // kernels / named pipes after the event loop has stopped.
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    flush_main_window_bounds(&state);
+                    let _ = state.stats.flush_if_due(true);
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+#[cfg(windows)]
+struct InstanceGuardKeepAlive(#[allow(dead_code)] std::sync::Mutex<Option<Arc<aether_sys::single_instance::SingleInstanceGuard>>>);
+
+/// If a previous session left a helper-owned TUN kernel behind (e.g. Windows
+/// shutdown where tao calls process::exit directly on WM_ENDSESSION), stop it
+/// under mode_op on a worker thread so startup state is clean.
+fn spawn_startup_tun_cleanup(app: AppHandle) {
+    std::thread::spawn(move || {
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        let _op = state.begin_mode_op();
+        if state.is_shutting_down() {
+            return;
+        }
+        if state.workflow.kernel.active_kernel() != kernel::ActiveKernel::None {
+            return; // something already started and is tracked by this session
+        }
+        if let Ok(status) = aether_sys::TunController::status(state.tun_controller()) {
+            if status.running {
+                match aether_sys::TunController::stop(state.tun_controller()) {
+                    Ok(()) => eprintln!("startup: stopped leftover TUN kernel from a previous session"),
+                    Err(e) => eprintln!("startup: could not stop leftover TUN kernel: {e}"),
                 }
             }
         }
+        if let Err(e) = modes::stop_kernel_and_converge_locked_startup_check(&state) {
+            eprintln!("startup: proxy consistency check: {e}");
+        }
     });
+}
+
+/// Subclass the main Win32 window so that Windows shutdown / Restart Manager
+/// (`WM_ENDSESSION` with wParam=TRUE, where tao calls `std::process::exit(0)`
+/// directly without emitting Tauri's ExitRequested) still restores the
+/// system proxy from our persisted snapshot before the OS kills us.
+///
+/// Only registry restore runs here (a few milliseconds, ownership-checked, no
+/// named pipe or UAC waits, no mode_op lock) so shutdown is never delayed.
+#[cfg(windows)]
+mod win_session_end {
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::OnceLock;
+
+    use super::AppState;
+    use tauri::{AppHandle, Manager};
+
+    type Hwnd = *mut core::ffi::c_void;
+    type Lresult = isize;
+    type Wparam = usize;
+    type Lparam = isize;
+
+    const GWLP_WNDPROC: i32 = -4;
+    const WM_ENDSESSION: u32 = 0x0016;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, new_long: isize) -> isize;
+        fn CallWindowProcW(
+            prev: isize,
+            hwnd: Hwnd,
+            msg: u32,
+            wparam: Wparam,
+            lparam: Lparam,
+        ) -> Lresult;
+    }
+
+    static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+    static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+    static RESTORED: AtomicBool = AtomicBool::new(false);
+
+    pub fn install(app: &AppHandle, hwnd_raw: *mut core::ffi::c_void) {
+        let _ = APP_HANDLE.set(app.clone());
+        let prev = unsafe {
+            SetWindowLongPtrW(hwnd_raw, GWLP_WNDPROC, wndproc as *const () as usize as isize)
+        };
+        if prev != 0 {
+            PREV_WNDPROC.store(prev, Ordering::SeqCst);
+        }
+    }
+
+    unsafe extern "system" fn wndproc(
+        hwnd: Hwnd,
+        msg: u32,
+        wparam: Wparam,
+        lparam: Lparam,
+    ) -> Lresult {
+        if msg == WM_ENDSESSION && wparam != 0 && !RESTORED.swap(true, Ordering::SeqCst) {
+            // Fast path only: restore persisted system-proxy snapshot directly
+            // from HKCU using the ownership-checked controller. Never block on
+            // mode_op, TUN pipes or collector locks during OS shutdown.
+            if let Some(app) = APP_HANDLE.get() {
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.begin_shutdown();
+                    let ctl = state.proxy_controller();
+                    if let Ok(Some(snapshot)) = ctl.load_snapshot() {
+                        if let Err(e) = ctl.restore(&snapshot) {
+                            eprintln!("WM_ENDSESSION proxy restore failed: {e}");
+                        }
+                    }
+                }
+            }
+        }
+        let prev = PREV_WNDPROC.load(Ordering::SeqCst);
+        unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
+    }
+}
+
+#[cfg(windows)]
+fn install_session_end_proxy_restore(app: &AppHandle, window: &WebviewWindow) {
+    if let Ok(hwnd) = window.hwnd() {
+        win_session_end::install(app, hwnd.0 as *mut core::ffi::c_void);
+    }
 }
 
 #[cfg(test)]
@@ -1778,10 +2272,534 @@ mod floating_size_tests {
     use super::*;
 
     #[test]
+    fn kernel_launch_failure_never_quarantines_on_start_failure_alone() {
+        let root = std::env::temp_dir().join(format!(
+            "aether-launch-policy-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for ver in ["v1.19.34", "v1.19.35", "v1.19.36"] {
+            let d = root.join("cores").join(ver);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("mihomo.exe"), b"MZ").unwrap();
+        }
+        let newest = root.join("cores").join("v1.19.36").join("mihomo.exe");
+        let mid = root.join("cores").join("v1.19.35").join("mihomo.exe");
+        let mid_dir = root.join("cores").join("v1.19.35");
+
+        // 1) Config / port / IO failure: binary self-check passed -> never quarantine,
+        //    even when a fallback started.
+        assert!(!may_quarantine_after_launch_failure(&root, &newest, false, true));
+        assert!(!may_quarantine_after_launch_failure(&root, &newest, false, false));
+        // 2) Binary self-check failed, but fallback ALSO failed (or didn't start):
+        //    never quarantine -> caller restores selection and keeps all versions.
+        assert!(!may_quarantine_after_launch_failure(&root, &newest, true, false));
+        // 3) Both confirmed (binary itself broken AND fallback verified running):
+        //    an updated version may be quarantined, keeping the older one.
+        assert!(may_quarantine_after_launch_failure(&root, &newest, true, true));
+
+        // 4) Bundled / root mihomo.exe (outside cores/<version>/) is NEVER moved.
+        let bundled = root.join("mihomo.exe");
+        assert!(!may_quarantine_after_launch_failure(&root, &bundled, true, true));
+        assert!(root.join("mihomo.exe").parent().unwrap() != root.join("cores"));
+
+        // 5) Quarantined directories are skipped when looking for alternatives,
+        //    so two cores cannot count each other as an endless alternative.
+        std::fs::write(mid_dir.join(paths::KERNEL_QUARANTINE_MARKER), b"quarantined").unwrap();
+        let alts = list_alternative_kernels(&root, &newest);
+        assert_eq!(alts.len(), 1);
+        assert_eq!(alts[0].0, "v1.19.34");
+        assert!(may_quarantine_after_launch_failure(&root, &mid, true, true));
+
+        // 6) Only ONE kernel remains (plus failed newest): it is still an older
+        //    alternative, so quarantine is allowed ONLY when newest is defective
+        //    and it started; conversely failed_exe = the only remaining older core
+        //    with NO other non-quarantined alternative -> never quarantine.
+        let only = alts[0].1.clone();
+        std::fs::write(
+            root.join("cores").join("v1.19.36").join(paths::KERNEL_QUARANTINE_MARKER),
+            b"quarantined",
+        )
+        .unwrap();
+        assert!(!may_quarantine_after_launch_failure(&root, &only, true, true));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kernel_version_output_check_matches_expected_version() {
+        assert!(kernel_version_output_ok(
+            &Ok("Mihomo Meta v1.19.35 windows amd64\n".to_string()),
+            "v1.19.35"
+        ));
+        assert!(kernel_version_output_ok(
+            &Ok("mihomo version 1.19.35".to_string()),
+            "1.19.35"
+        ));
+        assert!(!kernel_version_output_ok(
+            &Ok("Mihomo Meta v1.19.34 windows amd64".to_string()),
+            "v1.19.35"
+        ));
+        assert!(!kernel_version_output_ok(&Err("spawn failed".to_string()), "v1.19.35"));
+        assert!(!kernel_version_output_ok(&Ok("not a version output".to_string()), "v1.19.35"));
+    }
+
+    #[test]
+    fn app_state_new_does_not_prune_before_kernel_verification() {
+        let src = include_str!("lib.rs");
+        let start = src.find("    pub fn new() -> Self {").unwrap();
+        let end = src[start..].find("    /// Hold the proxy-mode operation lock").unwrap() + start;
+        assert!(
+            !src[start..end].contains("prune_old_versions(&data_root"),
+            "AppState::new must not prune kernel versions merely because files exist"
+        );
+    }
+
+    #[test]
     fn clamp_floating_size_respects_bounds() {
         assert_eq!(clamp_floating_size(100, 200), FLOATING_MIN_SIZE);
         assert_eq!(clamp_floating_size(400, 560), (400, 560));
         assert_eq!(clamp_floating_size(480, 640), (480, 640));
         assert_eq!(clamp_floating_size(1200, 1400), FLOATING_MAX_SIZE);
+    }
+}
+
+#[cfg(test)]
+mod obs_collector_attach_tests {
+    use super::*;
+    use aether_core::state::KernelState;
+    use aether_sys::proxy_policy::RestoreOutcome;
+    use aether_sys::{ProxyEndpoint, ProxySnapshot, SysError, TunStatus};
+    use std::io::{Read, Write};
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicI32;
+    use std::time::{Duration, Instant};
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "aether-obs-attach-{}-{}-{}",
+                tag,
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::SeqCst)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Default)]
+    struct MemoryProxyInner {
+        snapshot: Mutex<Option<ProxySnapshot>>,
+        restores: AtomicUsize,
+    }
+
+    /// Pure in-memory system-proxy controller: never touches HKCU or any
+    /// snapshot file on disk.
+    #[derive(Clone, Default)]
+    struct MemoryProxy(Arc<MemoryProxyInner>);
+
+    impl SystemProxyController for MemoryProxy {
+        fn read_snapshot(&self) -> Result<ProxySnapshot, SysError> {
+            self.0
+                .snapshot
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or(SysError::Unsupported("no snapshot"))
+        }
+
+        fn apply(&self, _endpoint: &ProxyEndpoint) -> Result<ProxySnapshot, SysError> {
+            Err(SysError::Unsupported("synthetic test"))
+        }
+
+        fn restore(&self, _snapshot: &ProxySnapshot) -> Result<RestoreOutcome, SysError> {
+            self.0.restores.fetch_add(1, Ordering::SeqCst);
+            *self.0.snapshot.lock().unwrap() = None;
+            Ok(RestoreOutcome::default())
+        }
+
+        fn load_snapshot(&self) -> Result<Option<ProxySnapshot>, SysError> {
+            Ok(self.0.snapshot.lock().unwrap().clone())
+        }
+    }
+
+    struct NoTun;
+
+    impl TunController for NoTun {
+        fn is_installed(&self) -> Result<bool, SysError> {
+            Ok(false)
+        }
+
+        fn start(&self, _config_path: &str, _data_root: &str) -> Result<TunStatus, SysError> {
+            Err(SysError::Unsupported("synthetic test"))
+        }
+
+        fn stop(&self) -> Result<(), SysError> {
+            Ok(())
+        }
+
+        fn status(&self) -> Result<TunStatus, SysError> {
+            Ok(TunStatus::default())
+        }
+    }
+
+    struct SyntheticState {
+        state: AppState,
+        root: TempRoot,
+        proxy: MemoryProxy,
+    }
+
+    impl std::ops::Deref for SyntheticState {
+        type Target = AppState;
+
+        fn deref(&self) -> &AppState {
+            &self.state
+        }
+    }
+
+    impl SyntheticState {
+        fn new(tag: &str) -> Self {
+            let root = TempRoot::new(tag);
+            let km = KernelManager::new(
+                root.0.clone(),
+                root.0.join("cores").join("v1.19.36").join("mihomo.exe"),
+            );
+            let workflow = Arc::new(Workflow::new(root.0.clone(), km));
+            let stats = Arc::new(traffic_stats::TrafficStats::open(&root.0));
+            let mut rings = obs::Rings::default();
+            rings.stats = Some(Arc::clone(&stats));
+            let proxy = MemoryProxy::default();
+            let state = AppState {
+                workflow,
+                mode: Mutex::new(ModeMachine::new()),
+                mode_op: Mutex::new(()),
+                shutting_down: AtomicBool::new(false),
+                shutdown_started: AtomicBool::new(false),
+                shutdown_finished: AtomicBool::new(false),
+                quit_exit_code: AtomicI32::new(0),
+                quit_worker_spawned: AtomicBool::new(false),
+                mode_switches: AtomicUsize::new(0),
+                proxy: Box::new(proxy.clone()),
+                tun: Box::new(NoTun),
+                obs: Arc::new(Mutex::new(rings)),
+                collectors: obs::CollectorHandle::new(),
+                prefs: Mutex::new(prefs::AppPrefs::default()),
+                stats,
+                app_updater: Arc::new(app_update::AppUpdater::new(
+                    root.0.clone(),
+                    root.0.join("install"),
+                )),
+                pending_main_bounds: Mutex::new(None),
+                bounds_seq: AtomicU64::new(0),
+                bounds_flushing: AtomicBool::new(false),
+                main_window_ready: AtomicBool::new(false),
+            };
+            Self { state, root, proxy }
+        }
+
+        /// Simulate a running controller endpoint without spawning a process
+        /// or touching TUN hooks / pipes.
+        fn serve_external(&self, port: u16, secret: &str) {
+            let km = &self.state.workflow.kernel;
+            km.set_external_controller(port, secret.to_string());
+            let mut m = km.machine();
+            if m.state() != KernelState::Running {
+                let _ = m.transition(KernelState::Running);
+            }
+        }
+    }
+
+    impl Drop for SyntheticState {
+        fn drop(&mut self) {
+            self.state.collectors.stop();
+            self.state.workflow.kernel.clear_external_controller();
+        }
+    }
+
+    struct FakeController {
+        port: u16,
+        connected: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    fn write_ws_text(stream: &mut std::net::TcpStream, json: &str) -> std::io::Result<()> {
+        let bytes = json.as_bytes();
+        assert!(bytes.len() < 126);
+        stream.write_all(&[0x81u8, bytes.len() as u8])?;
+        stream.write_all(bytes)?;
+        stream.flush()
+    }
+
+    impl FakeController {
+        /// Loopback-only controller serving `/traffic` and `/logs` frames.
+        fn start(up: u64, down: u64, log_msg: &str) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let connected = Arc::new(AtomicUsize::new(0));
+            let connected_srv = Arc::clone(&connected);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+            let traffic_json = format!("{{\"up\":{up},\"down\":{down}}}");
+            let log_json = format!("{{\"type\":\"info\",\"payload\":\"msg={log_msg}\"}}");
+            let handle = std::thread::spawn(move || {
+                let mut sockets: Vec<(std::net::TcpStream, bool)> = Vec::new();
+                let mut last_send = Instant::now();
+                while !stop_srv.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            s.set_nonblocking(false).unwrap();
+                            s.set_read_timeout(Some(Duration::from_millis(200)))
+                                .unwrap();
+                            s.set_write_timeout(Some(Duration::from_secs(2)))
+                                .unwrap();
+                            let mut req = Vec::new();
+                            let mut buf = [0u8; 1024];
+                            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                match s.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                                }
+                            }
+                            let is_traffic = req.starts_with(b"GET /traffic ");
+                            let is_logs = req.starts_with(b"GET /logs");
+                            if is_traffic || is_logs {
+                                s.write_all(
+                                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                                )
+                                .unwrap();
+                                sockets.push((s, is_traffic));
+                                connected_srv.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(_) => break,
+                    }
+                    if last_send.elapsed() >= Duration::from_millis(40) {
+                        sockets.retain_mut(|(s, is_traffic)| {
+                            let json = if *is_traffic { &traffic_json } else { &log_json };
+                            write_ws_text(s, json).is_ok()
+                        });
+                        last_send = Instant::now();
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            Self {
+                port,
+                connected,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for FakeController {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn make_report(
+        ok: bool,
+        rollback_failed: bool,
+        error: Option<&str>,
+    ) -> crate::workflow::UpdateReport {
+        crate::workflow::UpdateReport {
+            profile_id: "synthetic".to_string(),
+            version: None,
+            kind: None,
+            outcome: crate::kernel::ApplyOutcome {
+                ok,
+                version: None,
+                gates: Vec::new(),
+                error: error.map(str::to_string),
+                rollback_failed,
+            },
+            error: error.map(str::to_string),
+        }
+    }
+
+    fn write_core_binary(root: &std::path::Path, version: &str) -> PathBuf {
+        let dir = root.join("cores").join(version);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("mihomo.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        exe
+    }
+
+    fn assert_collects_from(s: &SyntheticState, up: u64, down: u64, log_substr: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let traffic = obs::traffic_snapshot(&s.obs, 10);
+            let logs = obs::logs_snapshot(&s.obs, 10);
+            let has_traffic = traffic.iter().any(|p| p.up == up && p.down == down);
+            let has_log = logs.iter().any(|l| l.payload.contains(log_substr));
+            if has_traffic && has_log {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected synthetic traffic ({up},{down}) and log {log_substr}; got traffic={:?}, logs={:?}",
+                traffic.last(),
+                logs.last().map(|l| &l.payload)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn obs_autostart_style_attach_starts_collectors_and_prunes_once_under_held_lock() {
+        let s = SyntheticState::new("autostart");
+        let old_dir = s.root.0.join("cores").join("v1.19.34");
+        write_core_binary(&s.root.0, "v1.19.34");
+        write_core_binary(&s.root.0, "v1.19.36");
+
+        // Nothing running yet: attach must not start sessions or prune.
+        assert!(!s.collectors.is_active());
+        commands::attach_obs_after_locked(&s, &make_report(true, false, None));
+        assert!(!s.collectors.is_active());
+        assert!(old_dir.join("mihomo.exe").is_file());
+
+        // Simulate the kernel started by autostart's `ensure_running`.
+        let fake = FakeController::start(11, 22, "autostart-up");
+        s.serve_external(fake.port, "secret-a");
+
+        // Same shape as spawn_autostart: mode_op is ALREADY held, so the helper
+        // must not re-acquire `mode_op` or call non-locked cleanup.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _op = s.begin_mode_op();
+            let report = make_report(true, false, None);
+            commands::attach_obs_after_locked(&s, &report);
+            let active = s.collectors.is_active();
+            let old_pruned = !old_dir.join("mihomo.exe").exists();
+            drop(_op);
+            let _ = tx.send((s, active, old_pruned));
+        });
+        let (s, active, old_pruned) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("attach_obs_after_locked must not deadlock while holding mode_op");
+        handle.join().unwrap();
+
+        assert!(active, "autostart success must start collectors");
+        assert!(old_pruned, "verified controller prunes older versions once");
+        assert!(s.root.0.join("cores").join("v1.19.36").join("mihomo.exe").is_file());
+        assert_collects_from(&s, 11, 22, "autostart-up");
+        assert!(fake.connected.load(Ordering::SeqCst) >= 2);
+
+        // Idempotent repeated attach on the same kernel keeps the session.
+        commands::attach_collectors(&s);
+        assert!(s.collectors.is_active());
+
+        // Degraded-recovery branch shape: ensure_running returned a failed
+        // report, but `recover_failed_kernel_after_launch` brought an older
+        // controller up. Direct `attach_collectors` (no `report`) attaches and
+        // prunes without re-checking `report.outcome` or deadlocking.
+        s.collectors.stop();
+        let fallback = FakeController::start(31, 32, "fallback-up");
+        s.serve_external(fallback.port, "secret-fallback");
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let handle2 = std::thread::spawn(move || {
+            let _op = s.begin_mode_op();
+            commands::attach_collectors(&s);
+            let active = s.collectors.is_active();
+            drop(_op);
+            let _ = tx2.send((s, active));
+        });
+        let (s, active) = rx2
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fallback attach must not deadlock");
+        handle2.join().unwrap();
+        assert!(active);
+        assert_collects_from(&s, 31, 32, "fallback-up");
+    }
+
+    #[test]
+    fn obs_tray_rollback_reattaches_and_failed_rollback_converges_without_deadlock() {
+        let s = SyntheticState::new("tray");
+        let first = FakeController::start(101, 102, "first-instance");
+        s.serve_external(first.port, "secret-1");
+
+        // Tray start success path (apply_outside_webview takes mode_op itself).
+        apply_outside_webview(&s, "tray kernel start", || make_report(true, false, None));
+        assert!(s.collectors.is_active());
+        assert_collects_from(&s, 101, 102, "first-instance");
+
+        // Candidate apply fails; rollback restarts the previous kernel on a
+        // NEW controller port/secret.
+        let second = FakeController::start(201, 202, "rolled-back-instance");
+        apply_outside_webview(&s, "tray kernel restart", || {
+            s.serve_external(second.port, "secret-2");
+            make_report(false, false, Some("candidate failed; rolled back"))
+        });
+        assert!(
+            s.collectors.is_active(),
+            "successful rollback with a running kernel must re-attach collectors"
+        );
+        assert_collects_from(&s, 201, 202, "rolled-back-instance");
+
+        // Rollback succeeded by stopping (nothing was running before): stop
+        // collectors without touching kernel binaries.
+        write_core_binary(&s.root.0, "v1.19.34");
+        write_core_binary(&s.root.0, "v1.19.36");
+        apply_outside_webview(&s, "tray kernel start", || {
+            s.state.workflow.kernel.clear_external_controller();
+            make_report(false, false, Some("start failed"))
+        });
+        assert!(!s.collectors.is_active());
+        assert!(s.root.0.join("cores").join("v1.19.34").join("mihomo.exe").is_file());
+
+        // Failed rollback (rollback_failed=true): locked cleanup runs, stops
+        // collectors, restores snapshot via memory proxy, converges to Direct.
+        s.serve_external(second.port, "secret-2");
+        s.proxy.0.snapshot.lock().unwrap().replace(ProxySnapshot {
+            phase: "written".to_string(),
+            fields: vec!["ProxyEnable".to_string()],
+            original: vec![("ProxyEnable".to_string(), Some("0".to_string()))],
+            written: vec![("ProxyEnable".to_string(), "1".to_string())],
+            previous_written: Vec::new(),
+            port: Some(7890),
+            session_id: None,
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let proxy = s.proxy.clone();
+        let handle = std::thread::spawn(move || {
+            apply_outside_webview(&s, "tray refresh", || {
+                make_report(false, true, Some("rollback failed"))
+            });
+            let active = s.collectors.is_active();
+            let mode = s.mode_machine().mode();
+            let remembered = s.prefs_snapshot().last_mode;
+            let _ = tx.send((s, active, mode, remembered));
+        });
+        let (_s, active, mode, remembered) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("tray failed-rollback cleanup must not deadlock");
+        handle.join().unwrap();
+
+        assert!(!active);
+        assert_eq!(mode, ProxyMode::Direct);
+        assert_eq!(remembered, ProxyMode::Direct);
+        assert_eq!(proxy.0.restores.load(Ordering::SeqCst), 1);
+        assert!(proxy.0.snapshot.lock().unwrap().is_none());
     }
 }

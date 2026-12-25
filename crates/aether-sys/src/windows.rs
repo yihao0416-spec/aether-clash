@@ -373,6 +373,319 @@ impl WindowsProxyController {
     }
 }
 
+/// Storage/registry side effects behind `WindowsProxyController`'s snapshot
+/// protocol. Kept as a small seam so the failure/rollback state machine can be
+/// exercised against an in-memory registry (never the real HKCU) in tests.
+trait ProxyIo {
+    fn read_fields(&self) -> Result<FieldMap, SysError>;
+    fn write_field(&self, field: &str, value: Option<&str>) -> Result<(), SysError>;
+    fn notify(&self);
+    fn load_saved(&self) -> Result<Option<ProxySnapshot>, SysError>;
+    fn save_snapshot(&self, snap: &ProxySnapshot) -> Result<(), SysError>;
+    fn clear_saved(&self) -> Result<(), SysError>;
+}
+
+struct RegistryProxyIo<'a> {
+    owner: &'a WindowsProxyController,
+}
+
+impl ProxyIo for RegistryProxyIo<'_> {
+    fn read_fields(&self) -> Result<FieldMap, SysError> {
+        read_field_map()
+    }
+
+    fn write_field(&self, field: &str, value: Option<&str>) -> Result<(), SysError> {
+        write_field(field, value)
+    }
+
+    fn notify(&self) {
+        notify_wininet();
+    }
+
+    fn load_saved(&self) -> Result<Option<ProxySnapshot>, SysError> {
+        self.owner.load_persisted()
+    }
+
+    fn save_snapshot(&self, snap: &ProxySnapshot) -> Result<(), SysError> {
+        self.owner.persist_snapshot(snap)
+    }
+
+    fn clear_saved(&self) -> Result<(), SysError> {
+        self.owner.clear_snapshot()
+    }
+}
+
+fn field_value<'a>(map: &'a FieldMap, field: &str) -> Option<&'a str> {
+    map.get(field).and_then(|v| v.as_deref())
+}
+
+/// Preserve the original pre-app values when a snapshot from an earlier apply
+/// was never restored (e.g. the process crashed or a previous apply failed to
+/// roll back completely and left proxy values in the registry).
+///
+/// For each field, an existing snapshot's `original` is carried forward only
+/// while the live value is still either that original or what the earlier apply
+/// wrote. A value changed by the user / another program in the meantime is
+/// respected and becomes the new baseline.
+fn carry_forward_originals(snapshot: &mut ProxySnapshot, current: &FieldMap, previous: &ProxySnapshot) {
+    for (field, orig) in &mut snapshot.original {
+        let cur = field_value(current, field);
+        let prev_orig = previous.original_of(field).flatten();
+        let prev_written = previous.written_of(field);
+        let still_ours = cur == prev_orig || (prev_written.is_some() && cur == prev_written);
+        if still_ours {
+            *orig = prev_orig.map(|s| s.to_string());
+        }
+        // Remember values an earlier un-restored snapshot of ours wrote for
+        // this field so plan_restore knows they are ours, not a 3rd-party
+        // takeover (e.g. 127.0.0.1:7890 when moving to 7891).
+        let target_now = snapshot
+            .written
+            .iter()
+            .find(|(f, _)| f == field)
+            .map(|(_, v)| v.as_str());
+        let mut candidates: Vec<&str> = Vec::new();
+        if let Some(prev_w) = prev_written {
+            candidates.push(prev_w);
+        }
+        for (f, prev_w) in &previous.previous_written {
+            if f == field {
+                candidates.push(prev_w.as_str());
+            }
+        }
+        for prev_w in candidates {
+            if target_now != Some(prev_w)
+                && prev_orig != Some(prev_w)
+                && !snapshot
+                    .previous_written
+                    .iter()
+                    .any(|(f, v)| f == field && v == prev_w)
+            {
+                snapshot.previous_written.push((field.clone(), prev_w.to_string()));
+            }
+        }
+    }
+}
+
+fn original_value(snapshot: &ProxySnapshot, field: &str) -> Option<String> {
+    snapshot.original_of(field).flatten().map(|s| s.to_string())
+}
+
+/// Best-effort rollback after `apply` failed part-way (write error, read-back
+/// mismatch/error, or failing to persist `phase=written`).
+///
+/// Never leaves the registry half-written silently:
+/// * restores every field we own (fields taken over externally in the meantime
+///   are left alone when a current read is available);
+/// * retries individual field writes and **always** notifies WinINet;
+/// * verifies by reading the fields back;
+/// * on success removes the snapshot; on failure **keeps** the persisted
+///   `intent` snapshot so startup recovery / `--reset-proxy` / `reset_proxy`
+///   can still finish the job, and says so in the returned error.
+fn rollback_apply(io: &dyn ProxyIo, snapshot: &ProxySnapshot, reason: &str) -> SysError {
+    let writes: Vec<(String, Option<String>)> = match io.read_fields() {
+        Ok(now) => plan_restore(&now, snapshot).writes,
+        // Could not read current values: write every recorded original back so
+        // no field is left pointing at a proxy we failed to bring up.
+        Err(_) => snapshot
+            .fields
+            .iter()
+            .map(|f| (f.clone(), original_value(snapshot, f)))
+            .collect(),
+    };
+
+    let mut write_errors: Vec<String> = Vec::new();
+    for (field, target) in &writes {
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match io.write_field(field, target.as_deref()) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            write_errors.push(format!("{field}: {e}"));
+        }
+    }
+    // Always refresh WinINet, even when some writes failed: fields that did
+    // revert must not keep serving the broken proxy from WinINet's cache.
+    io.notify();
+
+    let mut remaining: Vec<String> = Vec::new();
+    match io.read_fields() {
+        Ok(after) => {
+            for (field, _) in plan_restore(&after, snapshot).writes {
+                remaining.push(format!("{field} did not revert to its original value"));
+            }
+        }
+        Err(e) => remaining.push(format!("could not verify rollback: {e}")),
+    }
+    remaining.extend(write_errors);
+
+    if remaining.is_empty() {
+        // Registry is back at its original values; a stale snapshot left on
+        // disk would be a harmless no-op on next restore, but clear it cleanly.
+        if let Err(e) = io.clear_saved() {
+            return SysError::Os(format!(
+                "{reason}; registry rolled back, but clearing the proxy snapshot failed ({e}); the leftover snapshot is a no-op on recovery"
+            ));
+        }
+        return SysError::Os(format!(
+            "{reason}; system proxy was rolled back to its previous values"
+        ));
+    }
+
+    SysError::Os(format!(
+        "{reason}; system proxy rollback was incomplete ({}) — the original proxy snapshot was kept on disk for startup recovery or reset-proxy",
+        remaining.join("; ")
+    ))
+}
+
+fn apply_with(io: &dyn ProxyIo, endpoint: &ProxyEndpoint, session: &str) -> Result<ProxySnapshot, SysError> {
+    let current = io.read_fields()?;
+    // Refuse to overwrite an unreadable/corrupt snapshot: it may be the only
+    // remaining record of the user's pre-app proxy settings.
+    let existing = io.load_saved().map_err(|e| {
+        SysError::Os(format!(
+            "refusing to overwrite an unreadable existing proxy snapshot ({e}); run reset-proxy or remove the snapshot after checking system proxy settings"
+        ))
+    })?;
+
+    let mut snapshot = build_intent_snapshot(&current, endpoint.port, session);
+    if let Some(previous) = existing.as_ref() {
+        carry_forward_originals(&mut snapshot, &current, previous);
+    }
+
+    // 1) Persist intent BEFORE touching the registry (keeps prior snapshot
+    //    intact if this write itself fails, thanks to atomic_write).
+    io.save_snapshot(&snapshot)?;
+
+    // 2) Write pending fields; any write error rolls back everything we touched.
+    let pending = plan_apply(&current, &snapshot.written);
+    for (field, value) in &pending {
+        if let Err(err) = io.write_field(field, Some(value.as_str())) {
+            return Err(rollback_apply(
+                io,
+                &snapshot,
+                &format!("writing {field} failed: {err}"),
+            ));
+        }
+    }
+    io.notify();
+
+    // 3) Read back and verify; failure here also rolls back instead of leaving
+    //    an unmanaged proxy behind while the caller falls back to Direct.
+    match io.read_fields() {
+        Ok(after) => {
+            let mismatched: Vec<&str> = snapshot
+                .written
+                .iter()
+                .filter(|(field, target)| field_value(&after, field) != Some(target.as_str()))
+                .map(|(field, _)| field.as_str())
+                .collect();
+            if !mismatched.is_empty() {
+                return Err(rollback_apply(
+                    io,
+                    &snapshot,
+                    &format!(
+                        "registry read-back did not match the written proxy values ({})",
+                        mismatched.join(", ")
+                    ),
+                ));
+            }
+        }
+        Err(e) => {
+            return Err(rollback_apply(
+                io,
+                &snapshot,
+                &format!("reading system proxy settings back failed: {e}"),
+            ));
+        }
+    }
+
+    // 4) Only promote to phase=written after confirmation. If this final write
+    //    fails, roll the registry back too — never report failure while leaving
+    //    the system proxy pointing at our port with a stale snapshot.
+    let mut written = snapshot.clone();
+    written.phase = "written".to_string();
+    if let Err(e) = io.save_snapshot(&written) {
+        return Err(rollback_apply(
+            io,
+            &snapshot,
+            &format!("persisting the confirmed proxy snapshot failed: {e}"),
+        ));
+    }
+    Ok(written)
+}
+
+fn restore_with(io: &dyn ProxyIo, snapshot: &ProxySnapshot) -> Result<RestoreOutcome, SysError> {
+    let current = io.read_fields()?;
+    let plan = plan_restore(&current, snapshot);
+
+    // Try EVERY field, never abort on the first error; always notify WinINet
+    // afterwards so partially restored fields take effect immediately.
+    let mut failed: Vec<String> = Vec::new();
+    for (field, original) in &plan.writes {
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match io.write_field(field, original.as_deref()) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            failed.push(format!("{field}: {e}"));
+        }
+    }
+    if !plan.writes.is_empty() {
+        io.notify();
+    }
+    if !failed.is_empty() {
+        // Keep the snapshot so a later restore / reset-proxy can finish.
+        return Err(SysError::Os(format!(
+            "some proxy fields could not be restored ({}) — snapshot kept for retry",
+            failed.join("; ")
+        )));
+    }
+
+    // Confirm restoration before clearing the snapshot file. Taken-over fields
+    // are external property and count as settled (left untouched by policy).
+    let after = io.read_fields().map_err(|e| {
+        SysError::Os(format!(
+            "restored fields could not be verified ({e}) — snapshot kept for retry"
+        ))
+    })?;
+    let remaining = plan_restore(&after, snapshot).writes;
+    if !remaining.is_empty() {
+        let names: Vec<&str> = remaining.iter().map(|(f, _)| f.as_str()).collect();
+        return Err(SysError::Os(format!(
+            "proxy fields still differ after restore ({}) — snapshot kept for retry",
+            names.join(", ")
+        )));
+    }
+
+    // Registry is verified clean; failing to delete the file is non-fatal (the
+    // leftover snapshot now restores as a no-op).
+    let cleared = io.clear_saved().is_ok();
+    Ok(RestoreOutcome::from_plan(&plan, cleared))
+}
+
 fn default_snapshot_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -381,9 +694,12 @@ fn default_snapshot_path() -> PathBuf {
 }
 
 fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), SysError> {
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     fs::write(&tmp, bytes).map_err(|e| SysError::Os(format!("write tmp snapshot: {e}")))?;
-    fs::rename(&tmp, path).map_err(|e| SysError::Os(format!("rename snapshot: {e}")))
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        SysError::Os(format!("rename snapshot: {e}"))
+    })
 }
 
 impl SystemProxyController for WindowsProxyController {
@@ -402,59 +718,12 @@ impl SystemProxyController for WindowsProxyController {
     }
 
     fn apply(&self, endpoint: &ProxyEndpoint) -> Result<ProxySnapshot, SysError> {
-        let current = read_field_map()?;
         let session = format!("s-{}", std::process::id());
-        // 1) Persist the intent snapshot (phase = intent) BEFORE touching the registry.
-        let snapshot = build_intent_snapshot(&current, endpoint.port, &session);
-        self.persist_snapshot(&snapshot)?;
-
-        // 2) Write only the fields that are not already at their target value.
-        let pending = plan_apply(&current, &snapshot.written);
-        for (field, value) in &pending {
-            if let Err(err) = write_field(field, Some(value.as_str())) {
-                // Roll back whatever we already wrote (per-field, using the snapshot).
-                let now = read_field_map()?;
-                let plan = plan_restore(&now, &snapshot);
-                for (f, orig) in &plan.writes {
-                    let _ = write_field(f, orig.as_deref());
-                }
-                notify_wininet();
-                return Err(err);
-            }
-        }
-        notify_wininet();
-
-        // 3) Read back and confirm; only then promote to phase = written.
-        let after = read_field_map()?;
-        let mut all_ok = true;
-        for (field, target) in &snapshot.written {
-            let now = after.get(field).and_then(|v| v.as_deref());
-            if now != Some(target.as_str()) {
-                all_ok = false;
-            }
-        }
-        if !all_ok {
-            return Err(SysError::Os(
-                "registry read-back did not match the written proxy values".to_string(),
-            ));
-        }
-        let mut written = snapshot;
-        written.phase = "written".to_string();
-        self.persist_snapshot(&written)?;
-        Ok(written)
+        apply_with(&RegistryProxyIo { owner: self }, endpoint, &session)
     }
 
     fn restore(&self, snapshot: &ProxySnapshot) -> Result<RestoreOutcome, SysError> {
-        let current = read_field_map()?;
-        let plan = plan_restore(&current, snapshot);
-        for (field, original) in &plan.writes {
-            write_field(field, original.as_deref())?;
-        }
-        if !plan.writes.is_empty() {
-            notify_wininet();
-        }
-        self.clear_snapshot()?;
-        Ok(RestoreOutcome::from_plan(&plan, true))
+        restore_with(&RegistryProxyIo { owner: self }, snapshot)
     }
 
     fn load_snapshot(&self) -> Result<Option<ProxySnapshot>, SysError> {
@@ -704,5 +973,391 @@ mod tests {
         assert!(!a.is_empty());
         assert_ne!(a, b, "two START attempts must never share a token");
         assert!(!a.contains(['\t', '\n', '\r']), "token must survive the line protocol: {a:?}");
+    }
+
+    // -----------------------------------------------------------------------
+    // In-memory system proxy backend: tests the real apply/restore state
+    // machine above without ever touching the machine's HKCU registry.
+    // -----------------------------------------------------------------------
+    mod proxy_io_tests {
+        use super::*;
+        use std::cell::{Cell, RefCell};
+        use std::collections::HashSet;
+
+        struct MockIo {
+            fields: RefCell<FieldMap>,
+            saved: RefCell<Option<ProxySnapshot>>,
+            fail_load: Cell<bool>,
+            /// Call indices (1-based) on which read_fields fails.
+            fail_read_at: RefCell<Vec<usize>>,
+            read_calls: Cell<usize>,
+            /// Permanently failing field writes.
+            fail_write_fields: RefCell<HashSet<String>>,
+            /// Transient write failures remaining per field.
+            transient_write_failures: RefCell<Vec<(String, usize)>>,
+            save_calls: Cell<usize>,
+            fail_save_at: RefCell<Vec<usize>>,
+            fail_clear: Cell<bool>,
+            notify_count: Cell<usize>,
+            /// Simulate an external program overwriting a field on the Nth write.
+            external_override: RefCell<Option<(usize, String, Option<String>)>>,
+            write_calls: Cell<usize>,
+        }
+
+        impl MockIo {
+            fn clean() -> Self {
+                Self {
+                    fields: RefCell::new(
+                        [
+                            (FIELD_PROXY_ENABLE.to_string(), Some("0".to_string())),
+                            (FIELD_PROXY_SERVER.to_string(), Some("10.0.0.1:8080".to_string())),
+                            (FIELD_PROXY_OVERRIDE.to_string(), None),
+                            ("AutoConfigURL".to_string(), Some("http://pac/x".to_string())),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    ),
+                    saved: RefCell::new(None),
+                    fail_load: Cell::new(false),
+                    fail_read_at: RefCell::new(Vec::new()),
+                    read_calls: Cell::new(0),
+                    fail_write_fields: RefCell::new(HashSet::new()),
+                    transient_write_failures: RefCell::new(Vec::new()),
+                    save_calls: Cell::new(0),
+                    fail_save_at: RefCell::new(Vec::new()),
+                    fail_clear: Cell::new(false),
+                    notify_count: Cell::new(0),
+                    external_override: RefCell::new(None),
+                    write_calls: Cell::new(0),
+                }
+            }
+
+            fn val(&self, field: &str) -> Option<String> {
+                self.fields.borrow().get(field).cloned().flatten()
+            }
+
+            fn assert_restored(&self) {
+                assert_eq!(self.val(FIELD_PROXY_ENABLE).as_deref(), Some("0"));
+                assert_eq!(self.val(FIELD_PROXY_SERVER).as_deref(), Some("10.0.0.1:8080"));
+                assert_eq!(self.val(FIELD_PROXY_OVERRIDE), None);
+                assert_eq!(self.val("AutoConfigURL").as_deref(), Some("http://pac/x"));
+            }
+        }
+
+        impl ProxyIo for MockIo {
+            fn read_fields(&self) -> Result<FieldMap, SysError> {
+                let n = self.read_calls.get() + 1;
+                self.read_calls.set(n);
+                if self.fail_read_at.borrow().contains(&n) {
+                    return Err(SysError::Os(format!("injected read failure #{n}")));
+                }
+                Ok(self.fields.borrow().clone())
+            }
+
+            fn write_field(&self, field: &str, value: Option<&str>) -> Result<(), SysError> {
+                if self.fail_write_fields.borrow().contains(field) {
+                    return Err(SysError::Os(format!("injected permanent write failure on {field}")));
+                }
+                let mut trans = self.transient_write_failures.borrow_mut();
+                if let Some(pos) = trans.iter().position(|(f, left)| f == field && *left > 0) {
+                    trans[pos].1 -= 1;
+                    return Err(SysError::Os(format!("injected transient write failure on {field}")));
+                }
+                drop(trans);
+                let w = self.write_calls.get() + 1;
+                self.write_calls.set(w);
+                self.fields
+                    .borrow_mut()
+                    .insert(field.to_string(), value.map(|s| s.to_string()));
+                if let Some((at, ref f, ref v)) = *self.external_override.borrow() {
+                    if w == at {
+                        self.fields.borrow_mut().insert(f.clone(), v.clone());
+                    }
+                }
+                Ok(())
+            }
+
+            fn notify(&self) {
+                self.notify_count.set(self.notify_count.get() + 1);
+            }
+
+            fn load_saved(&self) -> Result<Option<ProxySnapshot>, SysError> {
+                if self.fail_load.get() {
+                    return Err(SysError::Os("injected corrupt snapshot read".to_string()));
+                }
+                Ok(self.saved.borrow().clone())
+            }
+
+            fn save_snapshot(&self, snap: &ProxySnapshot) -> Result<(), SysError> {
+                let n = self.save_calls.get() + 1;
+                self.save_calls.set(n);
+                if self.fail_save_at.borrow().contains(&n) {
+                    return Err(SysError::Os(format!("injected save failure #{n}")));
+                }
+                *self.saved.borrow_mut() = Some(snap.clone());
+                Ok(())
+            }
+
+            fn clear_saved(&self) -> Result<(), SysError> {
+                if self.fail_clear.get() {
+                    return Err(SysError::Os("injected clear failure".to_string()));
+                }
+                *self.saved.borrow_mut() = None;
+                Ok(())
+            }
+        }
+
+        fn ep(port: u16) -> ProxyEndpoint {
+            ProxyEndpoint::loopback(port)
+        }
+
+        #[test]
+        fn apply_persists_intent_then_written_and_restores_cleanly() {
+            let io = MockIo::clean();
+            let written = apply_with(&io, &ep(7890), "s1").expect("apply");
+            assert_eq!(written.phase, "written");
+            assert_eq!(io.val(FIELD_PROXY_ENABLE).as_deref(), Some("1"));
+            assert_eq!(io.val(FIELD_PROXY_SERVER).as_deref(), Some("127.0.0.1:7890"));
+            assert_eq!(
+                written.original_of(FIELD_PROXY_SERVER),
+                Some(Some("10.0.0.1:8080"))
+            );
+            let outcome = restore_with(&io, &written).expect("restore");
+            assert!(outcome.snapshot_cleared);
+            assert!(!outcome.has_external_owner());
+            assert!(io.saved.borrow().is_none());
+            io.assert_restored();
+        }
+
+        #[test]
+        fn write_failure_midway_rolls_back_registry_and_clears_snapshot() {
+            let io = MockIo::clean();
+            // ProxyEnable writes first, ProxyServer fails -> ProxyEnable must revert.
+            io.fail_write_fields.borrow_mut().insert(FIELD_PROXY_SERVER.to_string());
+            let err = apply_with(&io, &ep(7890), "s1").expect_err("apply must fail");
+            assert!(err.to_string().contains("rolled back"), "unexpected error: {err}");
+            io.assert_restored();
+            assert!(io.saved.borrow().is_none(), "clean rollback must clear snapshot");
+            assert_eq!(io.notify_count.get(), 1, "WinINet notified after rollback (notify after failed apply never ran)");
+        }
+
+        #[test]
+        fn readback_mismatch_rolls_back_instead_of_leaving_unmanaged_proxy() {
+            let io = MockIo::clean();
+            // Read #2 is the post-write verification read: return a wrong
+            // ProxyServer there while the registry itself holds what we wrote.
+            let io = TamperReadOnce { inner: io };
+            let err = apply_with(&io, &ep(7890), "s1").expect_err("read-back mismatch must fail");
+            assert!(err.to_string().contains("read-back"), "unexpected error: {err}");
+            assert_eq!(io.inner.val(FIELD_PROXY_ENABLE).as_deref(), Some("0"));
+            assert_eq!(io.inner.val(FIELD_PROXY_SERVER).as_deref(), Some("10.0.0.1:8080"));
+            assert_eq!(io.inner.val(FIELD_PROXY_OVERRIDE), None);
+            assert!(io.inner.saved.borrow().is_none(), "rolled-back snapshot cleared");
+        }
+
+        /// Wrapper that returns a wrong ProxyServer on read #2 (verification)
+        /// while keeping the underlying registry clean for rollback.
+        struct TamperReadOnce {
+            inner: MockIo,
+        }
+        impl ProxyIo for TamperReadOnce {
+            fn read_fields(&self) -> Result<FieldMap, SysError> {
+                let mut m = self.inner.read_fields()?;
+                if self.inner.read_calls.get() == 2 {
+                    m.insert(FIELD_PROXY_SERVER.to_string(), Some("127.0.0.1:1".to_string()));
+                }
+                Ok(m)
+            }
+            fn write_field(&self, field: &str, value: Option<&str>) -> Result<(), SysError> {
+                self.inner.write_field(field, value)
+            }
+            fn notify(&self) {
+                self.inner.notify()
+            }
+            fn load_saved(&self) -> Result<Option<ProxySnapshot>, SysError> {
+                self.inner.load_saved()
+            }
+            fn save_snapshot(&self, snap: &ProxySnapshot) -> Result<(), SysError> {
+                self.inner.save_snapshot(snap)
+            }
+            fn clear_saved(&self) -> Result<(), SysError> {
+                self.inner.clear_saved()
+            }
+        }
+
+        #[test]
+        fn readback_read_error_rolls_back_and_restores_proxy() {
+            let io = MockIo::clean();
+            // Read #1 = pre-apply snapshot, read #2 = post-write verification read.
+            io.fail_read_at.borrow_mut().push(2);
+            let err = apply_with(&io, &ep(7890), "s1").expect_err("read error must fail apply");
+            assert!(err.to_string().contains("rolled back"), "unexpected error: {err}");
+            io.assert_restored();
+            assert!(io.saved.borrow().is_none());
+        }
+
+        #[test]
+        fn final_written_phase_save_failure_rolls_back_registry() {
+            let io = MockIo::clean();
+            // Save #1 = intent (succeeds), save #2 = written (fails).
+            io.fail_save_at.borrow_mut().push(2);
+            let err = apply_with(&io, &ep(7890), "s1").expect_err("final persist failure must fail");
+            assert!(err.to_string().contains("rolled back"), "unexpected error: {err}");
+            io.assert_restored();
+            assert!(io.saved.borrow().is_none());
+        }
+
+        #[test]
+        fn incomplete_rollback_keeps_intent_snapshot_for_startup_recovery() {
+            let io = MockIo::clean();
+            io.fail_save_at.borrow_mut().push(2); // final written save fails
+            // ProxyEnable can be written once (apply), then permanently fails
+            // during rollback -> ProxyEnable stays 1, snapshot must be kept.
+            struct FailEnableOnRollback(MockIo);
+            impl ProxyIo for FailEnableOnRollback {
+                fn read_fields(&self) -> Result<FieldMap, SysError> {
+                    self.0.read_fields()
+                }
+                fn write_field(&self, field: &str, value: Option<&str>) -> Result<(), SysError> {
+                    if field == FIELD_PROXY_ENABLE && value == Some("0") {
+                        return Err(SysError::Os("policy locks ProxyEnable".to_string()));
+                    }
+                    self.0.write_field(field, value)
+                }
+                fn notify(&self) {
+                    self.0.notify()
+                }
+                fn load_saved(&self) -> Result<Option<ProxySnapshot>, SysError> {
+                    self.0.load_saved()
+                }
+                fn save_snapshot(&self, snap: &ProxySnapshot) -> Result<(), SysError> {
+                    self.0.save_snapshot(snap)
+                }
+                fn clear_saved(&self) -> Result<(), SysError> {
+                    self.0.clear_saved()
+                }
+            }
+            let wrapped = FailEnableOnRollback(io);
+            let err = apply_with(&wrapped, &ep(7890), "s1").expect_err("must fail");
+            assert!(err.to_string().contains("snapshot was kept"), "unexpected error: {err}");
+            // ProxyEnable is still ours (1), other fields reverted; intent snapshot survives.
+            assert_eq!(wrapped.0.val(FIELD_PROXY_ENABLE).as_deref(), Some("1"));
+            assert_eq!(wrapped.0.val(FIELD_PROXY_SERVER).as_deref(), Some("10.0.0.1:8080"));
+            let kept = wrapped.0.saved.borrow().clone().expect("snapshot must be kept");
+            assert_eq!(kept.phase, "intent");
+            assert_eq!(kept.original_of(FIELD_PROXY_ENABLE), Some(Some("0")));
+
+            // Recovery path (restore from kept snapshot) can still clean up once
+            // the policy block is gone: verify it restores ProxyEnable to 0.
+            let outcome = restore_with(&wrapped.0, &kept).expect("recovery restore");
+            assert!(outcome.restored.contains(&FIELD_PROXY_ENABLE.to_string()));
+            assert_eq!(wrapped.0.val(FIELD_PROXY_ENABLE).as_deref(), Some("0"));
+        }
+
+        #[test]
+        fn reapplying_while_snapshot_exists_preserves_true_original_not_proxy_values() {
+            let io = MockIo::clean();
+            // First apply "crashed" (never restored): registry is on port 7890,
+            // snapshot original is 10.0.0.1:8080.
+            apply_with(&io, &ep(7890), "s1").expect("first apply");
+            // Second apply (e.g. port changed after restart or re-enable):
+            apply_with(&io, &ep(7891), "s2").expect("second apply");
+            let saved = io.saved.borrow().clone().unwrap();
+            assert_eq!(saved.original_of(FIELD_PROXY_SERVER), Some(Some("10.0.0.1:8080")));
+            assert_eq!(saved.original_of(FIELD_PROXY_ENABLE), Some(Some("0")));
+            assert_eq!(saved.original_of(FIELD_PROXY_OVERRIDE), Some(None));
+            assert_eq!(io.val(FIELD_PROXY_SERVER).as_deref(), Some("127.0.0.1:7891"));
+            // Restoring after re-apply must go back to 10.0.0.1:8080, NOT 127.0.0.1:7890!
+            restore_with(&io, &saved).expect("restore");
+            io.assert_restored();
+        }
+
+        #[test]
+        fn corrupt_existing_snapshot_is_not_overwritten() {
+            let io = MockIo::clean();
+            io.fail_load.set(true);
+            let err = apply_with(&io, &ep(7890), "s1").expect_err("must refuse to overwrite");
+            assert!(err.to_string().contains("refusing to overwrite"));
+            io.assert_restored();
+            assert_eq!(io.save_calls.get(), 0);
+        }
+
+        #[test]
+        fn failed_rollback_leaves_intent_snapshot_with_true_original_and_recovery_restores_it() {
+            let io = MockIo::clean();
+            // First apply succeeded on 7890, then user changed port to 7891 via a
+            // failing apply that also fails rollback.
+            apply_with(&io, &ep(7890), "s1").expect("first apply");
+            // Next apply: intent saved (save #2); ProxyServer write fails and
+            // ProxyEnable restore also fails so rollback is incomplete.
+            struct LockEnable<'a>(&'a MockIo);
+            impl ProxyIo for LockEnable<'_> {
+                fn read_fields(&self) -> Result<FieldMap, SysError> {
+                    self.0.read_fields()
+                }
+                fn write_field(&self, field: &str, value: Option<&str>) -> Result<(), SysError> {
+                    if field == FIELD_PROXY_SERVER || (field == FIELD_PROXY_ENABLE && value == Some("0")) {
+                        return Err(SysError::Os("injected locked field".to_string()));
+                    }
+                    self.0.write_field(field, value)
+                }
+                fn notify(&self) {
+                    self.0.notify()
+                }
+                fn load_saved(&self) -> Result<Option<ProxySnapshot>, SysError> {
+                    self.0.load_saved()
+                }
+                fn save_snapshot(&self, snap: &ProxySnapshot) -> Result<(), SysError> {
+                    self.0.save_snapshot(snap)
+                }
+                fn clear_saved(&self) -> Result<(), SysError> {
+                    self.0.clear_saved()
+                }
+            }
+            let wrapped = LockEnable(&io);
+            apply_with(&wrapped, &ep(7891), "s2").expect_err("second apply must fail");
+            let kept = io.saved.borrow().clone().expect("intent snapshot kept");
+            // Original is still 10.0.0.1:8080 from the FIRST session, not 127.0.0.1:7890.
+            assert_eq!(kept.original_of(FIELD_PROXY_SERVER), Some(Some("10.0.0.1:8080")));
+            assert_eq!(kept.original_of(FIELD_PROXY_ENABLE), Some(Some("0")));
+
+            // After the transient OS problem clears, recovery restores cleanly.
+            let outcome = restore_with(&io, &kept).expect("recovery restore");
+            assert!(outcome.restored.contains(&FIELD_PROXY_SERVER.to_string()));
+            io.assert_restored();
+            assert!(io.saved.borrow().is_none());
+        }
+
+        #[test]
+        fn restore_continues_after_field_failure_notifies_and_keeps_snapshot() {
+            let io = MockIo::clean();
+            let written = apply_with(&io, &ep(7890), "s1").expect("apply");
+            io.saved.borrow_mut().replace(written.clone());
+            io.fail_write_fields.borrow_mut().insert(FIELD_PROXY_SERVER.to_string());
+            let notifies_before = io.notify_count.get();
+            let err = restore_with(&io, &written).expect_err("restore must report failure");
+            assert!(err.to_string().contains("snapshot kept"), "unexpected error: {err}");
+            // ProxyEnable and ProxyOverride WERE restored despite ProxyServer failing.
+            assert_eq!(io.val(FIELD_PROXY_ENABLE).as_deref(), Some("0"));
+            assert_eq!(io.val(FIELD_PROXY_OVERRIDE), None);
+            assert_eq!(io.val(FIELD_PROXY_SERVER).as_deref(), Some("127.0.0.1:7890"));
+            assert!(io.notify_count.get() > notifies_before, "WinINet notified even on partial restore");
+            assert!(io.saved.borrow().is_some(), "snapshot kept for retry");
+        }
+
+        #[test]
+        fn restore_preserves_external_takover_and_clears_snapshot() {
+            let io = MockIo::clean();
+            let written = apply_with(&io, &ep(7890), "s1").expect("apply");
+            io.fields
+                .borrow_mut()
+                .insert(FIELD_PROXY_SERVER.to_string(), Some("192.168.1.5:8888".to_string()));
+            let outcome = restore_with(&io, &written).expect("restore");
+            assert!(outcome.has_external_owner());
+            assert_eq!(outcome.taken_over, vec![FIELD_PROXY_SERVER.to_string()]);
+            assert_eq!(io.val(FIELD_PROXY_SERVER).as_deref(), Some("192.168.1.5:8888"));
+            assert_eq!(io.val(FIELD_PROXY_ENABLE).as_deref(), Some("0"));
+            assert!(outcome.snapshot_cleared);
+        }
     }
 }
