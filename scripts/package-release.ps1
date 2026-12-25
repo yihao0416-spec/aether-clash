@@ -12,7 +12,8 @@ param(
     [string]$Tag = "v0.1.0",
     [string]$Repo = "yihao0416-spec/aether-clash",
     [switch]$SkipBuild,
-    [switch]$FromTargetRelease
+    [switch]$FromTargetRelease,
+    [switch]$SkipInstaller
 )
 
 Set-StrictMode -Version Latest
@@ -67,6 +68,13 @@ New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 Copy-Item -Force -LiteralPath $desktopExe -Destination (Join-Path $stageDir "AetherClash.exe")
 Copy-Item -Force -LiteralPath $serviceExe -Destination (Join-Path $stageDir "aether-service.exe")
 
+foreach ($doc in @("LICENSE", "THIRD-PARTY-NOTICES.md")) {
+    $srcDoc = Join-Path $repoRoot $doc
+    if (Test-Path -LiteralPath $srcDoc) {
+        Copy-Item -Force -LiteralPath $srcDoc -Destination (Join-Path $stageDir $doc)
+    }
+}
+
 $coreCandidates = @(
     (Join-Path $repoRoot "data\cores"),
     (Join-Path $publishDir "data\cores")
@@ -93,7 +101,7 @@ if ($coreCandidates) {
     Write-Warning "No data/cores directory found; release zip will not bundle mihomo.exe"
 }
 
-Write-Host "[3/4] Creating AetherClash-win-x64.zip and SHA256SUMS.txt..."
+Write-Host "[3/5] Creating AetherClash-win-x64.zip..."
 $assetName = "AetherClash-win-x64.zip"
 $zipPath = Join-Path $outDir $assetName
 if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
@@ -101,9 +109,59 @@ Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -Forc
 
 $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $zipSize = (Get-Item -LiteralPath $zipPath).Length
-"$zipHash  $assetName" | Out-File -LiteralPath (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii
 
-Write-Host "[4/4] Generating latest.json..."
+$sumLines = New-Object System.Collections.Generic.List[string]
+$sumLines.Add("$zipHash  $assetName")
+
+$installerAssetName = $null
+$installerPath = $null
+$installerHash = $null
+$installerSize = $null
+
+if (-not $SkipInstaller) {
+    Write-Host "[4/5] Building NSIS installer..."
+    $makensis = @(
+        (Get-Command makensis -ErrorAction SilentlyContinue | ForEach-Object { $_.Source }),
+        "C:\Program Files (x86)\NSIS\makensis.exe",
+        "C:\Program Files\NSIS\makensis.exe",
+        (Join-Path $env:LOCALAPPDATA "Programs\NSIS\makensis.exe")
+    ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+
+    if (-not $makensis) {
+        throw "makensis.exe not found. Install NSIS (e.g. winget install NSIS.NSIS) or pass -SkipInstaller."
+    }
+
+    $coreVer = ($ver -split '[-+]')[0]
+    $verParts = @($coreVer -split '\.' | Where-Object { $_ -match '^\d+$' })
+    while ($verParts.Count -lt 4) { $verParts += "0" }
+    $viVer = ($verParts | Select-Object -First 4) -join '.'
+
+    $nsiScript = Join-Path $PSScriptRoot "installer.nsi"
+    $iconFile = Join-Path $repoRoot "apps\desktop\src-tauri\icons\icon.ico"
+    $installerAssetName = "AetherClash-$ver-setup.exe"
+    $installerPath = Join-Path $outDir $installerAssetName
+    if (Test-Path -LiteralPath $installerPath) { Remove-Item -LiteralPath $installerPath -Force }
+
+    & $makensis `
+        /INPUTCHARSET UTF8 `
+        /DAPP_VERSION="$ver" `
+        /DVI_VERSION="$viVer" `
+        /DSTAGE_DIR="$stageDir" `
+        /DICON_FILE="$iconFile" `
+        /DOUT_FILE="$installerPath" `
+        $nsiScript
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $installerPath)) {
+        throw "NSIS installer build failed (exit $LASTEXITCODE)"
+    }
+
+    $installerHash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $installerSize = (Get-Item -LiteralPath $installerPath).Length
+    $sumLines.Add("$installerHash  $installerAssetName")
+}
+
+($sumLines -join "`r`n") | Out-File -LiteralPath (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii
+
+Write-Host "[5/5] Generating latest.json..."
 $notesPath = Join-Path $repoRoot "release-notes\$Tag.md"
 $notes = if (Test-Path -LiteralPath $notesPath) {
     Get-Content -LiteralPath $notesPath -Raw -Encoding UTF8
@@ -153,6 +211,13 @@ $manifest = [ordered]@{
     }
 }
 
+if ($installerAssetName -and $installerHash) {
+    $manifest["installerAssetName"] = $installerAssetName
+    $manifest["installerDownloadUrl"] = "https://github.com/$Repo/releases/download/$Tag/$installerAssetName"
+    $manifest["installerSha256"] = $installerHash
+    $manifest["installerSize"] = $installerSize
+}
+
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText(
     (Join-Path $outDir "latest.json"),
@@ -161,6 +226,10 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 )
 
 Write-Host "Release artifacts ready in $outDir"
-Get-ChildItem -LiteralPath $zipPath, (Join-Path $outDir "latest.json"), (Join-Path $outDir "SHA256SUMS.txt") |
+$artifactPaths = @($zipPath, (Join-Path $outDir "latest.json"), (Join-Path $outDir "SHA256SUMS.txt"))
+if ($installerPath -and (Test-Path -LiteralPath $installerPath)) {
+    $artifactPaths = @($installerPath) + $artifactPaths
+}
+Get-ChildItem -LiteralPath $artifactPaths |
     Select-Object Name, Length, LastWriteTime |
     Format-Table -AutoSize

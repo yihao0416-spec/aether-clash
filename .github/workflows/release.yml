@@ -81,7 +81,17 @@ jobs:
       - name: Run Rust unit tests
         run: |
           cargo test --locked -p aether-core
-          cargo test --locked -p aether-clash-desktop -- kernel::tests prefs::tests tun_config::tests workflow::tests app_update::tests
+          cargo test --locked -p aether-sys
+          cargo test --locked -p aether-clash-desktop -- kernel::tests prefs::tests tun_config::tests workflow::tests app_update::tests kernel_update::tests
+
+      - name: Ensure NSIS is available
+        shell: pwsh
+        run: |
+          if ((Get-Command makensis -ErrorAction SilentlyContinue) -or (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            Write-Host "NSIS is already installed."
+          } else {
+            choco install nsis -y --no-progress
+          }
 
       - name: Fetch pinned mihomo kernel
         shell: pwsh
@@ -112,16 +122,20 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:RELEASE_TAG
+          $ver = $env:RELEASE_VERSION
+          $setupExe = "release-artifacts/AetherClash-$ver-setup.exe"
           $notesFile = "release-notes/$tag.md"
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag `
+              $setupExe `
               release-artifacts/AetherClash-win-x64.zip `
               release-artifacts/latest.json `
               release-artifacts/SHA256SUMS.txt `
               --clobber
           } elseif (Test-Path -LiteralPath $notesFile) {
             gh release create $tag `
+              $setupExe `
               release-artifacts/AetherClash-win-x64.zip `
               release-artifacts/latest.json `
               release-artifacts/SHA256SUMS.txt `
@@ -129,6 +143,7 @@ jobs:
               --notes-file $notesFile
           } else {
             gh release create $tag `
+              $setupExe `
               release-artifacts/AetherClash-win-x64.zip `
               release-artifacts/latest.json `
               release-artifacts/SHA256SUMS.txt `
