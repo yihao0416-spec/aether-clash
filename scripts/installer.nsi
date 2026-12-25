@@ -12,10 +12,10 @@ RequestExecutionLevel user
 !include "x64.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.1.3"
+  !define APP_VERSION "0.1.4"
 !endif
 !ifndef VI_VERSION
-  !define VI_VERSION "0.1.3.0"
+  !define VI_VERSION "0.1.4.0"
 !endif
 !ifndef STAGE_DIR
   !error "STAGE_DIR must be defined"

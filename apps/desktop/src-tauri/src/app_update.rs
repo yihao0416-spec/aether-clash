@@ -1972,6 +1972,24 @@ function Test-UnderRoot([string]$path, [string]$root) {
   return ($p.StartsWith($r + '\', [System.StringComparison]::OrdinalIgnoreCase))
 }
 
+function Get-RelativePathUnder([string]$filePath, [string]$baseDir) {
+  $root = $baseDir.TrimEnd('\')
+  $prefix = $root + '\'
+  if (-not $filePath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Path prefix mismatch under '$root': $filePath"
+  }
+  $rel = $filePath.Substring($prefix.Length)
+  if ([string]::IsNullOrEmpty($rel) -or [System.IO.Path]::IsPathRooted($rel) -or $rel.Contains(':')) {
+    throw "Invalid relative path '$rel' derived under '$root'."
+  }
+  foreach ($seg in ($rel -split '[\\/]')) {
+    if ($seg -eq '' -or $seg -eq '.' -or $seg -eq '..') {
+      throw "Unsafe relative path segment in '$rel' under '$root'."
+    }
+  }
+  return $rel
+}
+
 function Remove-EmptyParents([string]$startDir, [string]$stopDir) {
   $cur = $startDir
   while ($cur -and $cur.Length -gt $stopDir.Length -and (Test-UnderRoot $cur $stopDir)) {
@@ -2097,6 +2115,16 @@ try {
   if (-not (Test-Path -LiteralPath (Join-Path $TargetDir 'AetherClash.exe') -PathType Leaf)) { throw "Target AetherClash.exe missing in $TargetDir" }
   if (-not (Test-Path -LiteralPath $DataRoot)) { New-Item -ItemType Directory -Force -Path $DataRoot | Out-Null }
 
+  # Canonicalize roots with the same FileSystem provider used by Get-ChildItem so
+  # 8.3 short paths (e.g. RUNNER~1) never mix with expanded .FullName prefixes.
+  $SourceDir  = (Get-Item -LiteralPath $SourceDir -Force).FullName.TrimEnd('\')
+  $TargetDir  = (Get-Item -LiteralPath $TargetDir -Force).FullName.TrimEnd('\')
+  $DataRoot   = (Get-Item -LiteralPath $DataRoot -Force).FullName.TrimEnd('\')
+  $UpdatesDir = (Get-Item -LiteralPath $UpdatesDir -Force).FullName.TrimEnd('\')
+  $ResultPath = Join-Path $UpdatesDir 'apply-result.json'
+  $BackupRoot = Join-Path $TargetDir '.aether-update-backup'
+  $JournalPath = Join-Path $BackupRoot 'journal.json'
+
   $ops = New-Object System.Collections.ArrayList
   foreach ($item in (Get-ChildItem -LiteralPath $SourceDir -Force | Sort-Object Name)) {
     if ($item.Name -ieq 'data') { continue }
@@ -2104,11 +2132,17 @@ try {
     if ($item.Name -ieq '.aether-update-backup') { continue }
     if ($item.Name.StartsWith('.aether-')) { continue }
     if ($item.PSIsContainer) {
-      $base = $item.FullName
+      $base = (Get-Item -LiteralPath $item.FullName -Force).FullName.TrimEnd('\')
+      $dstBase = Join-Path $TargetDir $item.Name
       foreach ($f in (Get-ChildItem -LiteralPath $base -Recurse -File -Force)) {
-        $rel = $f.FullName.Substring($base.Length).TrimStart('\')
         if ($f.Name -like '.aether-*') { continue }
-        $ops.Add([pscustomobject]@{ src = $f.FullName; dst = (Join-Path (Join-Path $TargetDir $item.Name) $rel) }) | Out-Null
+        $rel = Get-RelativePathUnder $f.FullName $base
+        $srcPath = Join-Path $base $rel
+        $dstPath = Join-Path $dstBase $rel
+        if (-not (Test-UnderRoot $srcPath $base) -or -not (Test-UnderRoot $dstPath $dstBase)) {
+          throw "Staged item path scope mismatch: $srcPath -> $dstPath"
+        }
+        $ops.Add([pscustomobject]@{ src = $srcPath; dst = $dstPath }) | Out-Null
       }
     } else {
       $ops.Add([pscustomobject]@{ src = $item.FullName; dst = (Join-Path $TargetDir $item.Name) }) | Out-Null
@@ -2116,17 +2150,27 @@ try {
   }
 
   $srcCores = Join-Path $SourceDir 'data\cores'
-  if (Test-Path -LiteralPath $srcCores) {
+  $expectedCores = @{}
+  if (Test-Path -LiteralPath $srcCores -PathType Container) {
+    $srcCores = (Get-Item -LiteralPath $srcCores -Force).FullName.TrimEnd('\')
     $dstCores = Join-Path $DataRoot 'cores'
     foreach ($f in (Get-ChildItem -LiteralPath $srcCores -Recurse -File -Force)) {
       if ($f.Name -ieq '.aether-quarantined' -or $f.Name -like '*.quarantined*' -or $f.Name -like '*.tmp') { continue }
-      $rel = $f.FullName.Substring($srcCores.Length).TrimStart('\')
-      $ops.Add([pscustomobject]@{ src = $f.FullName; dst = (Join-Path $dstCores $rel) }) | Out-Null
+      $rel = Get-RelativePathUnder $f.FullName $srcCores
+      $srcPath = Join-Path $srcCores $rel
+      $dstPath = Join-Path $dstCores $rel
+      if (-not (Test-UnderRoot $srcPath $srcCores) -or -not (Test-UnderRoot $dstPath $dstCores)) {
+        throw "Core path scope mismatch: $srcPath -> $dstPath"
+      }
+      if ($expectedCores.ContainsKey($dstPath)) { throw "Duplicate core destination: $dstPath" }
+      $expectedCores[$dstPath] = $srcPath
+      $ops.Add([pscustomobject]@{ src = $srcPath; dst = $dstPath }) | Out-Null
     }
   }
 
   $srcData = Join-Path $SourceDir 'data'
-  if (Test-Path -LiteralPath $srcData) {
+  if (Test-Path -LiteralPath $srcData -PathType Container) {
+    $srcData = (Get-Item -LiteralPath $srcData -Force).FullName.TrimEnd('\')
     $geoNames = @(__GEO_NAMES__)
     foreach ($canon in $geoNames) {
       $found = @(Get-ChildItem -LiteralPath $srcData -File -Force | Where-Object { $_.Name -ieq $canon -and $_.Length -ge 1024 }) | Select-Object -First 1
@@ -2145,11 +2189,20 @@ try {
 
   # Preflight BEFORE modifying any file: validate scopes, source files, and that no
   # destination is a directory or reparse point.
+  $seenDst = @{}
   foreach ($op in $ops) {
     if (-not (Test-Path -LiteralPath $op.src -PathType Leaf)) { throw "Missing source file: $($op.src)" }
+    if (-not (Test-UnderRoot $op.src $SourceDir)) {
+      throw "Source outside staging payload: $($op.src)"
+    }
     if (-not ((Test-UnderRoot $op.dst $TargetDir) -or (Test-UnderRoot $op.dst $DataRoot))) {
       throw "Destination outside allowed directories: $($op.dst)"
     }
+    if ([System.IO.Path]::GetFileName($op.src) -ne [System.IO.Path]::GetFileName($op.dst)) {
+      throw "Source/destination file name mismatch: $($op.src) -> $($op.dst)"
+    }
+    if ($seenDst.ContainsKey($op.dst)) { throw "Duplicate update destination: $($op.dst)" }
+    $seenDst[$op.dst] = $true
     if (Test-Path -LiteralPath $op.dst -PathType Container) {
       throw "Destination path is an existing directory (conflict): $($op.dst)"
     }
@@ -2246,6 +2299,20 @@ try {
       break
     }
     $appliedCount++
+  }
+
+  if ($appliedCount -eq $entries.Count -and -not $failureReason) {
+    foreach ($dstCore in @($expectedCores.Keys)) {
+      $srcCore = $expectedCores[$dstCore]
+      if (-not (Test-Path -LiteralPath $dstCore -PathType Leaf)) {
+        $failureReason = "Core payload file missing at destination after apply: $dstCore"
+        break
+      }
+      if ((Get-Sha256Hex $dstCore) -ne (Get-Sha256Hex $srcCore)) {
+        $failureReason = "Core payload hash mismatch at destination after apply: $dstCore"
+        break
+      }
+    }
   }
 
   if ($appliedCount -eq $entries.Count -and -not $failureReason) {
@@ -3333,6 +3400,139 @@ mod tests {
             let snap = upd.snapshot();
             assert_eq!(snap.status, "idle", "unexpected error: {}", snap.error);
             assert!(!updates_dir.join("apply-result.json").exists());
+        }
+
+        #[cfg(windows)]
+        fn short_path(p: &Path) -> PathBuf {
+            use std::os::windows::ffi::{OsStrExt, OsStringExt};
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetShortPathNameW(
+                    lpsz_long_path: *const u16,
+                    lpsz_short_path: *mut u16,
+                    cch_buffer: u32,
+                ) -> u32;
+            }
+            let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+            let len = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+            assert!(len > 0, "GetShortPathNameW failed for {}", p.display());
+            let mut buf = vec![0u16; len as usize];
+            let written = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), len) };
+            assert!(written > 0 && written <= len);
+            PathBuf::from(std::ffi::OsString::from_wide(&buf[..written as usize]))
+        }
+
+        #[test]
+        #[cfg(windows)]
+        fn script_with_8dot3_short_paths_places_cores_and_subdirs_correctly() {
+            let base = TempDir::new("apply-83");
+            let outer = base.path().join("a83-long-parent");
+            let install_long = outer.join("install-long-dir");
+            let data_long = outer.join("data-long-root");
+            let updates_long = outer.join("updates-long-dir");
+            std::fs::create_dir_all(&install_long).unwrap();
+            std::fs::create_dir_all(data_long.join("cores/v1.19.35")).unwrap();
+            std::fs::create_dir_all(&updates_long).unwrap();
+            std::fs::write(install_long.join("AetherClash.exe"), b"MZ-OLD-APP").unwrap();
+            std::fs::write(install_long.join("aether-service.owner"), b"S-1-5-21-OWNER").unwrap();
+            std::fs::write(data_long.join("app_prefs.json"), b"{\"user\":\"prefs\"}").unwrap();
+            std::fs::write(data_long.join("cores/v1.19.35/mihomo.exe"), b"MZ-OLD-CORE").unwrap();
+
+            let geo = vec![b'G'; 2048];
+            let zip_bytes = build_stored_zip(&[
+                ("AetherClash.exe", b"MZ-NEW-APP"),
+                ("resources/sub directory/nested.bin", b"NESTED-PAYLOAD"),
+                ("data/geoip.metadb", &geo),
+                ("data/cores/v1.20.0/mihomo.exe", b"MZ-NEW-CORE"),
+                (
+                    "data/cores/v1.20.0/manifest.json",
+                    b"{\"version\":\"v1.20.0\"}",
+                ),
+            ]);
+            let zip_long = updates_long.join("AetherClash-0.3.0.zip");
+            std::fs::write(&zip_long, &zip_bytes).unwrap();
+
+            // Pass 8.3 short paths (as when TEMP contains RUNNER~1) to every root.
+            let install_short = short_path(&install_long);
+            let data_short = short_path(&data_long);
+            let updates_short = short_path(&updates_long);
+            let zip_short = short_path(&zip_long);
+
+            let (_stage_dir, _payload, script) = prepare_staging_and_script_with_data(
+                &zip_short,
+                &install_short,
+                &data_short,
+                &updates_short,
+                999999,
+                Some("0.3.0"),
+            )
+            .unwrap();
+
+            let out = run_ps(&script, &["-WaitTimeoutSeconds", "3", "-SkipRelaunch"]);
+            let diag =
+                std::fs::read_to_string(updates_long.join("apply-result.json")).unwrap_or_default();
+            let log = std::fs::read_to_string(updates_long.join("update.log")).unwrap_or_default();
+            assert!(
+                out.status.success(),
+                "script failed under 8.3 paths: {}\n{}\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+                diag,
+                log
+            );
+
+            assert_eq!(
+                std::fs::read(install_long.join("AetherClash.exe")).unwrap(),
+                b"MZ-NEW-APP"
+            );
+            assert_eq!(
+                std::fs::read(install_long.join("aether-service.owner")).unwrap(),
+                b"S-1-5-21-OWNER"
+            );
+            assert_eq!(
+                std::fs::read(install_long.join("resources/sub directory/nested.bin")).unwrap(),
+                b"NESTED-PAYLOAD"
+            );
+            assert_eq!(
+                std::fs::read(data_long.join("app_prefs.json")).unwrap(),
+                b"{\"user\":\"prefs\"}"
+            );
+            assert_eq!(std::fs::read(data_long.join("geoip.metadb")).unwrap(), geo);
+            assert_eq!(
+                std::fs::read(data_long.join("cores/v1.20.0/mihomo.exe")).unwrap(),
+                b"MZ-NEW-CORE"
+            );
+            assert_eq!(
+                std::fs::read(data_long.join("cores/v1.20.0/manifest.json")).unwrap(),
+                b"{\"version\":\"v1.20.0\"}"
+            );
+            assert_eq!(
+                std::fs::read(data_long.join("cores/v1.19.35/mihomo.exe")).unwrap(),
+                b"MZ-OLD-CORE"
+            );
+            assert!(!install_long.join("data").exists());
+
+            // No mangled relative directories may be created beside the real cores.
+            let mut core_dirs: Vec<String> = std::fs::read_dir(data_long.join("cores"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            core_dirs.sort();
+            assert_eq!(core_dirs, vec!["v1.19.35", "v1.20.0"]);
+            let mut data_entries: Vec<String> = std::fs::read_dir(&data_long)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            data_entries.sort();
+            assert_eq!(
+                data_entries,
+                vec!["app_prefs.json", "cores", "geoip.metadb"]
+            );
+
+            let res = read_result(&updates_long);
+            assert_eq!(res["status"], "ok");
+            assert!(!zip_long.exists(), "zip should be removed after success");
+            assert!(!script.exists(), "script should self-delete");
         }
 
         #[cfg(windows)]
