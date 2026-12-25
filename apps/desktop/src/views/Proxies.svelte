@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick, untrack } from 'svelte';
+  import { onDestroy, onMount, tick, untrack } from 'svelte';
   import * as api from '../lib/ipc';
   import { DELAY_TIMEOUT_MS } from '../lib/ipc';
   import { store } from '../lib/store.svelte';
@@ -106,19 +106,15 @@
   }
 
   async function pick(group: string, name: string): Promise<void> {
-    // The shared coordinator serialises select calls across both the 代理 page
-    // and dashboard drawer, retries failed readbacks and drops late answers.
-    const result = await store.proxySwitch.pick(group, name);
+    const result = await store.pickAndRouteProxy(group, name);
     if (result.status === 'stale' || result.status === 'failed') return;
-    if (result.map) store.applyProxies(result.map);
     if (result.status === 'confirmed') {
-      if (result.matches) store.notify('ok', `${group} → ${name}`);
-      else store.notify('err', `切换未生效：${group} 当前为「${result.actual}」`);
+      if (result.matches) store.notify('ok', result.message ?? `${group} → ${name}`);
+      else store.notify('err', result.message ?? `切换未生效：${group} 当前为「${result.actual}」`);
     } else {
-      store.notify('info', '切换请求已提交，暂时无法确认结果');
+      store.notify('info', result.message ?? '切换请求已提交，暂时无法确认结果');
     }
-    void store.refreshEgress();
-    if (!result.map) {
+    if (!result.hasMap) {
       void reload();
     }
   }
@@ -147,22 +143,47 @@
     await store.testProxyGroup(group);
   }
 
+  let disposed = false;
+  onDestroy(() => {
+    disposed = true;
+  });
+
   async function testAll(): Promise<void> {
     if (testingAll) return;
+    const names = standaloneNodes.map((n) => n.name);
+    if (!names.length) return;
+    const session = store.sessionId;
     testingAll = true;
-    try {
-      const names = standaloneNodes.map((n) => n.name);
-      for (const name of names.slice(0, 40)) {
+    const CONCURRENCY = 8;
+    let nextIdx = 0;
+    const runWorker = async (): Promise<void> => {
+      while (!disposed && session === store.sessionId) {
+        const idx = nextIdx++;
+        if (idx >= names.length) break;
+        const name = names[idx];
+        setNodeTesting(name, true);
         try {
           const ms = await api.proxyDelay(name, TEST_URL, DELAY_TIMEOUT_MS);
-          store.setProxyDelay(name, ms);
+          if (!disposed && session === store.sessionId) {
+            store.setProxyDelay(name, ms);
+          }
         } catch {
-          store.setProxyDelay(name, -1);
+          if (!disposed && session === store.sessionId) {
+            store.setProxyDelay(name, -1);
+          }
+        } finally {
+          if (!disposed) setNodeTesting(name, false);
         }
       }
-      store.notify('ok', `已测速 ${Math.min(names.length, 40)} 个节点`);
+    };
+    try {
+      const workerCount = Math.min(CONCURRENCY, names.length);
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+      if (!disposed && session === store.sessionId) {
+        store.notify('ok', `已测速 ${names.length} 个节点`);
+      }
     } finally {
-      testingAll = false;
+      if (!disposed) testingAll = false;
     }
   }
 
@@ -528,11 +549,12 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 9px 12px;
+    padding: 8px 12px;
   }
 
   .toolbar > button {
-    min-height: 36px;
+    min-height: 32px;
+    border-radius: 999px;
   }
 
   .preview-select {
@@ -557,7 +579,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    min-height: 36px;
+    min-height: 34px;
     background: var(--card-2);
     border: 1px solid var(--line);
     border-radius: 999px;
@@ -572,7 +594,7 @@
   .search input {
     border: none;
     background: transparent;
-    padding: 8px 0;
+    padding: 6px 0;
     flex: 1;
     min-width: 0;
     box-shadow: none;
@@ -632,7 +654,7 @@
 
   .group-card.focused {
     border-color: var(--primary-ring);
-    box-shadow: var(--glow);
+    box-shadow: 0 0 0 1px var(--primary-soft);
   }
 
   /* The whole row is the click target (hover feedback across its full width);
@@ -668,6 +690,15 @@
 
   .group-toggle:hover:not(:disabled) {
     background: transparent;
+  }
+
+  .group-toggle:active:not(:disabled) {
+    transform: none;
+    background: transparent;
+  }
+
+  .group-head:has(.group-toggle:active:not(:disabled)) {
+    background: var(--card-hover);
   }
 
   .chev {
@@ -735,8 +766,8 @@
     max-height: 356px;
     overflow-y: auto;
     scrollbar-gutter: stable;
-    padding: 1px 3px 2px 1px;
-    animation: panel-reveal 0.16s cubic-bezier(0.2, 0, 0, 1) both;
+    padding: 3px 3px 4px 1px;
+    animation: panel-reveal 0.18s var(--ease-spring) both;
   }
 
   @keyframes panel-reveal {
@@ -758,11 +789,13 @@
     border: var(--border-width) solid var(--border-color);
     border-radius: var(--radius-inner);
     overflow: hidden;
-    transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.16s ease;
+    transition: background 0.16s ease, border-color 0.16s ease, transform 0.18s var(--ease-spring), box-shadow 0.18s ease;
   }
 
   .node:hover {
     background: var(--card-hover);
+    transform: translateY(-1.5px);
+    box-shadow: var(--shadow-sm);
   }
 
   .node.static:hover {
@@ -770,26 +803,12 @@
   }
 
   .node.selected {
-    background: var(--primary-soft);
+    background: color-mix(in srgb, var(--primary-soft) 62%, var(--card));
     border-color: var(--primary-ring);
-    box-shadow: var(--glow);
-  }
-
-  .node.selected::before {
-    content: '';
-    position: absolute;
-    left: 0;
-    top: 10px;
-    bottom: 10px;
-    width: 3px;
-    border-radius: 0 3px 3px 0;
-    background: var(--primary);
-    z-index: 1;
   }
 
   .node.selected-glow {
     border-color: var(--primary);
-    box-shadow: 0 0 0 1px var(--primary-ring);
   }
 
   .node.flash {
@@ -874,6 +893,7 @@
     display: inline-flex;
     flex: none;
     margin-top: 2px;
+    animation: pop-once 0.34s var(--ease-bounce);
   }
 
   .node-foot {
@@ -903,6 +923,16 @@
 
   .node-proto-btn:hover:not(:disabled) {
     background: transparent;
+  }
+
+  .node-pick:active:not(:disabled),
+  .node-proto-btn:active:not(:disabled) {
+    transform: none;
+    background: transparent;
+  }
+
+  .node:not(.static):has(.node-pick:active:not(:disabled), .node-proto-btn:active:not(:disabled)) {
+    transform: scale(0.985);
   }
 
   .node-proto {

@@ -113,21 +113,14 @@
   }
 
   async function pick(group: string, name: string): Promise<void> {
-    // Readback is retried on transient failure and guarded by sequence +
-    // session, so a late answer can never overwrite a newer choice or toast.
-    const result = await store.proxySwitch.pick(group, name);
+    const result = await store.pickAndRouteProxy(group, name);
     if (result.status === 'stale' || result.status === 'failed') return;
-    if (result.map) store.applyProxies(result.map);
     if (result.status === 'confirmed') {
-      if (result.matches && group === GLOBAL_GROUP && store.ruleMode !== 'global') {
-        await store.setRuleMode('global');
-      } else if (result.matches) store.notify('ok', `${group} → ${name}`);
-      else store.notify('err', `切换未生效：${group} 当前为「${result.actual}」`);
+      if (result.matches) store.notify('ok', result.message ?? `${group} → ${name}`);
+      else store.notify('err', result.message ?? `切换未生效：${group} 当前为「${result.actual}」`);
     } else {
-      store.notify('info', '切换请求已提交，暂时无法确认结果');
+      store.notify('info', result.message ?? '切换请求已提交，暂时无法确认结果');
     }
-    void store.refreshEgress();
-    if (!result.map) void store.refreshProxies();
   }
 
   $effect(() => {
@@ -503,7 +496,7 @@
 
   .grp.focused {
     border-color: var(--primary-ring);
-    box-shadow: var(--glow);
+    box-shadow: 0 0 0 1px var(--primary-soft);
   }
 
   .grp-head {
@@ -604,7 +597,7 @@
     gap: 7px;
     align-content: start;
     margin-top: 10px;
-    padding: 1px 2px 2px 1px;
+    padding: 3px 3px 4px 1px;
     overflow-y: scroll;
     scrollbar-gutter: stable;
     overscroll-behavior: contain;
@@ -620,34 +613,22 @@
     border: var(--border-width) solid var(--border-color);
     border-radius: var(--radius-inner);
     overflow: hidden;
-    transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.16s ease;
+    transition: background 0.16s ease, border-color 0.16s ease, transform 0.18s var(--ease-spring), box-shadow 0.18s ease;
   }
 
   .node:hover {
     background: var(--card-hover);
+    transform: translateY(-1.5px);
+    box-shadow: var(--shadow-sm);
   }
 
   .node.selected {
-    background: var(--primary-soft);
+    background: color-mix(in srgb, var(--primary-soft) 62%, var(--card));
     border-color: var(--primary-ring);
-    box-shadow: var(--glow);
-  }
-
-  .node.selected::before {
-    content: '';
-    position: absolute;
-    left: 0;
-    top: 10px;
-    bottom: 10px;
-    width: 3px;
-    border-radius: 0 3px 3px 0;
-    background: var(--primary);
-    z-index: 1;
   }
 
   .node.selected-glow {
     border-color: var(--primary);
-    box-shadow: 0 0 0 1px var(--primary-ring);
   }
 
   .node.flash {
@@ -728,6 +709,7 @@
     display: inline-flex;
     flex: none;
     margin-top: 2px;
+    animation: pop-once 0.34s var(--ease-bounce);
   }
 
   .node-foot {
@@ -757,6 +739,16 @@
 
   .node-proto-btn:hover:not(:disabled) {
     background: transparent;
+  }
+
+  .node-pick:active:not(:disabled),
+  .node-proto-btn:active:not(:disabled) {
+    transform: none;
+    background: transparent;
+  }
+
+  .node:has(.node-pick:active:not(:disabled), .node-proto-btn:active:not(:disabled)) {
+    transform: scale(0.985);
   }
 
   .node-proto {

@@ -8,9 +8,10 @@
 //! * [`download_and_install`] — download the `.zip`, verify size + SHA-256
 //!   (when the release publishes a digest), extract `mihomo.exe` into
 //!   `<data_root>/cores/<version>/`, sanity-check it (`MZ` header + `-v`), then
-//!   swap `KernelManager`'s binary path. Older version directories are kept, so
-//!   a failed swap can be rolled back by pointing the manager at the previous
-//!   path again.
+//!   swap `KernelManager`'s binary path. Older version directories are kept
+//!   during the swap so a failed restart can roll back to the previous binary,
+//!   and are pruned automatically once the new kernel is verified running (see
+//!   [`prune_old_versions`]).
 //!
 //! The caller (`commands::kernel_update`) restarts a running kernel afterwards
 //! and restores the previous path if that restart fails.
@@ -159,13 +160,39 @@ fn asset_prefix() -> Option<&'static str> {
 }
 
 /// HTTP GET with a generous body cap (release archives are tens of MB).
-fn http_get(url: &str, timeout_ms: u32) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+/// Prefers the running kernel's local proxy (with direct fallback on transport
+/// errors or gateway 502/503/504 responses).
+fn http_get_for(
+    km: &KernelManager,
+    url: &str,
+    timeout_ms: u32,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
     let headers = vec![
         ("User-Agent".to_string(), "AetherClash/0.1".to_string()),
         ("Accept".to_string(), "application/vnd.github+json".to_string()),
     ];
     let getter = WinHttpGet;
-    getter.get_raw_capped(url, &headers, timeout_ms, MAX_ARCHIVE_BYTES)
+    let proxy = (km.active_kernel() != crate::kernel::ActiveKernel::None)
+        .then(|| format!("127.0.0.1:{}", km.mixed_port()));
+    let should_fallback = |res: &Result<(u16, Vec<(String, String)>, Vec<u8>), String>| {
+        matches!(res, Err(_) | Ok((502 | 503 | 504, _, _)))
+    };
+    let first = match proxy.as_deref() {
+        Some(p) => getter.get_raw_capped_via(url, &headers, timeout_ms, MAX_ARCHIVE_BYTES, Some(p)),
+        None => getter.get_raw_capped(url, &headers, timeout_ms, MAX_ARCHIVE_BYTES),
+    };
+    if !should_fallback(&first) {
+        return first;
+    }
+    let second = getter.get_raw_direct_capped(url, &headers, timeout_ms.min(8_000), MAX_ARCHIVE_BYTES);
+    if !should_fallback(&second) {
+        return second;
+    }
+    match (first, second) {
+        (_, Ok(ok)) => Ok(ok),
+        (Ok(ok), Err(_)) => Ok(ok),
+        (Err(e), Err(_)) => Err(e),
+    }
 }
 
 /// Parse the GitHub release JSON for the asset that matches this platform.
@@ -222,7 +249,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
 /// currently configured.
 pub fn check_update(km: &KernelManager) -> Result<KernelUpdateInfo, String> {
     let current = paths::version_of_kernel_path(&km.kernel_exe());
-    let (status, _headers, body) = http_get(RELEASES_LATEST, 20_000)?;
+    let (status, _headers, body) = http_get_for(km, RELEASES_LATEST, 8_000)?;
     if status != 200 {
         return Err(format!("GitHub API returned HTTP {status}"));
     }
@@ -241,7 +268,7 @@ pub fn download_and_install(km: &KernelManager, info: &KernelUpdateInfo) -> Resu
         .ok_or_else(|| format!("no release asset for {}", platform_key()))?;
     let version = paths::version_dir_name(&info.latest_version);
 
-    let (status, _headers, archive) = http_get(asset_url, 120_000)?;
+    let (status, _headers, archive) = http_get_for(km, asset_url, 60_000)?;
     if status != 200 {
         return Err(format!("download failed: HTTP {status}"));
     }
@@ -320,6 +347,79 @@ pub fn download_and_install(km: &KernelManager, info: &KernelUpdateInfo) -> Resu
         }
     }
     Ok(dest)
+}
+
+/// Delete older `cores/<version>/` directories once `keep_exe` is verified.
+///
+/// Safety guards:
+/// - Does nothing unless `keep_exe` exists as a file.
+/// - Does nothing unless `keep_exe` lives directly inside
+///   `<data_root>/cores/<version>/`.
+/// - Never removes non-version directories, the kept directory itself, or any
+///   directory whose parsed semver is newer than `keep_exe`.
+/// - Retries briefly when Windows still holds a closing `mihomo.exe` handle;
+///   failures are logged and never abort the caller.
+pub fn prune_old_versions(
+    data_root: &std::path::Path,
+    keep_exe: &std::path::Path,
+) -> Vec<String> {
+    if !keep_exe.is_file() {
+        return Vec::new();
+    }
+    let Some(keep_version) = paths::version_of_kernel_path(keep_exe) else {
+        return Vec::new();
+    };
+    let cores_dir = data_root.join("cores");
+    if keep_exe.parent() != Some(cores_dir.join(&keep_version).as_path()) {
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(&cores_dir) else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    for entry in rd.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if paths::parse_version(name).is_none() {
+            continue;
+        }
+        if name.eq_ignore_ascii_case(&keep_version) {
+            continue;
+        }
+        if paths::semver_cmp(name, &keep_version) == std::cmp::Ordering::Greater {
+            continue;
+        }
+        let mut last_err = None;
+        for attempt in 1..=5 {
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    if !path.exists() {
+                        last_err = None;
+                        break;
+                    }
+                    last_err = Some(e);
+                    if attempt < 5 {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                    }
+                }
+            }
+        }
+        match last_err {
+            None => removed.push(name.to_string()),
+            Some(e) => eprintln!("warning: failed to remove old kernel dir {}: {e}", path.display()),
+        }
+    }
+    removed.sort_by(|a, b| paths::semver_cmp(a, b));
+    removed
 }
 
 /// One central-directory entry we care about.
@@ -716,5 +816,92 @@ mod tests {
         if cfg!(windows) {
             assert!(key.starts_with("windows-"));
         }
+    }
+
+    fn make_temp_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "aether-kernel-prune-{}-{}-{}",
+            std::process::id(),
+            tag,
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cores")).expect("create temp cores dir");
+        dir
+    }
+
+    #[test]
+    fn prune_old_versions_removes_older_dirs_and_keeps_active_and_non_version_entries() {
+        let root = make_temp_root("older");
+        let cores = root.join("cores");
+        let old1 = cores.join("v1.19.34");
+        let old2 = cores.join("v1.19.35");
+        let keep_dir = cores.join("v1.19.36");
+        let extra = cores.join("notes");
+        for d in [&old1, &old2, &keep_dir, &extra] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(old1.join("mihomo.exe"), b"old1").unwrap();
+        std::fs::write(old2.join("mihomo.exe"), b"old2").unwrap();
+        std::fs::write(keep_dir.join("mihomo.exe"), b"keep").unwrap();
+        std::fs::write(extra.join("keep.txt"), b"ok").unwrap();
+
+        let removed = prune_old_versions(&root, &keep_dir.join("mihomo.exe"));
+        assert_eq!(removed, vec!["v1.19.34".to_string(), "v1.19.35".to_string()]);
+        assert!(!old1.exists());
+        assert!(!old2.exists());
+        assert!(keep_dir.join("mihomo.exe").is_file());
+        assert!(extra.join("keep.txt").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_old_versions_is_noop_when_keep_exe_missing_or_outside_cores() {
+        let root = make_temp_root("noop");
+        let cores = root.join("cores");
+        let old = cores.join("v1.19.35");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("mihomo.exe"), b"old").unwrap();
+
+        // Missing keep_exe
+        let missing = cores.join("v1.19.36").join("mihomo.exe");
+        assert!(prune_old_versions(&root, &missing).is_empty());
+        assert!(old.exists());
+
+        // File exists, but outside <data_root>/cores/<ver>/
+        let outside = root.join("other").join("v1.19.36");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_exe = outside.join("mihomo.exe");
+        std::fs::write(&outside_exe, b"outside").unwrap();
+        assert!(prune_old_versions(&root, &outside_exe).is_empty());
+        assert!(old.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_old_versions_does_not_delete_newer_versions() {
+        let root = make_temp_root("newer");
+        let cores = root.join("cores");
+        let old = cores.join("v1.19.34");
+        let keep_dir = cores.join("v1.19.35");
+        let newer = cores.join("v1.19.36");
+        for d in [&old, &keep_dir, &newer] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("mihomo.exe"), b"bin").unwrap();
+        }
+
+        let removed = prune_old_versions(&root, &keep_dir.join("mihomo.exe"));
+        assert_eq!(removed, vec!["v1.19.34".to_string()]);
+        assert!(!old.exists());
+        assert!(keep_dir.exists());
+        assert!(newer.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

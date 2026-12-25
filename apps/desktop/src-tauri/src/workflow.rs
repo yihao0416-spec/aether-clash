@@ -797,7 +797,9 @@ impl Workflow {
                 probe.update_suggested_name(Some("订阅名称"));
                 if probe.name == meta.name { continue; }
             }
-            let getter = aether_sys::SysHttpGetter;
+            let local_proxy = (self.kernel.active_kernel() != crate::kernel::ActiveKernel::None)
+                .then(|| format!("127.0.0.1:{}", self.kernel.mixed_port()));
+            let getter = aether_sys::FallbackHttpGetter { local_proxy };
             let Ok(fetched) = fetch_subscription(&getter, url, meta.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT)) else { continue };
             let _guard = self.lock();
             let Ok(Some(mut current)) = self.profiles.get(&meta.id) else { continue };

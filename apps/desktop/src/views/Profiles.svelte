@@ -354,24 +354,26 @@
           }
         }
 
-        for (const p of others) {
-          if (p.local_source) {
-            try {
-              const sync = await api.syncLocalFile(p.meta.id);
-              if (sync.error) failCount += 1;
-              else okCount += 1;
-            } catch {
-              failCount += 1;
+        await Promise.allSettled(
+          others.map(async (p) => {
+            if (p.local_source) {
+              try {
+                const sync = await api.syncLocalFile(p.meta.id);
+                if (sync.error) failCount += 1;
+                else okCount += 1;
+              } catch {
+                failCount += 1;
+              }
+            } else if (p.meta.url) {
+              try {
+                const updated = await api.refreshProfileMetadata(p.meta.id);
+                if (updated) okCount += 1;
+              } catch {
+                failCount += 1;
+              }
             }
-          } else if (p.meta.url) {
-            try {
-              const updated = await api.refreshProfileMetadata(p.meta.id);
-              if (updated) okCount += 1;
-            } catch {
-              failCount += 1;
-            }
-          }
-        }
+          }),
+        );
 
         await minSpin;
         await store.refreshProfiles();
@@ -1030,7 +1032,7 @@
     background: var(--card);
     color: var(--text);
     box-shadow: var(--shadow-sm);
-    transition: background 0.14s ease, color 0.14s ease, transform 0.18s ease, border-color 0.14s ease;
+    transition: background 0.16s ease, color 0.16s ease, transform 0.26s var(--ease-bounce), border-color 0.16s ease;
   }
 
   .add-btn:hover:not(:disabled) {
@@ -1082,18 +1084,20 @@
     position: relative;
     background: var(--card);
     border: var(--border-width) solid var(--border-color);
-    border-radius: 16px;
-    padding: 13px 14px 10px;
+    border-radius: var(--radius-card);
+    padding: 14px 15px 11px;
     box-shadow: var(--tile-shadow);
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 9px;
     min-width: 0;
-    transition: border-color 0.14s ease, background 0.14s ease;
+    transition: border-color 0.18s var(--ease-spring), background 0.18s var(--ease-spring), transform 0.2s var(--ease-spring), box-shadow 0.2s var(--ease-spring);
   }
 
   .profile:hover {
     border-color: var(--line-strong);
+    transform: translateY(-2px);
+    box-shadow: var(--shadow-sm);
   }
 
   .profile.clickable:hover {
@@ -1160,10 +1164,10 @@
     flex: none;
     font-size: calc(10px * var(--ui-scale));
     font-weight: 600;
-    padding: 1px 6px;
+    padding: 1px 7px;
     border-radius: 999px;
-    background: var(--info-soft);
-    color: var(--info);
+    background: var(--primary-soft);
+    color: var(--primary);
     line-height: 1.45;
   }
 
@@ -1199,6 +1203,7 @@
     justify-content: center;
     background: var(--primary);
     color: var(--on-primary);
+    animation: pop-once 0.34s var(--ease-bounce);
   }
 
   .quota {
@@ -1217,7 +1222,7 @@
   }
 
   .bar {
-    height: 3px;
+    height: 4px;
     border-radius: 999px;
     background: var(--card-2);
     overflow: hidden;
@@ -1275,11 +1280,11 @@
   }
 
   .icon-act {
-    width: 26px;
-    height: 26px;
+    width: 28px;
+    height: 28px;
     padding: 0;
     border: none;
-    border-radius: 7px;
+    border-radius: 9px;
     background: transparent;
     color: var(--muted);
   }
@@ -1374,6 +1379,12 @@
     color: var(--text-strong);
   }
 
+  .section-toggle:active:not(:disabled) {
+    transform: none;
+    background: transparent;
+    opacity: 0.78;
+  }
+
   .chev {
     display: inline-flex;
     transition: transform 0.16s ease;
@@ -1452,6 +1463,9 @@
   .pop-backdrop:hover:not(:disabled),
   .pop-backdrop:active:not(:disabled) {
     background: transparent;
+    border-color: transparent;
+    transform: none;
+    filter: none;
   }
 
   .add-menu {
@@ -1492,6 +1506,12 @@
 
   .menu-item:hover:not(:disabled) {
     background: var(--card-2);
+    color: var(--text-strong);
+  }
+
+  .menu-item:active:not(:disabled) {
+    transform: none;
+    background: var(--card-hover);
     color: var(--text-strong);
   }
 

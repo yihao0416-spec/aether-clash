@@ -518,23 +518,30 @@ impl AppUpdater {
             ("Accept".to_string(), accept.to_string()),
         ];
         let getter = WinHttpGet;
-        let first = getter.get_raw_capped(url, &headers, timeout_ms, 8 * 1024 * 1024);
-        match first {
-            Ok((status, _, body)) => Ok((status, body)),
-            Err(e) => {
-                if let Some(p) = proxy {
-                    let (status, _, body) =
-                        getter.get_raw_capped_via(url, &headers, timeout_ms, 8 * 1024 * 1024, Some(p))?;
-                    Ok((status, body))
-                } else {
-                    Err(e)
-                }
-            }
+        let max_body = 8 * 1024 * 1024;
+        let should_fallback = |res: &Result<(u16, Vec<(String, String)>, Vec<u8>), String>| {
+            matches!(res, Err(_) | Ok((502 | 503 | 504, _, _)))
+        };
+        let first = match proxy {
+            Some(p) => getter.get_raw_capped_via(url, &headers, timeout_ms, max_body, Some(p)),
+            None => getter.get_raw_capped(url, &headers, timeout_ms, max_body),
+        };
+        if !should_fallback(&first) {
+            return first.map(|(status, _, body)| (status, body));
+        }
+        let second = getter.get_raw_direct_capped(url, &headers, timeout_ms.min(6_000), max_body);
+        if !should_fallback(&second) {
+            return second.map(|(status, _, body)| (status, body));
+        }
+        match (first, second) {
+            (_, Ok((status, _, body))) => Ok((status, body)),
+            (Ok((status, _, body)), Err(_)) => Ok((status, body)),
+            (Err(e), Err(_)) => Err(e),
         }
     }
 
     fn fetch_manifest(&self, proxy: Option<&str>) -> Result<Option<AppUpdateManifest>, String> {
-        match self.http_get_with_fallback(&self.manifest_url, "application/json", 18_000, proxy) {
+        match self.http_get_with_fallback(&self.manifest_url, "application/json", 8_000, proxy) {
             Ok((200, body)) => {
                 let text = String::from_utf8_lossy(&body);
                 return parse_latest_json(&text).map(Some);
@@ -549,7 +556,7 @@ impl AppUpdater {
         let (status, body) = self.http_get_with_fallback(
             &self.api_latest_url,
             "application/vnd.github+json",
-            18_000,
+            8_000,
             proxy,
         )?;
         if status == 404 {
@@ -566,7 +573,7 @@ impl AppUpdater {
                 if let Some(url) = sums_url {
                     if is_allowed_download_url(&url, false) {
                         if let Ok((200, sums_body)) =
-                            self.http_get_with_fallback(&url, "text/plain", 15_000, proxy)
+                            self.http_get_with_fallback(&url, "text/plain", 8_000, proxy)
                         {
                             let sums = String::from_utf8_lossy(&sums_body);
                             if let Some(hash) = parse_sha256sums(&sums, &manifest.asset_name) {

@@ -209,6 +209,16 @@ fn inject_runtime(map: &mut serde_yaml::Mapping, runtime: &RuntimeSettings) {
         map.insert(Yaml::String("secret".into()), s(&runtime.secret));
     }
 
+    let mut profile = map
+        .get(&Yaml::String("profile".into()))
+        .and_then(|v| v.as_mapping())
+        .cloned()
+        .unwrap_or_default();
+    profile
+        .entry(Yaml::String("store-selected".into()))
+        .or_insert(Yaml::Bool(true));
+    map.insert(Yaml::String("profile".into()), Yaml::Mapping(profile));
+
     let mut tun = serde_yaml::Mapping::new();
     tun.insert(Yaml::String("enable".into()), Yaml::Bool(runtime.tun_enable));
     if runtime.tun_enable {
@@ -774,5 +784,13 @@ rule-providers:
             out["external-controller"].as_str(),
             Some("127.0.0.1:19999")
         );
+    }
+
+    #[test]
+    fn inject_runtime_enables_profile_store_selected() {
+        let doc: Yaml = serde_yaml::from_str(clash_yaml()).unwrap();
+        let bytes = apply_runtime(&doc, &runtime()).unwrap();
+        let out: Yaml = serde_yaml::from_slice(&bytes).unwrap();
+        assert_eq!(out["profile"]["store-selected"], Yaml::Bool(true));
     }
 }

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { fade, scale } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import {
@@ -139,6 +139,23 @@
    * `🚀 节点选择` group the built-in rules route through.
    */
   let outbound = $derived(resolveOutbound(store.proxies, store.ruleMode));
+  let dashGroups = $derived.by(() => {
+    const active = outbound.entry;
+    if (!active || !kernelRunning) return groups;
+    const idx = groups.findIndex((g) => g.name === active);
+    if (idx <= 0) return groups;
+    return [groups[idx], ...groups.slice(0, idx), ...groups.slice(idx + 1)];
+  });
+  let autoGroupName = $derived.by(() => {
+    if (!kernelRunning) return null;
+    for (const g of outbound.chain) {
+      const t = store.proxies[g]?.type;
+      if (t === 'URLTest' || t === 'Fallback' || t === 'LoadBalance') {
+        return g;
+      }
+    }
+    return null;
+  });
   let currentNode = $derived(outbound.node);
   /** What a latency probe can be sent to (`null` when nothing is resolved). */
   let probeTarget = $derived(outbound.probe);
@@ -161,8 +178,204 @@
         : '内核未运行',
   );
   let heroOrg = $derived(egress?.org ?? (currentNode ? stripFlagEmoji(currentNode) : '—'));
-  /** Country/region code for the circular SVG flag (egress first, node name fallback). */
-  let heroFlagCode = $derived(detectCountryCode(egress?.country_code) ?? detectCountryCode(currentNode));
+  const IP_TYPE_LABEL: Record<string, string> = {
+    residential: '住宅',
+    datacenter: '机房',
+    mobile: '移动',
+  };
+  const QUALITY_META: Record<string, { label: string; cls: string }> = {
+    excellent: { label: '优', cls: 'q-excellent' },
+    good: { label: '良', cls: 'q-good' },
+    fair: { label: '中', cls: 'q-fair' },
+    poor: { label: '差', cls: 'q-poor' },
+  };
+  let heroIpCopied = $state(false);
+  let heroTypeLabel = $derived(egress?.ip_type ? (IP_TYPE_LABEL[egress.ip_type] ?? null) : null);
+  let heroQuality = $derived.by(() => {
+    if (!egress) return null;
+    const key = egress.quality ?? (egress.ip_type === 'residential' || egress.ip_type === 'mobile' ? 'excellent' : 'good');
+    return QUALITY_META[key] ?? QUALITY_META.good;
+  });
+  let heroQualityTitle = $derived.by(() => {
+    if (!egress) return '';
+    const parts: string[] = [];
+    if (heroTypeLabel) parts.push(`类型：${heroTypeLabel}`);
+    const nodeDelay = currentNode ? store.proxyDelays[currentNode] : undefined;
+    const ms = nodeDelay && nodeDelay > 0 ? nodeDelay : egress.latency_ms;
+    if (ms != null) parts.push(`探测延迟：${ms} ms`);
+    if (egress.is_proxy) parts.push('被探测库标记为代理出口');
+    return parts.join(' · ') || '基于探测结果评估';
+  });
+  let heroRegionNode = $derived.by(() => {
+    if (!egress) return heroSub;
+    const cleanNode = currentNode ? stripFlagEmoji(currentNode) : '';
+    if (!cleanNode) return egressFlagCode ?? '—';
+    if (egressFlagCode && nodeFlagCode && egressFlagCode !== nodeFlagCode) {
+      return `${cleanNode} · IP ${egressFlagCode}`;
+    }
+    return `${nodeFlagCode ?? egressFlagCode ?? '—'} · ${cleanNode}`;
+  });
+  async function copyHeroIp(): Promise<void> {
+    const val = egress?.ip;
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      heroIpCopied = true;
+      store.notify('ok', `已复制出口 IP：${val}`);
+      setTimeout(() => (heroIpCopied = false), 1500);
+    } catch {
+      store.notify('err', '复制失败，请手动选择文本复制');
+    }
+  }
+
+  /** Precomputed unit polar samples (zero trig inside rAF). */
+  const WAVE_SAMPLES = 120;
+  const WAVE_COS_T = new Float64Array(WAVE_SAMPLES);
+  const WAVE_SIN_T = new Float64Array(WAVE_SAMPLES);
+  const WAVE_COS_10 = new Float64Array(WAVE_SAMPLES);
+  const WAVE_COS_7 = new Float64Array(WAVE_SAMPLES);
+  for (let i = 0; i < WAVE_SAMPLES; i += 1) {
+    const theta = (i / WAVE_SAMPLES) * Math.PI * 2;
+    WAVE_COS_T[i] = Math.cos(theta);
+    WAVE_SIN_T[i] = Math.sin(theta);
+    WAVE_COS_10[i] = Math.cos(theta * 10);
+    WAVE_COS_7[i] = Math.cos(theta * 7);
+  }
+
+  function clamp01(v: number): number {
+    return v <= 0 ? 0 : v >= 1 ? 1 : v;
+  }
+
+  function smoothstep(edge0: number, edge1: number, x: number): number {
+    const t = clamp01((x - edge0) / (edge1 - edge0));
+    return t * t * (3 - 2 * t);
+  }
+
+  function easeOutCubic(x: number): number {
+    const t = clamp01(x);
+    return 1 - Math.pow(1 - t, 3);
+  }
+
+  function easeInOutCubic(x: number): number {
+    const t = clamp01(x);
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+
+  /** Subtle ~2% organic settle without clipping SVG bounds. */
+  function easeOutSoftBack(x: number): number {
+    const t = clamp01(x);
+    const c1 = 0.85;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  }
+
+  function buildPolarWavePath(
+    cx: number,
+    cy: number,
+    radius: number,
+    amp: number,
+    cosN: Float64Array,
+  ): string {
+    let d = '';
+    for (let i = 0; i < WAVE_SAMPLES; i += 1) {
+      const r = radius + amp * cosN[i];
+      const x = cx + r * WAVE_COS_T[i];
+      const y = cy + r * WAVE_SIN_T[i];
+      d += `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)} `;
+    }
+    return `${d}Z`;
+  }
+
+  function isReducedMotion(): boolean {
+    if (typeof window === 'undefined') return true;
+    if (document.documentElement.dataset.motion === 'reduced') return true;
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+
+  let orbMorph = $state(0);
+  let orbInitialized = false;
+  let orbRaf: number | null = null;
+
+  function animateOrbMorph(target: number): void {
+    if (orbRaf !== null) {
+      cancelAnimationFrame(orbRaf);
+      orbRaf = null;
+    }
+    if (isReducedMotion() || Math.abs(target - orbMorph) < 0.001) {
+      orbMorph = target;
+      return;
+    }
+    const from = orbMorph;
+    const expanding = target > from;
+    const duration = Math.max(140, (expanding ? 520 : 420) * Math.abs(target - from));
+    const t0 = performance.now();
+    const tick = (now: number) => {
+      const p = clamp01((now - t0) / duration);
+      const eased = expanding ? easeOutCubic(p) : easeInOutCubic(p);
+      orbMorph = from + (target - from) * eased;
+      if (p < 1) {
+        orbRaf = requestAnimationFrame(tick);
+      } else {
+        orbMorph = target;
+        orbRaf = null;
+      }
+    };
+    orbRaf = requestAnimationFrame(tick);
+  }
+
+  onDestroy(() => {
+    if (orbRaf !== null) {
+      cancelAnimationFrame(orbRaf);
+      orbRaf = null;
+    }
+  });
+
+  /** Country/region code for the circular SVG flag (holds last flag while probing). */
+  let heroProbing = $derived(store.egressProbing && !egress);
+  let lastEgressFlag = $state<string | null>(null);
+  $effect(() => {
+    const code = detectCountryCode(egress?.country_code);
+    if (code) lastEgressFlag = code;
+  });
+  let nodeFlagCode = $derived(kernelRunning ? detectCountryCode(currentNode) : null);
+  let egressFlagCode = $derived(detectCountryCode(egress?.country_code));
+  let heroFlagCode = $derived(
+    nodeFlagCode ??
+      egressFlagCode ??
+      (heroProbing && lastEgressFlag ? lastEgressFlag : null),
+  );
+
+  // Continuous morph sync with kernel state (instant on initial mount).
+  $effect(() => {
+    const target = kernelRunning ? 1 : 0;
+    untrack(() => {
+      if (!orbInitialized) {
+        orbInitialized = true;
+        orbMorph = target;
+        return;
+      }
+      animateOrbMorph(target);
+    });
+  });
+
+  let ambR = $derived(44 + (186 - 44) * orbMorph);
+  let ambA = $derived(15 * smoothstep(0.06, 0.92, orbMorph));
+  let ambientWavePath = $derived(buildPolarWavePath(210, 210, ambR, ambA, WAVE_COS_7));
+  let ambR2 = $derived(43 + (124 - 43) * smoothstep(0.08, 1, orbMorph));
+  let ambA2 = $derived(9 * smoothstep(0.12, 0.96, orbMorph));
+  let ambientInnerPath = $derived(buildPolarWavePath(210, 210, ambR2, ambA2, WAVE_COS_7));
+  let ambStrokeOpacity = $derived(Math.max(0, 1 - orbMorph * 3.2));
+
+  let orbOuterR = $derived(
+    35.5 +
+      (42.8 - 35.5) *
+        (orbMorph > 0 && orbMorph < 1 ? Math.min(1.03, easeOutSoftBack(orbMorph)) : orbMorph),
+  );
+  let orbOuterA = $derived(4.4 * smoothstep(0.04, 0.9, orbMorph));
+  let orbWavePath = $derived(buildPolarWavePath(50, 50, orbOuterR, orbOuterA, WAVE_COS_10));
+  let orbCoreR = $derived(26.8 * easeOutCubic(clamp01((orbMorph - 0.05) / 0.9)));
+  let orbCoreActive = $derived(orbMorph >= 0.4);
+  let orbSpinning = $derived(kernelRunning || orbMorph > 0.015);
 
   // ---- Traffic card -----------------------------------------------------
   function clamp(v: number, lo: number, hi: number): number {
@@ -222,14 +435,13 @@
     // between idle ticks becomes a soft mound instead of a needle.
     const rawValues = pts.map(pick);
     const values = smoothTraffic(rawValues);
-    const step = w / (values.length - 1);
     const coords = values.map((v, i) => ({
-      x: i * step,
-      y: h - 1.5 - Math.min(1, v / chartMax) * (h - 9),
+      x: 1 + (i / (values.length - 1)) * 98,
+      y: 35 - Math.min(1, v / chartMax) * 29,
       raw: rawValues[i],
     }));
     const line = smoothPath(coords);
-    return { line, area: `${line} L${w},${h} L0,${h} Z`, coords };
+    return { line, area: `${line} L${coords[coords.length - 1].x.toFixed(2)},${h} L${coords[0].x.toFixed(2)},${h} Z`, coords };
   }
 
   let upSeries = $derived(series((p) => p.up));
@@ -341,8 +553,8 @@
     const seq = ++serviceSeq;
     serviceRun.key = key;
     serviceTesting = true;
+    serviceResults = {};
     try {
-      const next: Partial<Record<ServiceId, { key: string; ms: number }>> = {};
       await Promise.all(
         SERVICES.map(async (svc) => {
           let ms: number;
@@ -353,11 +565,10 @@
           }
           // Superseded by a newer run, or the exit changed while in flight.
           if (seq !== serviceSeq || key !== serviceKey()) return;
-          next[svc.id] = { key, ms };
+          serviceResults = { ...serviceResults, [svc.id]: { key, ms } };
         }),
       );
       if (seq !== serviceSeq || key !== serviceKey()) return;
-      serviceResults = next;
       serviceRun.last = key;
     } finally {
       if (seq === serviceSeq) {
@@ -989,8 +1200,10 @@
         {/if}
 
         {#if id === 'status'}
-          <!-- Aether Clash's own command card: status, flag + exit IP, meta & flat prism power key. -->
-          <div class="hero">
+          <!-- Aether Clash expressive command card: concentric radial liquid
+               permeation wave, continuous polar-wave morphing power orb with
+               radial inner core bloom, probing shimmer skeletons, and flag orbit. -->
+          <div class="hero" class:running={kernelRunning}>
             <div class="hero-info">
               <div class="tile-head">
                 <Icon name="shield" size={14} />
@@ -998,10 +1211,79 @@
                 <span class="badge {stateCls}"><span class="dot {stateCls}" class:pulse={stateCls === 'ok'}></span>{stateLabel}</span>
               </div>
               <div class="hero-main">
-                <Flag code={heroFlagCode} size={40} shape="circle" />
+                <div class="hero-flag-wrap" class:running={kernelRunning} class:probing={heroProbing}>
+                  {#if heroProbing}
+                    <svg class="flag-orbit" viewBox="0 0 54 54" aria-hidden="true">
+                      <circle class="flag-orbit-track" cx="27" cy="27" r="24.5" />
+                      <circle class="flag-orbit-arc" cx="27" cy="27" r="24.5" />
+                    </svg>
+                  {:else}
+                    <span class="flag-radar" aria-hidden="true"></span>
+                  {/if}
+                  {#key heroFlagCode ?? 'none'}
+                    <div class="flag-flip">
+                      <Flag code={heroFlagCode} size={44} shape="circle" />
+                    </div>
+                  {/key}
+                </div>
                 <div class="hero-text">
-                  <strong class="hero-ip num ellipsis" title={heroValue}>{heroValue}</strong>
-                  <span class="muted small ellipsis" title={heroSub}>{heroSub}</span>
+                  {#if heroProbing}
+                    <span class="hero-skel skel-ip" aria-hidden="true"></span>
+                    <div class="hero-skel-row" aria-hidden="true">
+                      <span class="hero-skel skel-pill"></span>
+                      <span class="hero-skel skel-pill sm"></span>
+                    </div>
+                  {:else}
+                    {#if egress?.ip}
+                      <button
+                        type="button"
+                        class="hero-ip-btn"
+                        title="点击复制出口 IP"
+                        onclick={() => void copyHeroIp()}
+                      >
+                        <strong class="hero-ip num ellipsis">{heroValue}</strong>
+                        {#if heroIpCopied}
+                          <span class="ip-copied"><Icon name="check" size={13} stroke={2.4} class="pop-once" /></span>
+                        {/if}
+                      </button>
+                    {:else}
+                      <strong class="hero-ip num ellipsis" title={heroValue}>{heroValue}</strong>
+                    {/if}
+                    {#key `${heroValue}|${heroTypeLabel ?? ''}|${heroQuality?.label ?? ''}`}
+                      {#if egress}
+                        <div class="hero-tags">
+                          {#if heroTypeLabel}
+                            <span class="ip-pill type">{heroTypeLabel}</span>
+                          {/if}
+                          {#if heroQuality}
+                            <span class="ip-pill quality {heroQuality.cls}" title={heroQualityTitle}>{heroQuality.label}</span>
+                          {/if}
+                          {#if autoGroupName}
+                            <span
+                              class="ip-pill auto"
+                              title={`由「${autoGroupName}」自动测速切换；点击策略组可手动固定节点`}
+                            >自动</span>
+                          {/if}
+                          <span class="muted small ellipsis" title={heroRegionNode}>{heroRegionNode}</span>
+                        </div>
+                      {:else if kernelRunning && store.egressFailed}
+                        <div class="hero-sub-row">
+                          <span class="muted small ellipsis" title={heroSub}>{heroSub}</span>
+                          <button
+                            type="button"
+                            class="hero-reprobe"
+                            title="出口 IP 探测超时，点击立即重新探测"
+                            onclick={() => void store.refreshEgress(true)}
+                          >
+                            <Icon name="refresh" size={11} />
+                            <span>重新探测</span>
+                          </button>
+                        </div>
+                      {:else}
+                        <span class="muted small ellipsis" title={heroSub}>{heroSub}</span>
+                      {/if}
+                    {/key}
+                  {/if}
                 </div>
               </div>
               <div class="hero-meta">
@@ -1011,7 +1293,11 @@
                 </div>
                 <div>
                   <span class="muted small">组织</span>
-                  <strong class="ellipsis" title={heroOrg}>{heroOrg}</strong>
+                  {#if heroProbing}
+                    <span class="hero-skel skel-org" aria-hidden="true"></span>
+                  {:else}
+                    <strong class="ellipsis" title={heroOrg}>{heroOrg}</strong>
+                  {/if}
                 </div>
                 <div>
                   <span class="muted small">混合端口</span>
@@ -1020,21 +1306,66 @@
               </div>
             </div>
             <div class="hero-ctl">
+              <svg
+                class="orb-ambient"
+                class:spinning={orbSpinning}
+                viewBox="0 0 420 420"
+                aria-hidden="true"
+              >
+                <defs>
+                  <radialGradient id="heroLiquidGrad" cx="50%" cy="50%" r="50%">
+                    <stop offset="0%" style="stop-color: var(--hero-liquid-inner)" />
+                    <stop offset="100%" style="stop-color: var(--hero-liquid-outer)" />
+                  </radialGradient>
+                </defs>
+                <g class="amb-rot">
+                  <path
+                    class="amb-wave"
+                    d={ambientWavePath}
+                    fill="url(#heroLiquidGrad)"
+                    stroke="var(--line)"
+                    stroke-width="1"
+                    stroke-opacity={ambStrokeOpacity.toFixed(3)}
+                  />
+                </g>
+                <g class="amb-rot-rev" style={`opacity:${(orbMorph * 0.42).toFixed(3)}`}>
+                  <path class="amb-wave-inner" d={ambientInnerPath} />
+                </g>
+              </svg>
               <button
                 type="button"
-                class="prism"
+                class="hero-orb"
                 class:on={kernelRunning}
-                class:busy={kernelBusy || starting}
-                title={kernelRunning ? '停止内核' : '启动内核'}
+                class:busy={(kernelBusy || starting) && !kernelRunning}
+                title={kernelRunning ? '停止内核' : kernelBusy || starting ? '正在切换状态…' : '启动内核'}
                 aria-label={kernelRunning ? '停止内核' : '启动内核'}
                 aria-pressed={kernelRunning}
                 disabled={!!store.busy || starting}
                 onclick={toggleKernel}
               >
-                <span class="prism-frame" aria-hidden="true"></span>
-                <Icon name="power" size={26} stroke={2} />
+                <svg class="orb-svg" viewBox="0 0 100 100" aria-hidden="true">
+                  <g class="orb-rot" class:spinning={orbSpinning}>
+                    <path class="orb-shape" d={orbWavePath} />
+                  </g>
+                  {#if (kernelBusy || starting) && !kernelRunning}
+                    <circle class="orb-busy-arc" cx="50" cy="50" r="42" />
+                  {/if}
+                  <circle
+                    class="orb-inner-core"
+                    cx="50"
+                    cy="50"
+                    r={orbCoreR.toFixed(2)}
+                    style={`opacity:${orbCoreR > 0.2 ? 1 : 0}`}
+                  />
+                </svg>
+                <span
+                  class="orb-glyph"
+                  class:core-active={orbCoreActive}
+                  class:busy={(kernelBusy || starting) && !kernelRunning}
+                >
+                  <Icon name="power" size={23} stroke={2.15} />
+                </span>
               </button>
-              <span class="prism-caption muted small">{kernelRunning ? '运行中' : '点击启动'}</span>
             </div>
           </div>
         {:else if id === 'upload'}
@@ -1296,8 +1627,10 @@
             </button>
           </div>
           <div class="matrix">
-            {#each SERVICES as svc (svc.id)}
-              <div class="subcard cell" title={`${svc.label} · ${serviceText(svc.id)}`}>
+            {#each SERVICES as svc, si (svc.id)}
+              {@const ms = serviceMs(svc.id)}
+              {@const cellTesting = serviceTesting && ms === null}
+              <div class="subcard cell" class:testing={cellTesting} style={`--si:${si}`} title={`${svc.label} · ${serviceText(svc.id)}`}>
                 <span class="svc-icon" aria-hidden="true">
                   {#if svc.id === 'google'}
                     <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
@@ -1317,7 +1650,15 @@
                     </svg>
                   {/if}
                 </span>
-                <span class="svc-ms num {serviceCls(svc.id)}">{serviceText(svc.id)}</span>
+                <span class="svc-ms num {serviceCls(svc.id)}">
+                  {#if cellTesting}
+                    <Icon name="refresh" size={12} class="spin svc-spin" />
+                  {:else}
+                    {#key serviceText(svc.id)}
+                      <span class="svc-ms-val">{serviceText(svc.id)}</span>
+                    {/key}
+                  {/if}
+                </span>
               </div>
             {/each}
           </div>
@@ -1336,12 +1677,29 @@
             >
               <Icon name="refresh" size={13} class={refreshingConfig ? 'spin' : ''} />
             </button>
-            <button type="button" class="round-btn sm" title="打开配置抽屉" aria-label="打开配置抽屉" onclick={() => store.openDrawer({ kind: 'profiles' })}>
+            <button
+              type="button"
+              class="round-btn sm"
+              title={activeProfile ? '查看当前机场信息' : '导入或选择配置'}
+              aria-label={activeProfile ? '查看当前机场信息' : '导入或选择配置'}
+              onclick={() => store.openDrawer({ kind: 'profiles', mode: activeProfile ? 'info' : 'switch' })}
+            >
               <Icon name="chevron" size={13} class="rot" />
             </button>
           </div>
           {#if activeProfile}
-            <div class="cfg-name ellipsis" title={activeProfile.meta.name}>{activeProfile.meta.name}</div>
+            <div class="cfg-name-row">
+              <strong class="cfg-name ellipsis" title={activeProfile.meta.name}>{activeProfile.meta.name}</strong>
+              <button
+                type="button"
+                class="cfg-swap-btn"
+                title="切换订阅"
+                aria-label="切换订阅"
+                onclick={() => store.openDrawer({ kind: 'profiles', mode: 'switch' })}
+              >
+                <Icon name="swap" size={14} />
+              </button>
+            </div>
             <div class="row small muted">
               <span>更新于 {formatAgo(activeProfile.meta.updated_at)}</span>
               <span class="spacer"></span>
@@ -1373,7 +1731,7 @@
               <p class="hint" style="margin:0">该订阅未提供流量信息</p>
             {/if}
           {:else}
-            <button type="button" class="ghost sm" onclick={() => store.openDrawer({ kind: 'profiles' })}>
+            <button type="button" class="ghost sm" onclick={() => store.openDrawer({ kind: 'profiles', mode: 'switch' })}>
               <Icon name="plus" size={13} />导入订阅
             </button>
           {/if}
@@ -1483,18 +1841,25 @@
             </div>
           {:else}
             <div class="groups scroll">
-              {#each groups as g (g.name)}
+              {#each dashGroups as g (g.name)}
+                {@const isActiveEntry = kernelRunning && outbound.entry === g.name}
                 {@const nowText = g.entry.now || `${g.entry.all?.length ?? 0} 个成员`}
                 {@const nowCode = g.entry.now ? detectCountryCode(g.entry.now) : null}
                 <button
                   type="button"
                   class="subcard group"
+                  class:active-entry={isActiveEntry}
                   onclick={() => store.openDrawer({ kind: 'proxies', group: g.name })}
-                  title={g.name}
+                  title={isActiveEntry ? `${g.name}（当前生效入口）` : g.name}
                 >
-                  <span class="ibadge square">{initialOf(g.name)}</span>
+                  <span class="ibadge square" class:on={isActiveEntry}>{initialOf(g.name)}</span>
                   <span class="group-text">
-                    <strong class="ellipsis">{g.name}</strong>
+                    <span class="group-head-line">
+                      <strong class="ellipsis">{g.name}</strong>
+                      {#if isActiveEntry}
+                        <span class="group-active-pill">生效</span>
+                      {/if}
+                    </span>
                     <span class="group-now muted small">
                       {#if nowCode}<Flag code={nowCode} size={13} shape="rect" />{/if}
                       <span class="ellipsis">{g.entry.now ? stripFlagEmoji(g.entry.now) : nowText}</span>
@@ -1725,22 +2090,36 @@
           <div class="tile-head">
             <Icon name="chip" size={13} />
             <span class="label">内核与版本</span>
+            {#if store.hasKernelUpdate() && store.kernelUpdate && !store.isKernelUpdateSkipped()}
+              <span class="badge accent num">新版本</span>
+            {/if}
             <span class="spacer"></span>
             <span class="badge {stateCls}"><span class="dot {stateCls}" class:pulse={stateCls === 'ok'}></span>{kernelRunning ? '运行中' : '已停止'}</span>
           </div>
           <div class="kernel-grid">
             <div class="subcard k-cell">
               <span class="muted small">版本</span>
-              <strong class="num ellipsis">{store.info?.kernel_version ?? '—'}</strong>
+              <strong class="num ellipsis">{store.kernelInfo?.current_version ?? store.info?.kernel_version ?? '—'}</strong>
             </div>
             <div class="subcard k-cell">
               <span class="muted small">平台</span>
               <strong class="ellipsis">{platformLabel(store.info?.platform)}</strong>
             </div>
           </div>
-          <button type="button" class="btn-tonal sm full-w" onclick={() => store.go('settings')}>
-            <Icon name="refresh" size={13} />前往内核管理
-          </button>
+          {#if (store.hasKernelUpdate() && store.kernelUpdate && !store.isKernelUpdateSkipped()) || store.kernelUpdating}
+            <button
+              type="button"
+              class="btn-tonal sm full-w"
+              onclick={() => (store.kernelUpdateModalOpen = true)}
+            >
+              <Icon name={store.kernelUpdating ? 'refresh' : 'download'} size={13} class={store.kernelUpdating ? 'spin' : ''} />
+              {store.kernelUpdating ? '正在更新内核…' : `更新内核到 ${store.kernelUpdate?.latest_version}`}
+            </button>
+          {:else}
+            <button type="button" class="btn-tonal sm full-w" onclick={() => store.go('settings')}>
+              <Icon name="refresh" size={13} />前往内核管理
+            </button>
+          {/if}
         {:else if id === 'quick_actions'}
           <div class="tile-head">
             <Icon name="settings" size={13} />
@@ -1907,7 +2286,7 @@
     {#if drawer.kind === 'proxies'}
       <ProxyDrawer focusGroup={drawer.group} onclose={() => store.closeDrawer()} />
     {:else}
-      <ProfileDrawer onclose={() => store.closeDrawer()} />
+      <ProfileDrawer mode={drawer.mode ?? 'switch'} onclose={() => store.closeDrawer()} />
     {/if}
   {/if}
 </div>
@@ -1942,6 +2321,7 @@
   }
 
   .card-tools {
+    position: relative;
     display: flex;
     align-items: center;
     gap: 2px;
@@ -1949,19 +2329,29 @@
     padding: 2px 4px;
     border-radius: var(--radius-xs);
     background: var(--card-2);
-    z-index: 2;
+    z-index: 3;
   }
 
-  /* ---- hero command card ---- */
+  /* ---- hero command card (concentric radial liquid permeation + true SVG morph) ---- */
   .hero {
+    --hero-liquid-inner: color-mix(in srgb, var(--card-2) 72%, var(--primary) 16%);
+    --hero-liquid-outer: color-mix(in srgb, var(--card-2) 88%, var(--primary) 6%);
     display: flex;
     align-items: center;
-    gap: 14px;
+    gap: 16px;
     flex: 1;
     min-height: 146px;
+    position: relative;
+  }
+
+  :global(html[data-theme='light']) .hero {
+    --hero-liquid-inner: color-mix(in srgb, var(--primary) 15%, #ffffff);
+    --hero-liquid-outer: color-mix(in srgb, var(--primary) 7%, var(--card-2));
   }
 
   .hero-info {
+    position: relative;
+    z-index: 2;
     flex: 1;
     min-width: 0;
     display: flex;
@@ -1974,15 +2364,170 @@
   .hero-main {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 14px;
     min-width: 0;
+  }
+
+  /* Flag sphere with crystal sheen, 3D country-flip, radar pulse & orbital arc. */
+  .hero-flag-wrap {
+    position: relative;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: transform 0.24s var(--ease-bounce);
+  }
+
+  .hero-flag-wrap:hover {
+    transform: scale(1.08);
+  }
+
+  .hero-flag-wrap::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    background: linear-gradient(145deg, rgba(255, 255, 255, 0.34) 0%, rgba(255, 255, 255, 0) 48%);
+    box-shadow: inset 0 1px 2px rgba(255, 255, 255, 0.35), inset 0 -2px 5px rgba(0, 0, 0, 0.16);
+    pointer-events: none;
+  }
+
+  .flag-radar {
+    position: absolute;
+    inset: -3px;
+    border-radius: 50%;
+    border: 1.5px solid transparent;
+    pointer-events: none;
+  }
+
+  .hero-flag-wrap.running .flag-radar {
+    border-color: color-mix(in srgb, var(--primary) 55%, transparent);
+    animation: flag-radar-pulse 3.2s ease-out infinite;
+  }
+
+  .flag-orbit {
+    position: absolute;
+    inset: -5px;
+    width: 54px;
+    height: 54px;
+    pointer-events: none;
+    animation: svg-spin 1.05s linear infinite;
+  }
+
+  .flag-orbit-track {
+    fill: none;
+    stroke: color-mix(in srgb, var(--primary) 20%, transparent);
+    stroke-width: 2;
+  }
+
+  .flag-orbit-arc {
+    fill: none;
+    stroke: var(--primary);
+    stroke-width: 2.2;
+    stroke-linecap: round;
+    stroke-dasharray: 44 112;
+  }
+
+  @keyframes flag-radar-pulse {
+    0% { transform: scale(0.96); opacity: 0.7; }
+    65% { transform: scale(1.26); opacity: 0; }
+    100% { transform: scale(1.26); opacity: 0; }
+  }
+
+  .flag-flip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    animation: flag-flip-in 0.5s var(--ease-spring) backwards;
   }
 
   .hero-text {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 4px;
     min-width: 0;
+    flex: 1;
+  }
+
+  /* Shimmer skeletons matching exact line heights during egress probe. */
+  .hero-skel {
+    display: block;
+    border-radius: 999px;
+    background-image: linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--card-2) 92%, var(--text) 6%) 25%,
+      color-mix(in srgb, var(--card-hover) 86%, var(--text) 14%) 50%,
+      color-mix(in srgb, var(--card-2) 92%, var(--text) 6%) 75%
+    );
+    background-size: 200% 100%;
+    animation: shimmer-sweep 1.25s ease-in-out infinite;
+  }
+
+  .hero-skel.skel-ip {
+    width: min(176px, 78%);
+    height: calc(22px * var(--ui-scale));
+    margin: 1px 0 2px;
+  }
+
+  .hero-skel-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: calc(19px * var(--ui-scale));
+  }
+
+  .hero-skel.skel-pill {
+    width: 46px;
+    height: calc(16px * var(--ui-scale));
+  }
+
+  .hero-skel.skel-pill.sm {
+    width: 34px;
+  }
+
+  .hero-skel.skel-org {
+    width: min(132px, 85%);
+    height: calc(14px * var(--ui-scale));
+    margin: 2px 0;
+  }
+
+  .hero-ip-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-start;
+    align-self: flex-start;
+    gap: 6px;
+    padding: 0;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .hero-ip-btn:hover:not(:disabled) {
+    background: transparent;
+    color: var(--primary);
+  }
+
+  .hero-ip-btn:hover:not(:disabled) .hero-ip {
+    color: var(--primary);
+  }
+
+  .hero-ip-btn:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+
+  .ip-copied {
+    display: inline-flex;
+    color: var(--ok);
+    flex: none;
   }
 
   .hero-ip {
@@ -1990,14 +2535,109 @@
     font-weight: 700;
     line-height: 1.15;
     color: var(--text-strong);
-    letter-spacing: -0.015em;
+    letter-spacing: -0.02em;
+    transition: color 0.16s ease;
+  }
+
+  /* IP type + quality pills (p2 / p3 red box). */
+  .hero-tags {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    animation: tag-pop 0.34s var(--ease-spring) backwards;
+  }
+
+  .hero-sub-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .hero-reprobe {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: 999px;
+    font-size: calc(11px * var(--ui-scale));
+    font-weight: 550;
+    color: var(--primary);
+    background: color-mix(in srgb, var(--primary) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--primary) 24%, transparent);
+    transition: background-color 0.16s ease, border-color 0.16s ease, transform 0.14s ease;
+  }
+
+  .hero-reprobe:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--primary) 16%, transparent);
+    border-color: color-mix(in srgb, var(--primary) 38%, transparent);
+  }
+
+  .hero-reprobe:active:not(:disabled) {
+    transform: scale(0.96);
+  }
+
+  :global(html[data-motion='reduced']) .hero-reprobe {
+    transition: none;
+  }
+
+  .ip-pill {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1.5px 9px;
+    border-radius: 999px;
+    font-size: calc(11px * var(--ui-scale));
+    font-weight: 650;
+    line-height: 1.45;
+    white-space: nowrap;
+  }
+
+  .ip-pill.type {
+    background: var(--card-2);
+    color: var(--text);
+    border: 1px solid var(--line);
+  }
+
+  .ip-pill.auto {
+    background: var(--primary-soft);
+    color: var(--primary);
+    border: 1px solid color-mix(in srgb, var(--primary) 24%, transparent);
+  }
+
+  .ip-pill.quality.q-excellent {
+    background: #4ade80;
+    color: #052e16;
+  }
+
+  .ip-pill.quality.q-good {
+    background: var(--primary-soft);
+    color: var(--primary);
+  }
+
+  .ip-pill.quality.q-fair {
+    background: var(--warn-soft);
+    color: var(--warn);
+  }
+
+  .ip-pill.quality.q-poor {
+    background: var(--bad-soft);
+    color: var(--bad);
+  }
+
+  :global(html[data-theme='light']) .ip-pill.quality.q-excellent {
+    background: var(--ok-soft);
+    color: var(--ok);
   }
 
   .hero-meta {
     margin-top: 2px;
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, auto));
-    justify-content: start;
+    grid-template-columns: minmax(66px, auto) minmax(0, 1fr) minmax(56px, auto);
     gap: 8px 20px;
   }
 
@@ -2012,87 +2652,175 @@
     font-size: calc(13px * var(--ui-scale));
     font-weight: 600;
     color: var(--text-strong);
-    /* A value must never break into one character per line, however narrow the
-       card was resized: clip it and let the `title` tooltip carry the rest. */
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
   .hero-ctl {
+    position: relative;
+    z-index: 1;
     flex: none;
-    width: 104px;
+    width: 112px;
     display: flex;
-    flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 7px;
-    position: relative;
   }
 
-  /* Matte flat power key — zero radial glow halo. */
-  .prism {
+  /* Layer 1: Concentric ambient liquid wave expanding from the orb's center. */
+  .orb-ambient {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 420px;
+    height: 420px;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .amb-rot {
+    transform-box: view-box;
+    transform-origin: 210px 210px;
+    animation: svg-spin 46s linear infinite;
+    animation-play-state: paused;
+  }
+
+  .amb-rot-rev {
+    transform-box: view-box;
+    transform-origin: 210px 210px;
+    animation: svg-spin 64s linear infinite reverse;
+    animation-play-state: paused;
+  }
+
+  .orb-ambient.spinning .amb-rot,
+  .orb-ambient.spinning .amb-rot-rev {
+    animation-play-state: running;
+  }
+
+  .amb-wave-inner {
+    fill: color-mix(in srgb, var(--primary) 9%, transparent);
+  }
+
+  /* Layer 2: Continuous polar-wave morphing power orb with radial inner core. */
+  .hero-orb {
     position: relative;
-    width: 78px;
-    height: 78px;
+    z-index: 1;
+    width: 96px;
+    height: 96px;
     padding: 0;
     border: none;
-    border-radius: 26px;
-    background: var(--card-2);
-    color: var(--muted);
-    transition: transform 0.14s ease, color 0.14s ease, background 0.14s ease;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--primary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: transform 0.28s var(--ease-bounce);
   }
 
-  .prism:hover:not(:disabled) {
-    background: var(--card-hover);
-    transform: translateY(-1px);
+  .hero-orb:hover:not(:disabled) {
+    background: transparent;
+    transform: scale(1.05);
   }
 
-  .prism:active:not(:disabled) {
-    transform: scale(0.97);
+  .hero-orb:active:not(:disabled) {
+    transform: scale(0.91);
   }
 
-  .prism:disabled {
-    opacity: 0.6;
+  .hero-orb:disabled {
+    opacity: 0.78;
   }
 
-  .prism-frame {
+  .orb-svg {
     position: absolute;
-    inset: 8px;
-    border-radius: 20px;
-    border: 1.5px solid var(--line-strong);
-    transition: border-color 0.14s ease;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+    pointer-events: none;
   }
 
-  .prism :global(.icon) {
+  .orb-rot {
+    transform-box: view-box;
+    transform-origin: 50px 50px;
+    animation: svg-spin 22s linear infinite;
+    animation-play-state: paused;
+  }
+
+  .orb-rot.spinning {
+    animation-play-state: running;
+  }
+
+  .orb-shape {
+    fill: color-mix(in srgb, var(--primary) 58%, #dce7ff);
+    transition: fill 0.36s ease;
+  }
+
+  :global(html[data-theme='light']) .orb-shape {
+    fill: var(--primary);
+  }
+
+  :global(html[data-theme='light']) .hero-orb.on .orb-shape {
+    fill: color-mix(in srgb, var(--primary) 72%, #ffffff);
+  }
+
+  .orb-busy-arc {
+    fill: none;
+    stroke: var(--primary);
+    stroke-width: 2.5;
+    stroke-linecap: round;
+    stroke-dasharray: 52 212;
+    transform-box: view-box;
+    transform-origin: 50px 50px;
+    animation: svg-spin 1.15s linear infinite;
+  }
+
+  .orb-inner-core {
+    fill: #1b1d24;
+    filter: drop-shadow(0 3px 8px rgba(0, 0, 0, 0.42));
+  }
+
+  :global(html[data-theme='light']) .orb-inner-core {
+    fill: #ffffff;
+    filter: drop-shadow(0 3px 8px rgba(15, 23, 42, 0.14));
+  }
+
+  .orb-glyph {
     position: relative;
+    z-index: 2;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #0e1d42;
+    transition: color 0.22s ease, transform 0.28s var(--ease-bounce);
   }
 
-  .prism.on {
-    background: var(--primary);
-    color: var(--on-primary);
+  .orb-glyph.core-active {
+    color: color-mix(in srgb, var(--primary) 64%, #e2ebff);
   }
 
-  .prism.on .prism-frame {
-    border-color: color-mix(in srgb, var(--on-primary) 38%, transparent);
+  :global(html[data-theme='light']) .orb-glyph {
+    color: #ffffff;
   }
 
-  .prism.on:hover:not(:disabled) {
-    background: var(--primary-container);
+  :global(html[data-theme='light']) .orb-glyph.core-active {
+    color: var(--primary);
   }
 
-  .prism.busy {
-    animation: pulse 1.1s ease-in-out infinite;
+  .orb-glyph.busy {
+    animation: orb-glyph-pulse 1.2s ease-in-out infinite;
   }
 
-  .prism-caption {
-    position: relative;
-    font-size: calc(11px * var(--ui-scale));
+  @keyframes orb-glyph-pulse {
+    0%, 100% { transform: scale(1); opacity: 0.92; }
+    50% { transform: scale(0.88); opacity: 0.56; }
   }
 
-  @keyframes pulse {
-    0%, 100% { transform: scale(1); }
-    50% { transform: scale(0.95); }
+  @keyframes svg-spin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
   }
 
   /* Outbound mode strip: equal-width segments across the card. (Not `.pills.grow`
@@ -2149,6 +2877,14 @@
     flex: 1 1 0;
     min-width: 0;
     padding: 6px 8px;
+  }
+
+  .tile.outbound-tile .modes > button :global(.icon) {
+    transition: transform 0.22s var(--ease-bounce);
+  }
+
+  .tile.outbound-tile .modes > button.active :global(.icon) {
+    transform: scale(1.14);
   }
 
   .outbound-lead {
@@ -2256,7 +2992,7 @@
 
   .spark-grid {
     stroke: var(--line-strong);
-    stroke-opacity: 0.45;
+    stroke-opacity: 0.24;
     stroke-width: 1;
     stroke-dasharray: 2 3;
   }
@@ -2343,15 +3079,16 @@
     right: var(--pad-x);
     top: 50%;
     border-top: 1px dashed var(--line-strong);
-    opacity: 0.55;
+    opacity: 0.35;
   }
 
   .spark-empty span {
     position: relative;
-    padding: 2px 10px;
+    padding: 1px 8px;
     border-radius: 999px;
     background: var(--card);
     color: var(--faint);
+    font-size: calc(11px * var(--ui-scale));
   }
 
   /* ---- compact row tiles ---- */
@@ -2385,10 +3122,42 @@
   }
 
   /* ---- small tiles ---- */
+  .cfg-name-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
   .cfg-name {
-    font-size: calc(13px * var(--ui-scale));
-    font-weight: 600;
+    font-size: calc(14.5px * var(--ui-scale));
+    font-weight: 650;
     color: var(--text-strong);
+    min-width: 0;
+  }
+
+  .cfg-swap-btn {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--muted);
+    flex: none;
+  }
+
+  .cfg-swap-btn:hover:not(:disabled) {
+    background: var(--primary-soft);
+    color: var(--primary);
+  }
+
+  .cfg-swap-btn:hover:not(:disabled) :global(.icon) {
+    transform: scale(1.14) rotate(8deg);
+  }
+
+  .cfg-swap-btn :global(.icon) {
+    transition: transform 0.22s var(--ease-bounce);
   }
 
   .quota {
@@ -2444,6 +3213,19 @@
     gap: 8px;
     padding: 8px 10px;
     font-size: calc(11.5px * var(--ui-scale));
+    transition: background 0.16s ease, transform 0.16s var(--ease-spring);
+  }
+
+  .cell:hover {
+    background: var(--card-hover);
+    transform: translateY(-1px);
+  }
+
+  .cell.testing {
+    background-image: linear-gradient(90deg, var(--card-2) 25%, var(--card-hover) 50%, var(--card-2) 75%);
+    background-size: 200% 100%;
+    animation: shimmer-sweep 1.2s ease-in-out infinite;
+    animation-delay: calc(var(--si, 0) * 110ms);
   }
 
   .svc-icon {
@@ -2456,6 +3238,19 @@
     font-weight: 600;
     flex: none;
     white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    min-height: 16px;
+    transition: color 0.18s ease;
+  }
+
+  :global(.svc-spin) {
+    color: var(--muted);
+  }
+
+  .svc-ms-val {
+    display: inline-block;
+    animation: tag-pop 0.26s var(--ease-spring) backwards;
   }
 
   .sys-row {
@@ -2657,15 +3452,14 @@
       display: none;
     }
 
-    .prism {
-      width: 48px;
-      height: 48px;
-      border-radius: 18px;
+    .hero-orb {
+      width: 76px;
+      height: 76px;
     }
 
-    .prism-frame {
-      inset: 6px;
-      border-radius: 13px;
+    .orb-ambient {
+      width: 320px;
+      height: 320px;
     }
 
     .hero-ip {
@@ -2797,6 +3591,44 @@
 
   .group:hover:not(:disabled) {
     background: var(--card-hover);
+    transform: translateX(2px);
+  }
+
+  .group:active:not(:disabled) {
+    transform: none;
+    background: var(--card-hover);
+  }
+
+  .group.active-entry:active:not(:disabled) {
+    background: color-mix(in srgb, var(--primary-soft) 84%, var(--card-2));
+  }
+
+  .group.active-entry {
+    background: color-mix(in srgb, var(--primary-soft) 72%, var(--card-2));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 28%, transparent);
+  }
+
+  .group-head-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .group-head-line strong {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .group-active-pill {
+    flex: none;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--primary-soft);
+    color: var(--primary);
+    font-size: calc(10px * var(--ui-scale));
+    font-weight: 650;
+    line-height: 1.5;
   }
 
   /* `align-items: stretch` (not flex-start) is what keeps the two text lines
@@ -2909,13 +3741,14 @@
 
   /* ---- Size controls ---- */
   .size-controls {
+    position: relative;
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 6px;
     margin-top: 0;
     padding-top: 0;
     border-top: none;
-    z-index: 2;
+    z-index: 3;
   }
 
   /* Compact (row) tiles are a three-column grid: the edit strip needs its own
@@ -2969,6 +3802,7 @@
     color: var(--primary);
     background: var(--primary-soft);
     opacity: 1;
+    transform: none;
   }
 
   /* ---- Card library dialog ---- */
@@ -3139,6 +3973,10 @@
   .full-w {
     width: 100%;
     margin-top: auto;
+  }
+
+  .full-w:active:not(:disabled) {
+    transform: scale(0.99);
   }
 
   .sw {
@@ -3318,7 +4156,8 @@
     gap: 2px;
     padding: 2px;
     border-radius: 999px;
-    background: var(--card-2);
+    background: var(--well);
+    border: 1px solid var(--line);
   }
 
   .mini-pills > button {
@@ -3538,6 +4377,12 @@
   }
 
   .qa-btn:hover:not(:disabled) {
+    background: var(--card-hover);
+    color: var(--text-strong);
+  }
+
+  .qa-btn:active:not(:disabled) {
+    transform: none;
     background: var(--card-hover);
     color: var(--text-strong);
   }

@@ -204,3 +204,28 @@ test('an unknown group type is followed instead of being taken for a node', () =
   );
   assert.equal(t.node, 'A');
 });
+
+test('rule mode picks main MATCH selector even when service groups reference it', () => {
+  const proxies = {
+    '示例节点™-智能优选': {
+      type: 'Selector',
+      now: 'US-01',
+      all: ['自动选择', 'HK-01', 'US-01', 'SG-01', 'JP-01'],
+    },
+    '自动选择': { type: 'URLTest', now: 'HK-01', all: ['HK-01', 'US-01'] },
+    '✨ Gemini': { type: 'Selector', now: '☁️ Gemini 机房', all: ['☁️ Gemini 机房', '🤖 AI 服务'] },
+    '🤖 AI 服务': { type: 'Selector', now: '🏠 AI 家宽', all: ['🏠 AI 家宽'] },
+    '☁️ Gemini 机房': { type: 'URLTest', now: 'SG-01', all: ['SG-01'] },
+    '🏠 AI 家宽': { type: 'URLTest', now: 'JP-01', all: ['JP-01'] },
+    '📺 国外流媒体': { type: 'Selector', now: '示例节点™-智能优选', all: ['示例节点™-智能优选', 'HK-01'] },
+    '✈️ Telegram': { type: 'Selector', now: '示例节点™-智能优选', all: ['示例节点™-智能优选', 'US-01'] },
+    'HK-01': { type: 'Shadowsocks' },
+    'US-01': { type: 'Shadowsocks' },
+    'SG-01': { type: 'Shadowsocks' },
+    'JP-01': { type: 'Shadowsocks' },
+    GLOBAL: { type: 'Selector', now: '示例节点™-智能优选', all: ['示例节点™-智能优选', '✨ Gemini', 'HK-01'] },
+  };
+  const t = resolveOutbound(proxies, 'rule');
+  assert.equal(t.entry, '示例节点™-智能优选');
+  assert.equal(t.node, 'US-01');
+});

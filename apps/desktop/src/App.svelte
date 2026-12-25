@@ -17,8 +17,9 @@
   import { formatRate } from './lib/format';
   import Icon from './lib/Icon.svelte';
   import UpdateModal from './lib/UpdateModal.svelte';
+  import KernelUpdateModal from './lib/KernelUpdateModal.svelte';
   import ConfirmModal from './lib/ConfirmModal.svelte';
-  import brandIcon from './assets/brand-icon.png';
+  import BrandMark from './lib/BrandMark.svelte';
   import * as api from './lib/ipc';
   import * as win from './lib/window';
   import Dashboard from './views/Dashboard.svelte';
@@ -71,6 +72,7 @@
   let collapsed = $state(false);
   let pinned = $state(false);
   let maximized = $state(false);
+  let themeSpinKey = $state(0);
   let contentEl = $state<HTMLElement | undefined>(undefined);
 
   // ---- close confirmation (托盘 / 退出 / 取消 + 不再提示) -----------------
@@ -90,6 +92,7 @@
       if (!disposed) {
         store.startPolling();
         store.startAutoUpdateLoop();
+        store.startAutoKernelUpdateLoop();
       }
     });
     void win.isMaximized().then((v) => (maximized = v));
@@ -107,14 +110,25 @@
     });
     const unlistenVpnSync = listen('aether://vpn-sync', () => void store.refreshProfiles());
     const unlistenMetadata = listen('aether://profiles-updated', () => void store.refreshProfiles());
+    const unlistenTraffic = listen<api.TrafficPoint>('aether://traffic', (e) =>
+      store.pushLiveTraffic(e.payload),
+    );
+    const unlistenState = listen('aether://state-changed', () => {
+      store.syncSharedProxyState();
+      void store.refreshStatus();
+      void store.refreshPrefs();
+    });
     return () => {
       disposed = true;
       store.stopPolling();
       store.stopAutoUpdateLoop();
+      store.stopAutoKernelUpdateLoop();
       store.disposeTheme();
       void unlisten.then((off) => off());
       void unlistenVpnSync.then((off) => off());
       void unlistenMetadata.then((off) => off());
+      void unlistenTraffic.then((off) => off());
+      void unlistenState.then((off) => off());
     };
   });
 
@@ -194,7 +208,7 @@
   }
   function onWindowKeydown(e: KeyboardEvent): void {
     if (e.key !== 'Escape') return;
-    if (store.confirmDialog || store.updateModalOpen) return;
+    if (store.confirmDialog || store.updateModalOpen || store.kernelUpdateModalOpen) return;
     if (closeAsk) {
       if (!closeBusy) {
         e.preventDefault();
@@ -216,7 +230,7 @@
        window controls; everything in between is the drag region. -->
   <header class="titlebar" data-tauri-drag-region>
     <div class="tb-brand" data-tauri-drag-region>
-      <img class="tb-logo" src={brandIcon} alt="" width="18" height="18" data-tauri-drag-region />
+      <BrandMark running={kernelRunning} size={20} class="tb-logo" drag />
       <span class="tb-name" data-tauri-drag-region>Aether Clash</span>
       <button
         type="button"
@@ -270,21 +284,43 @@
       </button>
     {/if}
 
+    {#if (store.hasKernelUpdate() && !store.isKernelUpdateSkipped() && store.kernelUpdate) || store.kernelUpdating}
+      <button
+        type="button"
+        class="tb-update kernel num"
+        title="点击查看内核更新详情"
+        onclick={() => (store.kernelUpdateModalOpen = true)}
+      >
+        {#if store.kernelUpdating}
+          <Icon name="refresh" size={11} class="spin" />更新内核中…
+        {:else}
+          <Icon name="chip" size={11} />内核更新 {store.kernelUpdate?.latest_version}
+        {/if}
+      </button>
+    {/if}
+
     <span class="tb-spacer" data-tauri-drag-region></span>
 
     <button
       type="button"
-      class="tb-btn"
+      class="tb-btn theme-btn"
       title={theme.resolved === 'dark' ? '切换到浅色' : '切换到深色'}
       aria-label="切换深浅色"
-      onclick={() => store.toggleTheme()}
+      onclick={() => {
+        themeSpinKey += 1;
+        store.toggleTheme();
+      }}
     >
-      <Icon name={theme.resolved === 'dark' ? 'sun' : 'moon'} size={14} />
+      {#key themeSpinKey}
+        <span class="tb-ico-flip" class:pop={themeSpinKey > 0}>
+          <Icon name={theme.resolved === 'dark' ? 'sun' : 'moon'} size={14} />
+        </span>
+      {/key}
     </button>
     <span class="tb-sep" aria-hidden="true"></span>
     <button
       type="button"
-      class="tb-btn {store.prefs?.floating_enabled ? 'on' : ''}"
+      class="tb-btn float-btn {store.prefs?.floating_enabled ? 'on' : ''}"
       title={store.prefs?.floating_enabled ? '隐藏桌面悬浮球' : '显示桌面悬浮球'}
       aria-label={store.prefs?.floating_enabled ? '隐藏桌面悬浮球' : '显示桌面悬浮球'}
       aria-pressed={store.prefs?.floating_enabled ?? false}
@@ -295,7 +331,7 @@
     <span class="tb-sep" aria-hidden="true"></span>
     <button
       type="button"
-      class="tb-btn {pinned ? 'on' : ''}"
+      class="tb-btn pin-btn {pinned ? 'on' : ''}"
       title={pinned ? '取消置顶' : '窗口置顶'}
       aria-label={pinned ? '取消置顶' : '窗口置顶'}
       aria-pressed={pinned}
@@ -344,7 +380,7 @@
           >
             <Icon name={item.icon} size={18} />
             {#if !collapsed}<span>{item.label}</span>{/if}
-            {#if item.id === 'settings' && store.hasAppUpdate() && !store.isAppUpdateSkipped()}
+            {#if item.id === 'settings' && ((store.hasAppUpdate() && !store.isAppUpdateSkipped()) || (store.hasKernelUpdate() && !store.isKernelUpdateSkipped()))}
               <span class="nav-dot" aria-label="有新版本"></span>
             {/if}
           </button>
@@ -578,6 +614,10 @@
     <UpdateModal />
   {/if}
 
+  {#if store.kernelUpdateModalOpen}
+    <KernelUpdateModal />
+  {/if}
+
   {#if store.confirmDialog}
     <ConfirmModal />
   {/if}
@@ -643,13 +683,13 @@
 
   /* ---- borderless title bar: brand · status capsule · window controls ---- */
   .titlebar {
-    height: 34px;
+    height: 38px;
     flex: none;
     display: flex;
     align-items: center;
     background: var(--bg);
-    padding: 0 4px 0 10px;
-    gap: 4px;
+    padding: 0 6px 0 12px;
+    gap: 5px;
   }
 
   .tb-brand {
@@ -667,8 +707,7 @@
     cursor: default;
   }
 
-  .tb-logo {
-    border-radius: 5px;
+  .tb-brand :global(.tb-logo) {
     flex: none;
   }
 
@@ -696,7 +735,7 @@
 
   .tb-update {
     flex: none;
-    height: 22px;
+    height: 24px;
     margin-left: 6px;
     padding: 0 9px;
     gap: 4px;
@@ -706,7 +745,27 @@
     color: var(--primary);
     font-size: calc(10.5px * var(--ui-scale));
     font-weight: 650;
-    animation: nav-pill-in 0.24s var(--ease-bounce) both;
+    animation: tb-pill-in 0.22s var(--ease-bounce) backwards;
+  }
+
+  .tb-update.kernel {
+    border-color: color-mix(in srgb, var(--primary-ring) 85%, transparent);
+    background: color-mix(in srgb, var(--primary-soft) 78%, var(--card));
+  }
+
+  @keyframes tb-pill-in {
+    from {
+      opacity: 0;
+      transform: scale(0.88);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  :global(html[data-motion='reduced']) .tb-update {
+    animation: none;
   }
 
   .tb-update:hover:not(:disabled) {
@@ -746,13 +805,13 @@
   /* Status capsule: kernel state · outbound mode · live rates (click → 流量统计). */
   .tb-status {
     flex: none;
-    height: 22px;
+    height: 24px;
     margin-left: 10px;
-    padding: 0 10px;
+    padding: 0 11px;
     gap: 7px;
     border: 1px solid var(--line);
     border-radius: 999px;
-    background: var(--card);
+    background: color-mix(in srgb, var(--card) 82%, transparent);
     color: var(--muted);
     font-size: calc(11px * var(--ui-scale));
     font-weight: 600;
@@ -761,6 +820,12 @@
   .tb-status:hover:not(:disabled) {
     background: var(--card-2);
     color: var(--text);
+    transform: translateY(-0.5px);
+  }
+
+  .tb-status:active:not(:disabled) {
+    transform: none;
+    background: var(--card-hover);
   }
 
   .tb-state {
@@ -800,8 +865,8 @@
   .tb-sep {
     width: 1px;
     height: 14px;
-    margin: 0 3px;
-    background: var(--line-strong);
+    margin: 0 5px;
+    background: var(--line);
     flex: none;
   }
 
@@ -820,13 +885,58 @@
     color: var(--text);
   }
 
+  .tb-btn:active:not(:disabled) {
+    transform: none;
+    background: var(--card-hover);
+    color: var(--text-strong);
+  }
+
   .tb-btn.on {
     color: var(--primary);
     background: var(--primary-soft);
   }
 
+  .tb-ico-flip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .tb-ico-flip.pop {
+    animation: theme-morph 0.42s var(--ease-bounce);
+  }
+
+  @keyframes theme-morph {
+    0% { transform: rotate(-90deg) scale(0.6); opacity: 0.4; }
+    100% { transform: rotate(0deg) scale(1); opacity: 1; }
+  }
+
+  .pin-btn :global(.icon) {
+    transition: transform 0.24s var(--ease-bounce);
+  }
+
+  .pin-btn.on :global(.icon) {
+    transform: rotate(-32deg) translateY(-0.5px);
+  }
+
+  .float-btn.on {
+    animation: float-halo 2.6s ease-out infinite;
+  }
+
+  @keyframes float-halo {
+    0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--primary) 34%, transparent); }
+    70% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--primary) 0%, transparent); }
+    100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--primary) 0%, transparent); }
+  }
+
   .tb-btn.close:hover:not(:disabled) {
     background: #e5484d;
+    color: #fff;
+  }
+
+  .tb-btn.close:active:not(:disabled) {
+    transform: none;
+    background: #c93b40;
     color: #fff;
   }
 
@@ -900,7 +1010,7 @@
     background: transparent;
     border: none;
     color: var(--muted);
-    padding: 8px 10px;
+    padding: 9px 11px;
     border-radius: 12px;
     font-weight: 550;
     font-size: calc(12.5px * var(--ui-scale));
@@ -910,6 +1020,12 @@
   .nav-item:hover:not(:disabled) {
     background: var(--card-2);
     color: var(--text);
+  }
+
+  .nav-item:active:not(:disabled) {
+    transform: none;
+    background: var(--card-hover);
+    color: var(--text-strong);
   }
 
   .nav-item.active {
@@ -951,7 +1067,7 @@
 
   :global(html[data-theme='light']) .nav-item.active {
     background: var(--card);
-    box-shadow: var(--shadow-sm);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
   }
 
   .nav-item.active :global(.icon) {
@@ -1267,11 +1383,17 @@
     padding: 0;
     cursor: pointer;
     position: relative;
+    transition: transform 0.2s var(--ease-bounce), border-color 0.16s ease, box-shadow 0.16s ease;
+  }
+
+  .swatch:hover {
+    transform: scale(1.16);
   }
 
   .swatch.active {
     border-color: var(--text-strong);
     box-shadow: 0 0 0 2px var(--card) inset;
+    transform: scale(1.08);
   }
 
   .swatch.custom {
@@ -1298,6 +1420,7 @@
     bottom: 20px;
     min-width: 240px;
     max-width: min(440px, calc(100vw - 40px));
+    max-height: min(210px, calc(100vh - 80px));
     padding: 11px 12px 13px;
     border-radius: 16px;
     font-size: calc(12.5px * var(--ui-scale));
@@ -1332,6 +1455,8 @@
   .toast-body {
     flex: 1;
     min-width: 0;
+    max-height: 100%;
+    overflow: hidden;
     display: flex;
     flex-direction: column;
     gap: 3px;
@@ -1342,14 +1467,22 @@
     font-weight: 600;
     line-height: 1.38;
     color: var(--text-strong);
+    max-height: 76px;
+    overflow-y: auto;
     overflow-wrap: anywhere;
+    word-break: break-word;
+    scrollbar-width: thin;
   }
 
   .toast-detail {
     font-size: calc(11.5px * var(--ui-scale));
     line-height: 1.4;
     color: var(--muted);
+    max-height: 84px;
+    overflow-y: auto;
     overflow-wrap: anywhere;
+    word-break: break-word;
+    scrollbar-width: thin;
   }
 
   .toast-badges {

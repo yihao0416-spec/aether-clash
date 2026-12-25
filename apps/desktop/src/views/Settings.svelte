@@ -13,8 +13,8 @@
     type ThemeMode,
   } from '../lib/theme.svelte';
   import Icon from '../lib/Icon.svelte';
-  import brandIcon from '../assets/brand-icon.png';
-  import type { CloseAction, KernelUpdateInfo, KernelVersionInfo, TunStatus } from '../lib/ipc';
+  import BrandMark from '../lib/BrandMark.svelte';
+  import type { CloseAction, TunStatus } from '../lib/ipc';
 
   const CLOSE_ACTIONS: { id: CloseAction; label: string; hint: string }[] = [
     { id: 'ask', label: '每次询问', hint: '点击关闭时弹出选择框' },
@@ -61,15 +61,18 @@
   let copied = $state(false);
   let resettingProxy = $state(false);
 
-  // Kernel management
-  let kernelInfo = $state<KernelVersionInfo | null>(null);
-  let updateInfo = $state<KernelUpdateInfo | null>(null);
-  let checkingUpdate = $state(false);
-  let updating = $state(false);
-  let updateError = $state<string | null>(null);
+  // Kernel management (backed by shared store so background auto-checks stay in sync)
+  let kernelInfo = $derived(store.kernelInfo);
+  let updateInfo = $derived(store.kernelUpdate);
+  let checkingUpdate = $derived(store.kernelChecking);
+  let updating = $derived(store.kernelUpdating);
+  let updateError = $derived(store.kernelUpdateError);
 
   let isWindows = $derived((store.info?.platform ?? 'unknown') === 'windows');
   let prefs = $derived(store.prefs);
+  let kernelRunning = $derived(
+    store.status?.kernel_state === 'running' || store.status?.kernel_state === 'verifying',
+  );
 
   async function loadAutostart(): Promise<void> {
     try {
@@ -80,24 +83,20 @@
   }
 
   async function loadTun(): Promise<void> {
-    try {
-      tun = await api.tunStatus();
-    } catch {
-      tun = null;
-    }
-    try {
-      tunInstalled = await api.tunServiceInstalled();
-    } catch {
-      tunInstalled = false;
-    }
+    const [statusRes, installedRes] = await Promise.allSettled([
+      api.tunStatus(),
+      api.tunServiceInstalled(),
+    ]);
+    tun = statusRes.status === 'fulfilled' ? statusRes.value : null;
+    tunInstalled = installedRes.status === 'fulfilled' ? installedRes.value : false;
   }
 
-  async function loadKernelInfo(): Promise<void> {
-    try {
-      kernelInfo = await api.kernelVersionInfo();
-    } catch {
-      kernelInfo = null;
-    }
+  async function checkKernelUpdate(): Promise<void> {
+    await store.checkKernelUpdates();
+  }
+
+  async function applyKernelUpdate(): Promise<void> {
+    await store.applyKernelUpdate();
   }
 
   async function toggleAutostart(ev: Event): Promise<void> {
@@ -132,6 +131,17 @@
     }
     if (next) store.startAutoUpdateLoop();
     else store.stopAutoUpdateLoop();
+  }
+
+  async function toggleAutoCheckKernelUpdates(ev: Event): Promise<void> {
+    const next = (ev.currentTarget as HTMLInputElement).checked;
+    const ok = await store.setPrefs({ autoCheckKernelUpdates: next });
+    if (!ok) {
+      (ev.currentTarget as HTMLInputElement).checked = !next;
+      return;
+    }
+    if (next) store.startAutoKernelUpdateLoop();
+    else store.stopAutoKernelUpdateLoop();
   }
 
   /** What the ✕ / Alt+F4 do: ask every time, go to the tray, or quit. */
@@ -181,44 +191,6 @@
     const res = await store.run('复位系统代理', () => api.resetProxy(false));
     if (res !== null) store.notify('ok', res);
     await store.refreshStatus();
-  }
-
-  async function checkKernelUpdate(): Promise<void> {
-    if (checkingUpdate || updating) return;
-    checkingUpdate = true;
-    updateError = null;
-    try {
-      updateInfo = await api.kernelCheckUpdate();
-      await loadKernelInfo();
-      if (!updateInfo.has_update) {
-        store.notify('ok', `已是最新版本（${updateInfo.latest_version}）`);
-      } else {
-        store.notify('info', `发现新版本 ${updateInfo.latest_version}`);
-      }
-    } catch (e) {
-      updateError = e instanceof Error ? e.message : String(e);
-      store.notify('err', `检查更新失败：${updateError}`);
-    } finally {
-      checkingUpdate = false;
-    }
-  }
-
-  async function applyKernelUpdate(): Promise<void> {
-    if (updating || checkingUpdate) return;
-    updating = true;
-    updateError = null;
-    try {
-      updateInfo = await api.kernelUpdate();
-      await loadKernelInfo();
-      store.notify('ok', `内核已更新到 ${updateInfo.latest_version}`);
-      await store.refreshStatus();
-    } catch (e) {
-      updateError = e instanceof Error ? e.message : String(e);
-      store.notify('err', `更新内核失败：${updateError}`);
-      await loadKernelInfo();
-    } finally {
-      updating = false;
-    }
   }
 
   async function exportDiagnostic(): Promise<void> {
@@ -350,9 +322,12 @@
       BORDERS.find((b) => b.id === theme.borderStyle)?.label ?? theme.borderStyle,
     ].join(' · '),
   );
-  let kernelSummary = $derived(
-    kernelInfo?.current_version ? `mihomo ${kernelInfo.current_version}` : '未检测到内核',
-  );
+  let kernelSummary = $derived.by(() => {
+    const base = kernelInfo?.current_version ? `mihomo ${kernelInfo.current_version}` : '未检测到内核';
+    if (updating) return `${base} · 正在更新内核…`;
+    if (updateInfo?.has_update) return `${base} · 发现新版本 ${updateInfo.latest_version}`;
+    return base;
+  });
   let startupSummary = $derived(
     [
       (prefs?.auto_start_kernel ?? true) ? '自启内核' : '手动启动',
@@ -377,7 +352,7 @@
   onMount(() => {
     void loadAutostart();
     void loadTun();
-    void loadKernelInfo();
+    void store.loadKernelVersionInfo();
   });
 </script>
 
@@ -591,6 +566,9 @@
     >
       <span class="acc-icon"><Icon name="chip" size={15} /></span>
       <h2>内核管理</h2>
+      {#if store.hasKernelUpdate() && !store.isKernelUpdateSkipped() && updateInfo}
+        <span class="badge accent xs-badge num">新版本 {updateInfo.latest_version}</span>
+      {/if}
       <span class="acc-summary ellipsis">{kernelSummary}</span>
       <span class="chev" class:open={openSections.kernel}><Icon name="chevron" size={15} /></span>
     </button>
@@ -611,16 +589,53 @@
               <Icon name="refresh" size={14} class={checkingUpdate ? 'spin' : ''} />{checkingUpdate ? '检查中…' : '检查更新'}
             </button>
             {#if updateInfo?.has_update}
-              <button type="button" class="primary" onclick={applyKernelUpdate} disabled={updating || checkingUpdate}>
-                <Icon name="download" size={14} />{updating ? '正在更新…' : `更新到 ${updateInfo.latest_version}`}
+              <button type="button" class="primary" onclick={applyKernelUpdate} disabled={updating || checkingUpdate || !updateInfo.asset_url}>
+                <Icon name={updating ? 'refresh' : 'download'} size={14} class={updating ? 'spin' : ''} />{updating ? '正在更新…' : `更新到 ${updateInfo.latest_version}`}
+              </button>
+              {#if store.isKernelUpdateSkipped(updateInfo.latest_version)}
+                <button
+                  type="button"
+                  class="ghost sm"
+                  onclick={() => void store.setPrefs({ skippedKernelUpdateVersion: '' })}
+                >
+                  恢复此版本提醒
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="ghost sm"
+                  disabled={updating}
+                  onclick={() => void store.skipKernelUpdateVersion(updateInfo.latest_version)}
+                >
+                  跳过此版本
+                </button>
+              {/if}
+            {/if}
+            {#if updateInfo?.release_url}
+              <button
+                type="button"
+                class="ghost sm"
+                onclick={() => void api.openExternalUrl(updateInfo.release_url!)}
+              >
+                <Icon name="link" size={12} />查看 Release
               </button>
             {/if}
           </div>
 
-          {#if updateInfo}
+          {#if updateInfo || updating}
             <div class="update-box">
-              {#if updateInfo.has_update}
-                <p style="margin:0">
+              {#if updating}
+                <div class="upd-inline-progress">
+                  <p class="muted small" style="margin:0">
+                    正在下载官方发布包并校验 SHA-256，完成后自动平滑重启内核…
+                  </p>
+                  <div class="upd-bar">
+                    <div class="upd-bar-fill indeterminate"></div>
+                  </div>
+                </div>
+              {/if}
+              {#if updateInfo?.has_update}
+                <p style={updating ? 'margin:10px 0 0' : 'margin:0'}>
                   <strong>发现新版本 {updateInfo.latest_version}</strong>
                   {#if updateInfo.published_at}
                     <span class="muted small"> · 发布于 {updateInfo.published_at.slice(0, 10)}</span>
@@ -637,8 +652,8 @@
                 {#if updateInfo.notes}
                   <pre class="notes mono">{updateInfo.notes}</pre>
                 {/if}
-              {:else}
-                <p class="muted small" style="margin:0">
+              {:else if updateInfo}
+                <p class="muted small" style={updating ? 'margin:10px 0 0' : 'margin:0'}>
                   已是最新版本（{updateInfo.latest_version}）
                 </p>
               {/if}
@@ -648,8 +663,26 @@
             <p class="err small" style="margin:8px 0 0">更新失败：{updateError}</p>
           {/if}
           <p class="hint">
-            更新会下载官方 mihomo 发布包并校验 SHA-256，旧版本目录保留以便回退；内核运行中会自动切换并重启。
+            更新会下载官方 mihomo 发布包并校验 SHA-256；内核运行中会自动平滑切换并重启（失败会自动回滚到旧版），验证新版正常运行后自动清理旧版本目录。
           </p>
+
+          <div class="setting-row" style="margin-top:12px; padding-top:12px; border-top:1px solid var(--line)">
+            <div>
+              <strong>自动检查内核更新</strong>
+              <p class="hint" style="margin:2px 0 0">
+                启动时与每小时后台检查 mihomo 新版本，发现更新时自动提醒
+              </p>
+            </div>
+            <label class="switch">
+              <input
+                type="checkbox"
+                checked={prefs?.auto_check_kernel_updates ?? true}
+                onchange={toggleAutoCheckKernelUpdates}
+                aria-label="自动检查内核更新"
+              />
+              <span class="track"></span>
+            </label>
+          </div>
         </div>
       </div>
     </div>
@@ -870,6 +903,9 @@
     >
       <span class="acc-icon"><Icon name="info" size={15} /></span>
       <h2>关于</h2>
+      {#if store.hasAppUpdate() && !store.isAppUpdateSkipped() && appUpd}
+        <span class="badge accent xs-badge num">新版本 v{appUpd.latestVersion}</span>
+      {/if}
       <span class="acc-summary ellipsis">{aboutSummary}</span>
       <span class="chev" class:open={openSections.about}><Icon name="chevron" size={15} /></span>
     </button>
@@ -877,7 +913,7 @@
       <div class="acc-inner">
         <div class="acc-content">
           <div class="about">
-            <img class="about-icon" src={brandIcon} alt="" width="52" height="52" />
+            <BrandMark running={kernelRunning} size={44} class="about-icon" />
             <div class="about-text">
               <h2>{store.info?.name ?? 'Aether Clash'} <span class="badge">v{store.info?.version ?? '—'}</span></h2>
               <p class="muted small" style="margin:4px 0 0">
@@ -983,7 +1019,8 @@
   }
 
   .acc.open {
-    border-color: var(--primary-ring);
+    border-color: var(--line-strong);
+    box-shadow: var(--shadow-sm);
   }
 
   .acc-head {
@@ -1005,6 +1042,11 @@
     background: var(--card-2);
   }
 
+  .acc-head:active:not(:disabled) {
+    transform: none;
+    background: var(--card-hover);
+  }
+
   .acc-head:focus-visible {
     outline-offset: -2px;
     border-radius: var(--radius-card);
@@ -1020,6 +1062,13 @@
     align-items: center;
     justify-content: center;
     flex: none;
+    transition: background 0.2s var(--ease-spring), color 0.2s ease, transform 0.24s var(--ease-bounce);
+  }
+
+  .acc.open .acc-icon {
+    background: var(--primary);
+    color: var(--on-primary);
+    transform: scale(1.06);
   }
 
   .acc-head h2 {
@@ -1127,11 +1176,17 @@
     padding: 0;
     cursor: pointer;
     position: relative;
+    transition: transform 0.2s var(--ease-bounce), border-color 0.16s ease, box-shadow 0.16s ease;
+  }
+
+  .swatch:hover {
+    transform: scale(1.16);
   }
 
   .swatch.active {
     border-color: var(--text-strong);
     box-shadow: 0 0 0 2px var(--card) inset;
+    transform: scale(1.08);
   }
 
   .swatch.custom {
@@ -1229,9 +1284,9 @@
     padding-top: 0;
   }
 
-  .about-icon {
-    border-radius: 12px;
+  .about :global(.about-icon) {
     flex: none;
+    margin-top: 2px;
   }
 
   .about-text {
@@ -1261,10 +1316,17 @@
     color: var(--text-strong);
   }
 
+  .upd-inline-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
   .upd-bar {
-    height: 5px;
+    position: relative;
+    height: 6px;
     border-radius: 999px;
-    background: var(--card);
+    background: var(--well);
     overflow: hidden;
   }
 
@@ -1277,6 +1339,31 @@
 
   .upd-bar-fill.ready {
     background: var(--ok);
+  }
+
+  .upd-bar-fill.indeterminate {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 38%;
+    animation: upd-indeterminate 1.35s var(--ease-spring) infinite;
+  }
+
+  @keyframes upd-indeterminate {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(270%); }
+  }
+
+  :global(html[data-motion='reduced']) .upd-bar-fill.indeterminate {
+    width: 100%;
+    opacity: 0.72;
+    animation: none;
+  }
+
+  .xs-badge {
+    padding: 1px 8px;
+    font-size: calc(10.5px * var(--ui-scale));
+    flex: none;
   }
 
   @media (max-width: 900px) {

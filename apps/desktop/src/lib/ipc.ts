@@ -299,6 +299,10 @@ export interface EgressInfo {
   ip: string;
   country_code: string | null;
   org: string | null;
+  ip_type?: 'residential' | 'datacenter' | 'mobile' | null;
+  quality?: 'excellent' | 'good' | 'fair' | 'poor' | null;
+  latency_ms?: number | null;
+  is_proxy?: boolean | null;
 }
 
 /** Probe the public egress IP (through the tunnel when a kernel is running). */
@@ -317,8 +321,11 @@ export interface AppPrefs {
   close_action: CloseAction;
   floating_enabled: boolean;
   floating_pos: [number, number] | null;
+  floating_size: [number, number] | null;
   auto_check_updates: boolean;
   skipped_update_version: string | null;
+  auto_check_kernel_updates: boolean;
+  skipped_kernel_update_version: string | null;
 }
 
 /** What happens when the main window is closed. */
@@ -337,6 +344,8 @@ export function appPrefsSet(patch: {
   floatingPos?: [number, number];
   autoCheckUpdates?: boolean;
   skippedUpdateVersion?: string;
+  autoCheckKernelUpdates?: boolean;
+  skippedKernelUpdateVersion?: string;
 }): Promise<AppPrefs> {
   return invoke<AppPrefs>('app_prefs_set', {
     autoStartKernel: patch.autoStartKernel ?? null,
@@ -346,6 +355,8 @@ export function appPrefsSet(patch: {
     floatingPos: patch.floatingPos ?? null,
     autoCheckUpdates: patch.autoCheckUpdates ?? null,
     skippedUpdateVersion: patch.skippedUpdateVersion ?? null,
+    autoCheckKernelUpdates: patch.autoCheckKernelUpdates ?? null,
+    skippedKernelUpdateVersion: patch.skippedKernelUpdateVersion ?? null,
   });
 }
 
@@ -376,6 +387,19 @@ export function floatingSetExpanded(expanded: boolean): Promise<void> {
 /** Remember where the user dropped the floating ball (physical pixels). */
 export function floatingSavePos(x: number, y: number): Promise<void> {
   return invoke<void>('floating_save_pos', { x: Math.round(x), y: Math.round(y) });
+}
+
+/** Resize the expanded floating panel (logical pixels) and optionally persist it. */
+export function floatingSetSize(
+  width: number,
+  height: number,
+  persist = true,
+): Promise<[number, number]> {
+  return invoke<[number, number]>('floating_set_size', {
+    width: Math.round(width),
+    height: Math.round(height),
+    persist,
+  });
 }
 
 /** Bring the main window up (from the floating ball). */
@@ -610,11 +634,11 @@ export function selectProxy(group: string, name: string): Promise<void> {
 
 /**
  * Delay-probe budget shared by every UI caller and by the backend default
- * (`commands::proxy_delay`: `timeout_ms.unwrap_or(5000)`). The Rust controller
- * client is given this budget plus a 1.5 s transport margin, so a slow but
+ * (`commands::proxy_delay`: `timeout_ms.unwrap_or(3000)`). The Rust controller
+ * client is given this budget plus a 1.0 s transport margin, so a slow but
  * successful probe is never reported as a local timeout.
  */
-export const DELAY_TIMEOUT_MS = 5000;
+export const DELAY_TIMEOUT_MS = 3000;
 
 export function proxyDelay(
   name: string,

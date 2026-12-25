@@ -68,6 +68,16 @@ pub fn prepare_tun_config_from_final(
     data_root: &Path,
     final_path: &Path,
 ) -> Result<(PathBuf, u16, String), String> {
+    prepare_tun_config_from_final_with_mode(data_root, final_path, None)
+}
+
+/// Like [`prepare_tun_config_from_final`], also injecting the remembered
+/// outbound `mode` (`rule` | `global` | `direct`) and `profile.store-selected: true`.
+pub fn prepare_tun_config_from_final_with_mode(
+    data_root: &Path,
+    final_path: &Path,
+    rule_mode: Option<&str>,
+) -> Result<(PathBuf, u16, String), String> {
     let text = std::fs::read_to_string(final_path)
         .map_err(|e| format!("read {}: {e}", final_path.display()))?;
     let mut doc: Yaml =
@@ -75,6 +85,21 @@ pub fn prepare_tun_config_from_final(
     let Yaml::Mapping(map) = &mut doc else {
         return Err("final.yaml is not a mapping".to_string());
     };
+    if let Some(mode) = rule_mode {
+        map.insert(
+            Yaml::String("mode".into()),
+            Yaml::String(crate::prefs::normalize_rule_mode(mode).to_string()),
+        );
+    }
+    let mut profile = map
+        .get(&Yaml::String("profile".into()))
+        .and_then(|v| v.as_mapping())
+        .cloned()
+        .unwrap_or_default();
+    profile
+        .entry(Yaml::String("store-selected".into()))
+        .or_insert(Yaml::Bool(true));
+    map.insert(Yaml::String("profile".into()), Yaml::Mapping(profile));
     let mut tun = match map
         .get(&Yaml::String("tun".into()))
         .and_then(|v| v.as_mapping())
@@ -272,6 +297,20 @@ mod tests {
             Some(format!("127.0.0.1:{controller_port}").as_str())
         );
         assert_eq!(doc["secret"].as_str(), Some(secret.as_str()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_tun_config_injects_rule_mode_and_store_selected() {
+        let root = temp_dir("mode");
+        let final_path = root.join("final.yaml");
+        std::fs::write(&final_path, "mixed-port: 7891\nmode: rule\nproxies: []\n").unwrap();
+        let (path, _, _) =
+            prepare_tun_config_from_final_with_mode(&root, &final_path, Some("global")).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let doc: Yaml = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(doc["mode"].as_str(), Some("global"));
+        assert_eq!(doc["profile"]["store-selected"], Yaml::Bool(true));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

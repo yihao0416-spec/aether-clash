@@ -182,6 +182,7 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    animation: pop-once 0.36s var(--ease-bounce);
   }
 
   .cm-icon.danger {

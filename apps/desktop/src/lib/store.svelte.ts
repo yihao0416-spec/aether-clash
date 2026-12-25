@@ -1,8 +1,9 @@
 // Shared reactive app state + polling. Uses Svelte 5 runes (`.svelte.ts`).
 
 import * as api from './ipc';
-import { resolveOutbound } from './outbound';
+import { GLOBAL_GROUP, resolveOutbound } from './outbound';
 import type { NodeSortMode } from './outbound';
+import { stripFlagEmoji } from './flags';
 import { ProxySwitchCoordinator } from './proxy-switch';
 import { theme } from './theme.svelte';
 import type {
@@ -66,7 +67,7 @@ export type Tab = 'dashboard' | 'proxies' | 'profiles' | 'traffic' | 'logs' | 's
  */
 export type DrawerState =
   | { kind: 'proxies'; group: string | null }
-  | { kind: 'profiles' };
+  | { kind: 'profiles'; mode?: 'switch' | 'info' };
 
 /**
  * Dashboard tiles (id = stable key, label = shown in the editor).
@@ -134,6 +135,10 @@ export const DASH_HEIGHT_MAX = 640;
 
 const DASH_KEY = 'aether-clash-dash-layout';
 const NODE_SORT_KEY = 'aether-clash-node-sort';
+const PROXY_DELAYS_KEY = 'aether-clash-proxy-delays-v1';
+const PROXY_DELAYS_TTL_MS = 30 * 60_000;
+const EGRESS_SYNC_KEY = 'aether-clash-egress-v1';
+const EGRESS_SYNC_TTL_MS = 10 * 60_000;
 /**
  * Current layout schema.
  * 4 → 5: the DIY cards arrived.
@@ -194,15 +199,13 @@ function sanitizeDashSizes(
 }
 
 /** Single poll cadence: status + traffic + metrics + proxies in one tick. */
-const POLL_INTERVAL_MS = 2500;
-/** The health probe runs every Nth tick (≈ 5 s). */
+const POLL_INTERVAL_MS = 2000;
+/** The health probe runs every Nth tick (≈ 4 s). */
 const HEALTH_EVERY_TICKS = 2;
-/** Traffic statistics refresh every Nth tick (≈ 10 s). */
+/** Traffic statistics refresh every Nth tick (≈ 8 s). */
 const STATS_EVERY_TICKS = 4;
-/** Connections / logs refresh every Nth tick (≈ 5 s). */
-const CONNECTIONS_EVERY_TICKS = 2;
 /** Delay before retrying an exit that did not answer. */
-const EGRESS_RETRY_MS = 15_000;
+const EGRESS_RETRY_MS = 10_000;
 /** Minimum gap between probes when the exit itself changed. */
 const EGRESS_MIN_GAP_MS = 1_500;
 
@@ -278,13 +281,27 @@ class AppStore {
   /** In-app update state (GitHub Releases). */
   appUpdate = $state<api.AppUpdateSnapshot | null>(null);
   updateModalOpen = $state(false);
+  /** mihomo kernel version & auto-update state (GitHub Releases). */
+  kernelInfo = $state<api.KernelVersionInfo | null>(null);
+  kernelUpdate = $state<api.KernelUpdateInfo | null>(null);
+  kernelChecking = $state(false);
+  kernelUpdating = $state(false);
+  kernelUpdateError = $state<string | null>(null);
+  kernelUpdateModalOpen = $state(false);
   private updatePollTimer: ReturnType<typeof setTimeout> | null = null;
   private autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+  private autoKernelUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+  private onlineUpdateRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private updateStartupPromptPending = true;
+  private kernelStartupPromptPending = true;
   /** Persistent traffic statistics for the 流量统计 page. */
   stats = $state<TrafficStats | null>(null);
   /** Public egress IP + geo (null until the first probe answers). */
   egress = $state<EgressInfo | null>(null);
+  /** `true` while an egress IP probe is currently in flight (visual shimmer). */
+  egressProbing = $state(false);
+  /** `true` once a probe for the current exit failed/timed out (suppresses retry shimmer). */
+  egressFailed = $state(false);
   /**
    * Kernel session counter: bumped every time a new kernel process starts
    * (stopped → running, or a re-apply that restarts it). Anything cached per
@@ -296,6 +313,8 @@ class AppStore {
   focusGroup = $state<string | null>(null);
   /** Egress probes currently running (a stale one may overlap a current one). */
   private egressInFlight = 0;
+  /** Egress probes that should show the Hero shimmer skeleton. */
+  private egressVisualInFlight = 0;
   /** Key the displayed `egress` belongs to (`''` when nothing is shown). */
   private egressKeyShown = '';
   /** Last key seen by `refreshEgress` (to detect that the exit changed). */
@@ -303,16 +322,137 @@ class AppStore {
   /** Key of the newest probe that was started. */
   private egressKeyProbed = '';
   private egressProbedAt = 0;
+  private storageHandler: ((e: StorageEvent) => void) | null = null;
+  private pollSurface: 'main' | 'floating-collapsed' | 'floating-expanded' = 'main';
 
-  initTheme(): void {
-    theme.init();
+  setPollSurface(surface: 'main' | 'floating-collapsed' | 'floating-expanded'): void {
+    this.pollSurface = surface;
+  }
+
+  /** Append a live 1 Hz traffic sample pushed from Rust (`aether://traffic`). */
+  pushLiveTraffic(point: TrafficPoint): void {
+    if (!this.kernelIsRunning()) return;
+    const next =
+      this.traffic.length >= 60
+        ? [...this.traffic.slice(-59), point]
+        : [...this.traffic, point];
+    this.traffic = next;
+    this.totalUp = next.reduce((a, p) => a + p.up, 0);
+    this.totalDown = next.reduce((a, p) => a + p.down, 0);
+  }
+
+  private readSharedEgress(): boolean {
+    if (!this.kernelIsRunning()) return false;
+    try {
+      const raw = localStorage.getItem(EGRESS_SYNC_KEY);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw) as {
+        key?: string;
+        ts?: number;
+        info?: EgressInfo;
+      };
+      if (typeof parsed.ts !== 'number' || Date.now() - parsed.ts >= EGRESS_SYNC_TTL_MS) {
+        return false;
+      }
+      const key = this.egressKey();
+      if (!parsed.key || parsed.key !== key || !parsed.info?.ip) return false;
+      this.egress = parsed.info;
+      this.egressKeyShown = key;
+      this.egressKeySeen = key;
+      this.egressFailed = false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private persistSharedEgress(key: string, info: EgressInfo): void {
+    try {
+      localStorage.setItem(
+        EGRESS_SYNC_KEY,
+        JSON.stringify({ key, ts: Date.now(), info }),
+      );
+    } catch {
+      /* ignore storage errors */
+    }
+  }
+
+  private readSharedSortMode(): void {
     try {
       const saved = localStorage.getItem(NODE_SORT_KEY);
-      if (saved === 'default' || saved === 'delay' || saved === 'region') {
+      if (
+        (saved === 'default' || saved === 'delay' || saved === 'region') &&
+        saved !== this.nodeSortMode
+      ) {
         this.nodeSortMode = saved;
       }
     } catch {
-      this.nodeSortMode = 'default';
+      /* ignore unavailable storage */
+    }
+  }
+
+  private readSharedDelays(replace = false): void {
+    if (!this.kernelIsRunning()) return;
+    try {
+      const raw = localStorage.getItem(PROXY_DELAYS_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as {
+        lastGood?: string;
+        ts?: number;
+        delays?: Record<string, unknown>;
+      };
+      if (typeof parsed.ts !== 'number' || Date.now() - parsed.ts >= PROXY_DELAYS_TTL_MS) return;
+      if ((parsed.lastGood ?? '') !== (this.status?.last_good ?? '')) return;
+      if (!parsed.delays || typeof parsed.delays !== 'object') return;
+      const valid: Record<string, number> = {};
+      for (const [k, v] of Object.entries(parsed.delays)) {
+        if (typeof v === 'number' && Number.isFinite(v)) valid[k] = v;
+      }
+      this.proxyDelays = replace ? valid : { ...valid, ...this.proxyDelays };
+    } catch {
+      /* ignore malformed or unavailable storage */
+    }
+  }
+
+  private persistSharedDelays(): void {
+    try {
+      localStorage.setItem(
+        PROXY_DELAYS_KEY,
+        JSON.stringify({
+          lastGood: this.status?.last_good ?? '',
+          ts: Date.now(),
+          delays: this.proxyDelays,
+        }),
+      );
+    } catch {
+      /* ignore storage quota/availability errors */
+    }
+  }
+
+  /** Pull latest shared node sort mode, delays, egress & theme from localStorage. */
+  syncSharedProxyState(): void {
+    this.readSharedSortMode();
+    theme.syncFromStorage();
+    if (this.kernelIsRunning()) {
+      this.readSharedDelays(true);
+      this.readSharedEgress();
+    }
+  }
+
+  initTheme(): void {
+    theme.init();
+    this.readSharedSortMode();
+    if (!this.storageHandler && typeof window !== 'undefined') {
+      this.storageHandler = (e: StorageEvent) => {
+        if (e.key === NODE_SORT_KEY) {
+          this.readSharedSortMode();
+        } else if (e.key === PROXY_DELAYS_KEY) {
+          this.readSharedDelays(true);
+        } else if (e.key === EGRESS_SYNC_KEY) {
+          this.readSharedEgress();
+        }
+      };
+      window.addEventListener('storage', this.storageHandler);
     }
   }
 
@@ -326,6 +466,10 @@ class AppStore {
   }
 
   disposeTheme(): void {
+    if (this.storageHandler && typeof window !== 'undefined') {
+      window.removeEventListener('storage', this.storageHandler);
+      this.storageHandler = null;
+    }
     theme.dispose();
   }
 
@@ -619,6 +763,7 @@ class AppStore {
     if (Object.keys(this.testingProxyGroups).length) this.testingProxyGroups = {};
     this.autoTestedGroups.clear();
     if (this.connections.length) this.connections = [];
+    this.egressFailed = false;
   }
 
   private seedDelaysFromProxies(map: ProxyMap): void {
@@ -638,11 +783,13 @@ class AppStore {
 
   setProxyDelay(name: string, ms: number): void {
     this.proxyDelays = { ...this.proxyDelays, [name]: ms };
+    this.persistSharedDelays();
   }
 
   mergeProxyDelays(map: Record<string, number>): void {
     if (!Object.keys(map).length) return;
     this.proxyDelays = { ...this.proxyDelays, ...map };
+    this.persistSharedDelays();
   }
 
   async testProxyGroup(
@@ -856,6 +1003,9 @@ class AppStore {
     // and the status poll must not stall behind it. `refreshEgress` itself
     // decides whether a probe is needed (see its guards).
     void this.refreshEgress();
+    if (!wasRunning && running) {
+      this.scheduleOnlineUpdateRetry();
+    }
   }
 
   async refreshRuleMode(): Promise<void> {
@@ -967,11 +1117,121 @@ class AppStore {
    * (verified node switch). Bumps the proxy sequence so an older in-flight
    * refresh cannot overwrite the newer answer.
    */
+  async pickAndRouteProxy(
+    group: string,
+    name: string,
+    switcher: ProxySwitchCoordinator = this.proxySwitch,
+  ): Promise<{
+    status: 'confirmed' | 'unconfirmed' | 'stale' | 'failed';
+    matches: boolean;
+    actual?: string;
+    message: string | null;
+    hasMap: boolean;
+  }> {
+    const result = await switcher.pick(group, name);
+    if (result.status === 'stale') {
+      return { status: 'stale', matches: false, message: null, hasMap: false };
+    }
+    if (result.status === 'failed') {
+      return { status: 'failed', matches: false, message: '切换失败', hasMap: false };
+    }
+    if (result.map) this.applyProxies(result.map);
+
+    let message: string | null = null;
+    let matches = false;
+    let actual: string | undefined;
+
+    if (result.status === 'confirmed') {
+      matches = result.matches;
+      actual = result.actual;
+      if (result.matches) {
+        const latestMap = result.map ?? this.proxies;
+        const cleanName = stripFlagEmoji(name);
+        if (group === GLOBAL_GROUP) {
+          if (this.ruleMode !== 'global') {
+            await this.setRuleMode('global');
+            message = `已切回全局并切换到 ${cleanName}`;
+          } else {
+            message = `已切换到 ${cleanName}`;
+          }
+        } else if (this.ruleMode === 'global') {
+          const globalAll = latestMap[GLOBAL_GROUP]?.all ?? [];
+          const routeTo = globalAll.includes(group)
+            ? group
+            : globalAll.includes(name)
+              ? name
+              : null;
+          if (routeTo) {
+            const routed = await switcher.pick(GLOBAL_GROUP, routeTo);
+            if (routed.status !== 'stale' && routed.status !== 'failed' && routed.map) {
+              this.applyProxies(routed.map);
+            }
+            message = `已切换到 ${cleanName}`;
+          } else {
+            message = `已切换「${group}」→ ${cleanName}`;
+          }
+        } else if (this.ruleMode === 'direct') {
+          await this.setRuleMode('rule');
+          const ruleEntry = resolveOutbound(latestMap, 'rule').entry;
+          if (
+            ruleEntry &&
+            ruleEntry !== group &&
+            latestMap[ruleEntry]?.type === 'Selector' &&
+            (latestMap[ruleEntry]?.all ?? []).includes(group)
+          ) {
+            const routed = await switcher.pick(ruleEntry, group);
+            if (routed.status !== 'stale' && routed.status !== 'failed' && routed.map) {
+              this.applyProxies(routed.map);
+            }
+          }
+          message = `已切回规则并切换「${group}」→ ${cleanName}`;
+        } else {
+          const currentEntry = resolveOutbound(latestMap, 'rule').entry;
+          if (
+            currentEntry &&
+            currentEntry !== group &&
+            latestMap[currentEntry]?.type === 'Selector' &&
+            (latestMap[currentEntry]?.all ?? []).includes(group)
+          ) {
+            const routed = await switcher.pick(currentEntry, group);
+            if (routed.status !== 'stale' && routed.status !== 'failed' && routed.map) {
+              this.applyProxies(routed.map);
+            }
+            message = `已切换到 ${cleanName}`;
+          } else if (currentEntry && currentEntry !== group) {
+            message = `已切换「${group}」→ ${cleanName}`;
+          } else {
+            message = `已切换到 ${cleanName}`;
+          }
+        }
+      } else {
+        message = `切换未生效：${group} 当前为「${result.actual}」`;
+      }
+    } else {
+      message = '切换请求已提交，暂时无法确认结果';
+    }
+
+    void this.refreshEgress();
+    if (!result.map) void this.refreshProxies();
+
+    return {
+      status: result.status,
+      matches,
+      actual,
+      message,
+      hasMap: !!result.map,
+    };
+  }
+
   applyProxies(map: ProxyMap): void {
     if (!this.kernelIsRunning()) return;
     this.seq.proxies += 1;
     this.proxies = map;
+    if (Object.keys(this.proxyDelays).length === 0) {
+      this.readSharedDelays(false);
+    }
     this.seedDelaysFromProxies(map);
+    this.syncEgressKey();
   }
 
   /** Refresh the proxy map (dashboard speed test + group shortcuts). */
@@ -985,7 +1245,11 @@ class AppStore {
       const map = await api.listProxies();
       if (seq !== this.seq.proxies || !this.kernelIsRunning()) return;
       this.proxies = map;
+      if (Object.keys(this.proxyDelays).length === 0) {
+        this.readSharedDelays(false);
+      }
       this.seedDelaysFromProxies(map);
+      this.syncEgressKey();
     } catch {
       /* kernel may be transitioning */
     }
@@ -1030,25 +1294,41 @@ class AppStore {
    *   key is unchanged, so a late answer can never land on another exit;
    * * a failed probe shows nothing and is retried after [`EGRESS_RETRY_MS`].
    */
-  async refreshEgress(): Promise<void> {
+  private syncEgressKey(): string {
     const key = this.egressKey();
     if (key !== this.egressKeySeen) {
       // The exit changed: what is on screen was measured through the previous
       // one, and any answer still in flight for it is stale.
       this.egressKeySeen = key;
       this.egressKeyShown = '';
+      this.egressFailed = false;
       if (this.egress) this.egress = null;
       this.seq.egress += 1;
     }
-    if (this.egressKeyShown === key) return; // the shown answer is current
+    return key;
+  }
+
+  async refreshEgress(force = false): Promise<void> {
+    const key = this.syncEgressKey();
+    if (!force && this.egressKeyShown === key) return; // the shown answer is current
+    if (!force && this.readSharedEgress()) return; // already probed by the other window
     // A probe for *this* exit already runs; one for a previous exit does not
     // block the current one (it can only be discarded).
     if (this.egressInFlight > 0 && this.egressKeyProbed === key) return;
     const since = Date.now() - this.egressProbedAt;
-    if (since < (key === this.egressKeyProbed ? EGRESS_RETRY_MS : EGRESS_MIN_GAP_MS)) return;
+    if (!force && key === this.egressKeyProbed && since < EGRESS_RETRY_MS) return;
 
+    if (force) {
+      this.egressKeyShown = '';
+      this.egressFailed = false;
+    }
+    const showSkeleton = force || !this.egressFailed;
     const seq = ++this.seq.egress;
     this.egressInFlight += 1;
+    if (showSkeleton) {
+      this.egressVisualInFlight += 1;
+      this.egressProbing = true;
+    }
     this.egressKeyProbed = key;
     try {
       const info = await api.egressIpInfo();
@@ -1057,11 +1337,22 @@ class AppStore {
       if (info) {
         this.egress = info;
         this.egressKeyShown = key;
+        this.egressFailed = false;
+        this.persistSharedEgress(key, info);
+      } else {
+        this.egressFailed = true;
       }
     } catch {
-      /* best-effort: nothing is shown, the next poll retries */
+      if (seq === this.seq.egress && key === this.egressKey()) {
+        this.egressFailed = true;
+      }
+      /* best-effort: nothing is shown, the next poll retries silently */
     } finally {
       this.egressInFlight -= 1;
+      if (showSkeleton) {
+        this.egressVisualInFlight = Math.max(0, this.egressVisualInFlight - 1);
+      }
+      this.egressProbing = this.egressVisualInFlight > 0;
       // Only the newest probe sets the retry clock (a stale one finishing late
       // must not postpone the probe for the current exit).
       if (seq === this.seq.egress) this.egressProbedAt = Date.now();
@@ -1118,7 +1409,12 @@ class AppStore {
       } catch {
         /* lock parse is best-effort */
       }
-      await Promise.all([this.refreshStatus(), this.refreshProfiles(), this.refreshPrefs()]);
+      await Promise.all([
+        this.refreshStatus(),
+        this.refreshProfiles(),
+        this.refreshPrefs(),
+        this.loadKernelVersionInfo(),
+      ]);
       this.loadDashLayout();
       // First egress probe runs in the background: it must never delay the
       // first frame (it is a network round-trip through the tunnel).
@@ -1170,11 +1466,13 @@ class AppStore {
         // window's back: re-read the preferences so the switches stay honest.
         await Promise.all([this.refreshStats(), this.refreshPrefs()]);
       }
-      if (this.pollTicks % CONNECTIONS_EVERY_TICKS === 0 && this.tab === 'dashboard') {
+      if (this.pollSurface === 'main' && this.tab === 'dashboard') {
         // The dashboard's live-connection table and its "最近请求" tab. Other
         // views poll what they show themselves (the 请求 page has its own
         // timers), so the shared loop must not overwrite their buffers.
         await Promise.all([this.refreshConnections(), this.refreshLogs(120)]);
+      } else if (this.pollSurface === 'floating-expanded') {
+        await this.refreshConnections();
       }
     } catch {
       /* refreshStatus/checkHealth handle their own failures */
@@ -1216,6 +1514,8 @@ class AppStore {
     floatingPos?: [number, number];
     autoCheckUpdates?: boolean;
     skippedUpdateVersion?: string;
+    autoCheckKernelUpdates?: boolean;
+    skippedKernelUpdateVersion?: string;
   }): Promise<boolean> {
     const next = await this.run('保存设置', () => api.appPrefsSet(patch));
     if (next) {
@@ -1263,7 +1563,13 @@ class AppStore {
         if (snap.status !== 'error' && snap.status !== 'checking') {
           this.updateStartupPromptPending = false;
           if ((snap.status === 'available' || snap.status === 'ready') && !this.isAppUpdateSkipped(snap.latestVersion)) {
-            this.updateModalOpen = true;
+            if (!this.kernelUpdateModalOpen && !this.confirmDialog) {
+              this.updateModalOpen = true;
+            } else {
+              this.notify('info', `发现应用新版本 v${snap.latestVersion}`, {
+                detail: '点击顶部版本提醒即可查看与更新',
+              });
+            }
           }
         }
       }
@@ -1370,6 +1676,180 @@ class AppStore {
       clearTimeout(this.updatePollTimer);
       this.updatePollTimer = null;
     }
+    if (!this.autoKernelUpdateTimer && this.onlineUpdateRetryTimer) {
+      clearTimeout(this.onlineUpdateRetryTimer);
+      this.onlineUpdateRetryTimer = null;
+    }
+  }
+
+  hasKernelUpdate(): boolean {
+    return !!this.kernelUpdate?.has_update && !!this.kernelUpdate.asset_url;
+  }
+
+  isKernelUpdateSkipped(version: string | null | undefined = this.kernelUpdate?.latest_version): boolean {
+    const skipped = this.prefs?.skipped_kernel_update_version?.trim().replace(/^v/i, '');
+    const target = version?.trim().replace(/^v/i, '');
+    return !!skipped && !!target && skipped.toLowerCase() === target.toLowerCase();
+  }
+
+  async loadKernelVersionInfo(): Promise<void> {
+    try {
+      const info = await api.kernelVersionInfo();
+      this.kernelInfo = info;
+      if (info.current_version && this.info) {
+        this.info = { ...this.info, kernel_version: info.current_version };
+      }
+    } catch {
+      /* best effort */
+    }
+  }
+
+  async checkKernelUpdates(opts?: {
+    silent?: boolean;
+    allowStartupPrompt?: boolean;
+  }): Promise<api.KernelUpdateInfo | null> {
+    const silent = opts?.silent ?? false;
+    const allowStartupPrompt = opts?.allowStartupPrompt ?? false;
+    if (this.kernelChecking || this.kernelUpdating) return this.kernelUpdate;
+    this.kernelChecking = true;
+    if (!silent) this.kernelUpdateError = null;
+    try {
+      const info = await api.kernelCheckUpdate();
+      this.kernelUpdate = info;
+      this.kernelUpdateError = null;
+      await this.loadKernelVersionInfo();
+      if (allowStartupPrompt && this.kernelStartupPromptPending) {
+        this.kernelStartupPromptPending = false;
+        if (info.has_update && !!info.asset_url && !this.isKernelUpdateSkipped(info.latest_version)) {
+          if (!this.updateModalOpen && !this.confirmDialog) {
+            this.kernelUpdateModalOpen = true;
+          } else {
+            this.notify('info', `发现内核新版本 ${info.latest_version}`, {
+              detail: '点击顶部「内核更新」即可查看与更新',
+            });
+          }
+        }
+      }
+      if (!silent) {
+        if (!info.has_update) {
+          this.notify('ok', `内核已是最新版本（${info.latest_version}）`);
+        } else if (!info.asset_url) {
+          this.notify('info', `发现内核新版本 ${info.latest_version}（暂无当前平台安装包）`);
+        } else {
+          this.notify('info', `发现内核新版本 ${info.latest_version}`);
+        }
+      }
+      return info;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (!silent) {
+        this.kernelUpdateError = msg;
+        this.notify('err', `检查内核更新失败：${msg}`);
+      }
+      return null;
+    } finally {
+      this.kernelChecking = false;
+    }
+  }
+
+  async applyKernelUpdate(): Promise<boolean> {
+    if (this.kernelUpdating || this.kernelChecking) return false;
+    if (this.exclusiveBusy) {
+      this.notify('info', `正在${this.exclusiveBusy}，请稍候`);
+      return false;
+    }
+    if (this.backendSwitching) {
+      this.notify('info', '后台正在切换代理模式，请稍候');
+      return false;
+    }
+    const label = '更新内核';
+    this.exclusiveBusy = label;
+    this.busyStack.push(label);
+    this.busy = label;
+    this.kernelUpdating = true;
+    this.kernelUpdateError = null;
+    try {
+      const info = await api.kernelUpdate();
+      this.kernelUpdate = info;
+      if (this.isKernelUpdateSkipped(info.latest_version)) {
+        void this.setPrefs({ skippedKernelUpdateVersion: '' });
+      }
+      await this.loadKernelVersionInfo();
+      await this.refreshStatus();
+      this.kernelUpdateModalOpen = false;
+      this.notify('ok', `内核已更新到 ${info.latest_version}`);
+      return true;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.kernelUpdateError = msg;
+      await this.loadKernelVersionInfo();
+      await this.refreshStatus();
+      this.notify('err', `更新内核失败：${msg}`);
+      return false;
+    } finally {
+      this.kernelUpdating = false;
+      this.exclusiveBusy = null;
+      const i = this.busyStack.lastIndexOf(label);
+      if (i >= 0) this.busyStack.splice(i, 1);
+      this.busy = this.busyStack.length ? this.busyStack[this.busyStack.length - 1] : null;
+    }
+  }
+
+  async skipKernelUpdateVersion(version: string): Promise<void> {
+    if (!version) return;
+    await this.setPrefs({ skippedKernelUpdateVersion: version });
+    this.kernelUpdateModalOpen = false;
+    this.notify('info', `已跳过内核 ${version} 的更新提醒`);
+  }
+
+  startAutoKernelUpdateLoop(): void {
+    this.stopAutoKernelUpdateLoop();
+    if (this.prefs && !this.prefs.auto_check_kernel_updates) return;
+    const tick = async () => {
+      this.autoKernelUpdateTimer = null;
+      if (this.prefs && !this.prefs.auto_check_kernel_updates) return;
+      if (!this.kernelUpdating && !this.kernelChecking) {
+        await this.checkKernelUpdates({
+          silent: true,
+          allowStartupPrompt: this.kernelStartupPromptPending,
+        });
+      }
+      this.autoKernelUpdateTimer = setTimeout(() => void tick(), 3_600_000);
+    };
+    this.autoKernelUpdateTimer = setTimeout(() => void tick(), 3500);
+  }
+
+  stopAutoKernelUpdateLoop(): void {
+    if (this.autoKernelUpdateTimer) {
+      clearTimeout(this.autoKernelUpdateTimer);
+      this.autoKernelUpdateTimer = null;
+    }
+    if (!this.autoUpdateTimer && this.onlineUpdateRetryTimer) {
+      clearTimeout(this.onlineUpdateRetryTimer);
+      this.onlineUpdateRetryTimer = null;
+    }
+  }
+
+  private scheduleOnlineUpdateRetry(): void {
+    if (this.pollSurface !== 'main') return;
+    if (this.onlineUpdateRetryTimer) clearTimeout(this.onlineUpdateRetryTimer);
+    this.onlineUpdateRetryTimer = setTimeout(() => {
+      this.onlineUpdateRetryTimer = null;
+      if (
+        (this.prefs?.auto_check_updates ?? true) &&
+        this.updateStartupPromptPending &&
+        (!this.appUpdate || this.appUpdate.status === 'idle' || this.appUpdate.status === 'error')
+      ) {
+        void this.checkAppUpdates({ silent: true, allowStartupPrompt: true });
+      }
+      if (
+        (this.prefs?.auto_check_kernel_updates ?? true) &&
+        this.kernelStartupPromptPending &&
+        !this.kernelUpdate
+      ) {
+        void this.checkKernelUpdates({ silent: true, allowStartupPrompt: true });
+      }
+    }, 1800);
   }
 
   async refreshStats(): Promise<void> {
@@ -1405,6 +1885,7 @@ class AppStore {
     if (ok) {
       this.seq.ruleMode += 1;
       this.ruleMode = mode;
+      this.syncEgressKey();
       this.notify('ok', `规则模式：${ruleModeLabel(mode)}`);
       // `global` routes through `GLOBAL`, `direct` through `DIRECT`: both
       // change the exit, so the egress answer has to be re-derived now (the

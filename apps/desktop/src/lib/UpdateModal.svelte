@@ -252,13 +252,18 @@
   .um-backdrop:hover:not(:disabled),
   .um-backdrop:active:not(:disabled) {
     background: rgba(8, 10, 18, 0.52);
+    border-color: transparent;
     transform: none;
+    filter: none;
   }
 
   :global(html[data-theme='light']) .um-backdrop,
   :global(html[data-theme='light']) .um-backdrop:hover:not(:disabled),
   :global(html[data-theme='light']) .um-backdrop:active:not(:disabled) {
     background: rgba(20, 26, 48, 0.28);
+    border-color: transparent;
+    transform: none;
+    filter: none;
   }
 
   .um-card {
@@ -316,6 +321,7 @@
     justify-content: center;
     background: var(--primary-soft);
     color: var(--primary);
+    animation: pop-once 0.36s var(--ease-bounce);
   }
 
   .um-icon.ready,
@@ -401,7 +407,7 @@
   .um-bar {
     height: 6px;
     border-radius: 999px;
-    background: var(--card-2);
+    background: var(--well);
     overflow: hidden;
   }
 

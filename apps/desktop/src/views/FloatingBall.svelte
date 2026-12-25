@@ -19,7 +19,16 @@
   import { DELAY_TIMEOUT_MS, type ProxyEntry, type RuleMode } from '../lib/ipc';
   import { store, kernelStateLabel, modeLabel, ruleModeLabel } from '../lib/store.svelte';
   import { formatBytes, formatRate, formatCompactRate, delayClass } from '../lib/format';
-  import { isGroupEntry, resolveOutbound, SPECIAL_TYPES } from '../lib/outbound';
+  import {
+    GLOBAL_GROUP,
+    isGroupEntry,
+    orderedProxyGroups,
+    resolveOutbound,
+    selectedProxyMember,
+    sortProxyMembers,
+    SPECIAL_TYPES,
+    type NodeSortMode,
+  } from '../lib/outbound';
   import { ProxySwitchCoordinator } from '../lib/proxy-switch';
   import Icon from '../lib/Icon.svelte';
   import Flag from '../lib/Flag.svelte';
@@ -38,13 +47,56 @@
   const DELAY_EVERY_MS = 30_000;
   /** A press that moved the pointer further than this is a drag, not a click. */
   const DRAG_THRESHOLD_PX = 4;
+  const PANEL_DEFAULT = { w: 400, h: 560 };
+  const PANEL_MIN = { w: 320, h: 420 };
+  const PANEL_MAX = { w: 720, h: 860 };
+  const SIZE_PRESETS = [
+    { id: 'compact', label: '紧凑', w: 340, h: 460 },
+    { id: 'standard', label: '标准', w: 400, h: 560 },
+    { id: 'wide', label: '宽大', w: 480, h: 640 },
+    { id: 'xl', label: '超大', w: 560, h: 700 },
+  ] as const;
 
   let expanded = $state(false);
+  let editingSize = $state(false);
+  let panelW = $state(PANEL_DEFAULT.w);
+  let panelH = $state(PANEL_DEFAULT.h);
+  let resizingKind = $state<'corner' | 'right' | 'bottom' | null>(null);
   let delay = $state<number | null>(null);
   let delayTesting = $state(false);
-  let testingGroup = $state(false);
   let testingNode = $state<string | null>(null);
   let copiedAddr = $state(false);
+  let nodeQuery = $state('');
+
+  const SORT_CYCLE: NodeSortMode[] = ['default', 'delay', 'region'];
+  const SORT_SHORT_LABEL: Record<NodeSortMode, string> = {
+    default: '默认',
+    delay: '延迟',
+    region: '地区',
+  };
+  const SORT_FULL_LABEL: Record<NodeSortMode, string> = {
+    default: '默认排序',
+    delay: '延迟优先',
+    region: '地区 A-Z',
+  };
+  let sortMode = $derived(store.nodeSortMode);
+  let delays = $derived(store.proxyDelays);
+
+  function cycleSortMode(): void {
+    const idx = SORT_CYCLE.indexOf(sortMode);
+    const next = SORT_CYCLE[(idx + 1) % SORT_CYCLE.length];
+    store.setNodeSortMode(next);
+    say(`节点排序：${SORT_FULL_LABEL[next]}`);
+    if (next === 'delay' && kernelRunning && targetGroup) {
+      store.ensureGroupDelaysForSort(targetGroup);
+    }
+  }
+
+  const INFO_PSEUDO_RE =
+    /(剩余|流量|到期|过期|套餐|官网|网址|更新|重置|traffic|expire|reset|notice)/i;
+  function isInfoPseudoNode(name: string): boolean {
+    return INFO_PSEUDO_RE.test(name);
+  }
 
   const switcher = new ProxySwitchCoordinator({
     session: () => store.sessionId,
@@ -116,17 +168,6 @@
     });
   });
 
-  /**
-   * Delays measured inside the open group, tagged with the kernel session they
-   * belong to. One object on purpose: the session and the map must change
-   * together, and a map from a previous kernel must never come back through a
-   * later probe.
-   */
-  let groupDelay = $state<{ session: number; map: Record<string, number> }>({
-    session: -1,
-    map: {},
-  });
-
   /** Guards every delayed answer: only the newest probe may commit. */
   let delaySeq = 0;
   /** Exit key of the probe in flight / last started (plain: no rendering). */
@@ -134,6 +175,137 @@
   /** Exit key the displayed `delay` was measured through (reactive: rendered). */
   let measuredKey = $state('');
   let disposed = false;
+
+  let isCompactPanel = $derived(panelW <= 355);
+  let isWideModes = $derived(panelW >= 480);
+  let isTwoColNodes = $derived(panelW >= 540);
+  let isDefaultSize = $derived(panelW === PANEL_DEFAULT.w && panelH === PANEL_DEFAULT.h);
+
+  // Keep panelW / panelH synced with persisted preferences when not dragging.
+  $effect(() => {
+    const saved = store.prefs?.floating_size;
+    if (!saved || resizingKind) return;
+    const clamped = clampPanelSize(saved[0], saved[1]);
+    panelW = clamped.w;
+    panelH = clamped.h;
+  });
+
+  function clampPanelSize(w: number, h: number): { w: number; h: number } {
+    return {
+      w: Math.max(PANEL_MIN.w, Math.min(PANEL_MAX.w, Math.round(w))),
+      h: Math.max(PANEL_MIN.h, Math.min(PANEL_MAX.h, Math.round(h))),
+    };
+  }
+
+  let resizeInFlight = false;
+  let resizeQueued: { w: number; h: number; persist: boolean } | null = null;
+
+  async function applyPanelSize(w: number, h: number, persist: boolean): Promise<void> {
+    const next = clampPanelSize(w, h);
+    panelW = next.w;
+    panelH = next.h;
+    if (resizeInFlight) {
+      resizeQueued = {
+        w: next.w,
+        h: next.h,
+        persist: persist || (resizeQueued?.persist ?? false),
+      };
+      return;
+    }
+    resizeInFlight = true;
+    let cur: { w: number; h: number; persist: boolean } | null = {
+      w: next.w,
+      h: next.h,
+      persist,
+    };
+    let didPersist = false;
+    try {
+      while (cur) {
+        const req = cur;
+        resizeQueued = null;
+        try {
+          const [cw, ch] = await api.floatingSetSize(req.w, req.h, req.persist);
+          if (!resizeQueued) {
+            panelW = cw;
+            panelH = ch;
+          }
+          if (req.persist) didPersist = true;
+        } catch {
+          /* ignore transient resize error */
+        }
+        cur = resizeQueued;
+      }
+      if (didPersist) {
+        void store.refreshPrefs();
+      }
+    } finally {
+      resizeInFlight = false;
+    }
+  }
+
+  function applyPreset(w: number, h: number): void {
+    void applyPanelSize(w, h, true);
+    say(`已设为 ${w} × ${h}`);
+  }
+
+  function resetPanelSize(): void {
+    applyPreset(PANEL_DEFAULT.w, PANEL_DEFAULT.h);
+  }
+
+  interface ResizePress {
+    id: number;
+    kind: 'corner' | 'right' | 'bottom';
+    startX: number;
+    startY: number;
+    startW: number;
+    startH: number;
+  }
+  let resizePress: ResizePress | null = null;
+
+  function startPanelResize(e: PointerEvent, kind: 'corner' | 'right' | 'bottom'): void {
+    if (e.button !== 0 || resizePress) return;
+    e.stopPropagation();
+    e.preventDefault();
+    const el = e.currentTarget as HTMLElement;
+    try {
+      el.setPointerCapture(e.pointerId);
+    } catch {
+      /* synthetic pointer fallback */
+    }
+    resizePress = {
+      id: e.pointerId,
+      kind,
+      startX: e.screenX,
+      startY: e.screenY,
+      startW: panelW,
+      startH: panelH,
+    };
+    resizingKind = kind;
+  }
+
+  function movePanelResize(e: PointerEvent): void {
+    const r = resizePress;
+    if (!r || e.pointerId !== r.id) return;
+    const dx = r.kind === 'bottom' ? 0 : e.screenX - r.startX;
+    const dy = r.kind === 'right' ? 0 : e.screenY - r.startY;
+    void applyPanelSize(r.startW + dx, r.startH + dy, false);
+  }
+
+  function endPanelResize(e: PointerEvent): void {
+    const r = resizePress;
+    if (!r || e.pointerId !== r.id) return;
+    const dx = r.kind === 'bottom' ? 0 : e.screenX - r.startX;
+    const dy = r.kind === 'right' ? 0 : e.screenY - r.startY;
+    resizePress = null;
+    resizingKind = null;
+    void applyPanelSize(r.startW + dx, r.startH + dy, true);
+  }
+
+  function cancelPanelResize(): void {
+    if (!resizePress) return;
+    resizePress = null;
+    resizingKind = null;
+  }
 
   let status = $derived(store.status);
   let kernelRunning = $derived(
@@ -152,16 +324,13 @@
   let outbound = $derived(resolveOutbound(store.proxies, store.ruleMode));
   let probeTarget = $derived(outbound.probe);
 
-  /** Every proxy group in the kernel's map — `GLOBAL` included: in global mode
-   *  it is the group that decides the exit, so it must be selectable. */
-  let groups = $derived.by(() => {
-    const out: { name: string; now: string }[] = [];
-    for (const [name, entry] of Object.entries(store.proxies) as [string, ProxyEntry][]) {
-      if (!isGroupEntry(entry)) continue;
-      out.push({ name, now: entry.now ?? '—' });
-    }
-    return out;
-  });
+  /** Every proxy group ordered identically to the main window (`GLOBAL` first). */
+  let groups = $derived(
+    orderedProxyGroups(store.proxies).map(({ name, entry }) => ({
+      name,
+      now: entry.now ?? '—',
+    })),
+  );
 
   /**
    * The group a click on a node actually modifies: the entry group of the
@@ -177,19 +346,71 @@
     return outbound.entry ?? '';
   });
 
-  /** Members of the target group, with the special outbounds labelled. */
+  let testingGroup = $derived(!!targetGroup && !!store.testingProxyGroups[targetGroup]);
+
+  /**
+   * Members of the target group:
+   * - hide sub-groups inside `GLOBAL` (consistent with 代理 page);
+   * - filter by inline search query;
+   * - follow the shared `store.nodeSortMode` (`default` / `delay` / `region`)
+   *   and `store.proxyDelays` synced with the main window;
+   * - keep real proxy nodes above groups/`DIRECT`/quota pseudo-nodes.
+   */
   let members = $derived.by(() => {
     if (!targetGroup) return [];
     const entry = store.proxies[targetGroup];
-    return (entry?.all ?? []).map((name) => {
-      const node = store.proxies[name];
-      return {
-        name,
-        type: node?.type ?? '',
-        special: !!node?.type && SPECIAL_TYPES.has(node.type),
-        group: isGroupEntry(node),
-      };
+    const q = nodeQuery.trim().toLowerCase();
+    const raw = entry?.all ?? [];
+    const filtered = raw.filter((name) => {
+      if (targetGroup === GLOBAL_GROUP && isGroupEntry(store.proxies[name])) return false;
+      if (q && !name.toLowerCase().includes(q)) return false;
+      return true;
     });
+    const selected =
+      kernelRunning && (targetGroup !== GLOBAL_GROUP || store.ruleMode === 'global')
+        ? selectedProxyMember(store.proxies, targetGroup)
+        : null;
+
+    const toMeta = (name: string, index: number) => {
+      const node = store.proxies[name];
+      const special = !!node?.type && SPECIAL_TYPES.has(node.type);
+      const group = isGroupEntry(node);
+      const info = !special && !group && isInfoPseudoNode(name);
+      const tier = info ? 3 : special ? 2 : group ? 1 : 0;
+      return { name, type: node?.type ?? '', special, group, info, tier, delay: delays[name], index };
+    };
+
+    const metaList = filtered.map(toMeta);
+    const metaByName = new Map(metaList.map((m) => [m.name, m]));
+    const realNames = metaList.filter((m) => m.tier === 0).map((m) => m.name);
+    const otherItems = metaList
+      .filter((m) => m.tier > 0)
+      .sort((a, b) => {
+        const aSel = a.name === selected ? 0 : 1;
+        const bSel = b.name === selected ? 0 : 1;
+        if (aSel !== bSel) return aSel - bSel;
+        if (a.tier !== b.tier) return a.tier - b.tier;
+        return a.index - b.index;
+      });
+
+    const sortedReal = sortProxyMembers(realNames, sortMode, delays, selected)
+      .map((name) => metaByName.get(name))
+      .filter((m): m is NonNullable<typeof m> => !!m);
+
+    if (selected && otherItems.length && otherItems[0].name === selected) {
+      return [otherItems[0], ...sortedReal, ...otherItems.slice(1)];
+    }
+    return [...sortedReal, ...otherItems];
+  });
+
+  // Auto-measure when opened in delay-sort mode (mirrors ProxyDrawer).
+  $effect(() => {
+    const open = expanded;
+    const up = kernelRunning;
+    const mode = sortMode;
+    const groupName = targetGroup;
+    if (!open || !up || mode !== 'delay' || !groupName) return;
+    untrack(() => store.ensureGroupDelaysForSort(groupName));
   });
   function say(text: string): void {
     note = text;
@@ -209,7 +430,7 @@
   }
 
   /** Measure the delay of the node traffic currently leaves through. */
-  async function measure(): Promise<void> {
+  async function measure(manual = false): Promise<void> {
     const target = probeTarget;
     if (!kernelRunning || !target) {
       delay = null;
@@ -218,7 +439,7 @@
     const key = exitKey();
     const seq = ++delaySeq;
     delayTesting = true;
-    const minSpin = new Promise((resolve) => setTimeout(resolve, 560));
+    const minSpin = manual ? new Promise((resolve) => setTimeout(resolve, 560)) : Promise.resolve();
     try {
       const [ms] = await Promise.all([
         api.proxyDelay(target, DELAY_URL, DELAY_TIMEOUT_MS),
@@ -227,12 +448,14 @@
       if (seq === delaySeq && !disposed && key === exitKey()) {
         delay = ms;
         measuredKey = key;
+        store.setProxyDelay(target, ms);
       }
     } catch {
       await minSpin;
       if (seq === delaySeq && !disposed && key === exitKey()) {
         delay = -1;
         measuredKey = key;
+        store.setProxyDelay(target, -1);
       }
     } finally {
       if (seq === delaySeq) delayTesting = false;
@@ -271,7 +494,9 @@
    */
   let shownDelay = $derived.by(() => {
     if (!kernelRunning || !probeTarget) return null;
-    return measuredKey === exitKey() ? delay : null;
+    if (measuredKey === exitKey() && delay !== null) return delay;
+    const shared = store.proxyDelays[probeTarget];
+    return shared !== undefined ? shared : null;
   });
 
   /** Outer ring colour: green / amber / coral by latency, grey when stopped. */
@@ -286,12 +511,12 @@
     return delayTesting ? 'warn' : 'ok';
   });
 
-  /** Liquid fill level inside the crystal ball (scales softly with live download speed). */
+  /** Liquid fill level inside the crystal ball (scales softly with live total speed). */
   let liquidLevel = $derived.by(() => {
     if (!kernelRunning) return 38;
-    const down = latest?.down ?? 0;
-    if (down <= 0) return 46;
-    return Math.min(72, Math.round(46 + Math.log10(down + 1) * 4.2));
+    const rate = (latest?.down ?? 0) + (latest?.up ?? 0);
+    if (rate <= 0) return 46;
+    return Math.min(72, Math.round(46 + Math.log10(rate + 1) * 4.2));
   });
 
   /** Full read-out for the sphere's tooltip / screen-reader label. */
@@ -305,18 +530,30 @@
         : shownDelay < 0
           ? '超时'
           : `${shownDelay} ms`;
-    return `${state} · 延迟 ${d} · 下载 ${formatRate(latest?.down ?? 0)} · 点击展开`;
+    return `${state} · 延迟 ${d} · 下载 ${formatRate(latest?.down ?? 0)} · 上传 ${formatRate(latest?.up ?? 0)} · 点击展开`;
   });
 
   async function setExpanded(next: boolean): Promise<void> {
     if (expanded === next) return;
     expanded = next;
+    store.setPollSurface(next ? 'floating-expanded' : 'floating-collapsed');
+    if (!next) {
+      nodeQuery = '';
+      editingSize = false;
+      resizingKind = null;
+      resizePress = null;
+    } else if (store.prefs?.floating_size) {
+      const clamped = clampPanelSize(store.prefs.floating_size[0], store.prefs.floating_size[1]);
+      panelW = clamped.w;
+      panelH = clamped.h;
+    }
     try {
       await api.floatingSetExpanded(next);
     } catch {
       // The window could not be resized: keep the panel visible anyway.
     }
     if (next) {
+      store.syncSharedProxyState();
       await store.refreshProxies();
       await store.refreshConnections();
     }
@@ -352,7 +589,7 @@
     // Controls *inside* the surface must keep working (buttons, the scrollable
     // node list). The sphere itself is the drag handle — it is a <button>, so
     // a control that is the surface must not exclude itself.
-    const control = target?.closest('button, input, select, a, .scroll');
+    const control = target?.closest('button, input, select, a, .scroll, .size-editor, .resize-zone');
     if (control && control !== el) return;
     try {
       // Keep receiving moves once the pointer leaves the (tiny) window.
@@ -452,49 +689,28 @@
   async function pick(name: string): Promise<void> {
     const target = targetGroup;
     if (!target) return;
-    // Same coordinator as the 代理 page / drawer: retries a failed readback and
-    // ignores late answers from an older click or kernel session.
-    const result = await switcher.pick(target, name);
+    const result = await store.pickAndRouteProxy(target, name, switcher);
     if (result.status === 'stale') return;
     if (result.status === 'failed') {
       say('切换失败');
       return;
     }
-    if (result.map) store.applyProxies(result.map);
     if (result.status === 'confirmed') {
       if (result.matches) {
-        say(`已切换到 ${name}`);
+        say(result.message ?? `已切换到 ${stripFlagEmoji(name)}`);
       } else {
-        // mihomo resolves the selection itself (a url-test group can re-pick,
-        // a `now` can name another group): report what actually took effect.
         say(`已请求 ${name}，该组当前为 ${result.actual}`);
       }
     } else {
-      say('切换请求已提交，暂时无法确认结果');
+      say(result.message ?? '切换请求已提交，暂时无法确认结果');
     }
-    void store.refreshEgress();
-    if (!result.map) void store.refreshProxies();
   }
 
   async function testGroup(): Promise<void> {
     const name = targetGroup;
     if (!name || testingGroup) return;
-    const session = store.sessionId;
-    testingGroup = true;
-    try {
-      const map = await api.groupDelay(name, DELAY_URL, DELAY_TIMEOUT_MS);
-      // Commit only on the kernel session that was asked: merging into a map
-      // from a previous session is what brought stale delays back.
-      if (session !== store.sessionId) return;
-      groupDelay = {
-        session,
-        map: { ...(groupDelay.session === session ? groupDelay.map : {}), ...map },
-      };
-    } catch {
-      say('整组测速失败');
-    } finally {
-      testingGroup = false;
-    }
+    const map = await store.testProxyGroup(name, { silent: true });
+    if (!map) say('整组测速失败');
   }
 
   async function testOne(name: string): Promise<void> {
@@ -510,16 +726,8 @@
       if (testingNode === name) testingNode = null;
     }
     if (session !== store.sessionId) return; // measured on a previous kernel
-    groupDelay = {
-      session,
-      map: { ...(groupDelay.session === session ? groupDelay.map : {}), [name]: ms },
-    };
+    store.setProxyDelay(name, ms);
   }
-
-  /** Per-node delays of the target group, or `{}` when they are stale. */
-  let delays: Record<string, number | undefined> = $derived(
-    groupDelay.session === store.sessionId ? groupDelay.map : {},
-  );
 
   async function copyAddress(): Promise<void> {
     const port = store.metrics?.mixed_port ?? 7890;
@@ -562,14 +770,22 @@
 
   onMount(() => {
     store.initTheme();
-    void store.bootstrap().then(startCollection);
+    store.setPollSurface('floating-collapsed');
+    void store.bootstrap().then(() => {
+      store.syncSharedProxyState();
+      startCollection();
+    });
     // The Rust side tells the window when it is hidden / shown again (tray,
     // settings, title-bar button, the panel's own ✕).
     const unlisten = listen<boolean>('aether://floating-visibility', (event) => {
       visible = event.payload;
       if (visible) {
+        store.setPollSurface(expanded ? 'floating-expanded' : 'floating-collapsed');
         // Re-read everything for the window that is being shown again.
-        void store.bootstrap().then(startCollection);
+        void store.bootstrap().then(() => {
+          store.syncSharedProxyState();
+          startCollection();
+        });
       } else {
         stopCollection();
       }
@@ -580,9 +796,32 @@
       const next = !!event.payload;
       if (expanded === next) return;
       expanded = next;
+      store.setPollSurface(next ? 'floating-expanded' : 'floating-collapsed');
+      if (!next) {
+        nodeQuery = '';
+        editingSize = false;
+        resizingKind = null;
+        resizePress = null;
+      }
       if (next) {
+        store.syncSharedProxyState();
+        if (store.prefs?.floating_size) {
+          const clamped = clampPanelSize(store.prefs.floating_size[0], store.prefs.floating_size[1]);
+          panelW = clamped.w;
+          panelH = clamped.h;
+        }
         void store.refreshProxies();
         void store.refreshConnections();
+      }
+    });
+    const unlistenTraffic = listen<api.TrafficPoint>('aether://traffic', (e) => {
+      if (visible) store.pushLiveTraffic(e.payload);
+    });
+    const unlistenState = listen('aether://state-changed', () => {
+      if (visible) {
+        store.syncSharedProxyState();
+        void store.refreshStatus();
+        if (expanded) void store.refreshConnections();
       }
     });
     return () => {
@@ -593,6 +832,8 @@
       store.disposeTheme();
       void unlisten.then((off) => off());
       void unlistenExpanded.then((off) => off());
+      void unlistenTraffic.then((off) => off());
+      void unlistenState.then((off) => off());
     };
   });
 </script>
@@ -640,9 +881,15 @@
           <span class="ball-dot {kernelRunning ? ringCls : 'idle'}"></span>
         {/if}
       </span>
-      <span class="ball-rate num">
-        <Icon name="download" size={9} />
-        <span>{formatCompactRate(latest?.down ?? 0)}</span>
+      <span class="ball-rates num">
+        <span class="ball-rate down">
+          <Icon name="download" size={8} />
+          <span>{formatCompactRate(latest?.down ?? 0)}</span>
+        </span>
+        <span class="ball-rate up">
+          <Icon name="upload" size={8} />
+          <span>{formatCompactRate(latest?.up ?? 0)}</span>
+        </span>
       </span>
     </button>
   </div>
@@ -651,9 +898,20 @@
        role="dialog" (the keyboard path is the buttons inside it). -->
   <div
     class="panel"
+    class:editing-size={editingSize}
+    class:resizing={!!resizingKind}
+    class:compact-panel={isCompactPanel}
+    class:wide-modes={isWideModes}
+    class:two-col-nodes={isTwoColNodes}
     role="dialog"
     aria-label="Aether Clash 悬浮球"
     tabindex="-1"
+    onkeydown={(e) => {
+      if (e.key === 'Escape' && editingSize) {
+        e.stopPropagation();
+        editingSize = false;
+      }
+    }}
     onpointerdown={onPointerDown}
     onpointermove={onPointerMove}
     onpointerup={onPointerUp}
@@ -666,91 +924,169 @@
       </strong>
       <span class="badge soft-accent num">{status ? modeLabel(status.mode) : '—'}</span>
       <span class="spacer"></span>
-      <button type="button" class="round-btn sm head-act" title="打开主窗口" aria-label="打开主窗口" onclick={() => void api.floatingShowMain()}>
-        <Icon name="maximize" size={13} />
-      </button>
-      <button type="button" class="round-btn sm head-act" title="收起为悬浮球" aria-label="收起为悬浮球" onclick={() => toggleExpanded(false)}>
-        <Icon name="close" size={14} />
-      </button>
-    </header>
-
-    <div class="stats">
-      <div class="stat down-card">
-        <span class="muted small stat-label"><Icon name="download" size={10} />下载</span>
-        <strong class="num down">{formatRate(latest?.down ?? 0)}</strong>
-      </div>
-      <div class="stat up-card">
-        <span class="muted small stat-label"><Icon name="upload" size={10} />上传</span>
-        <strong class="num up">{formatRate(latest?.up ?? 0)}</strong>
-      </div>
-      <div class="stat delay-card">
-        <span class="muted small stat-label"><Icon name="zap" size={10} />延迟</span>
-        <strong class="num {delayCls(shownDelay)}">{delayText(shownDelay)}</strong>
-      </div>
-    </div>
-
-    <div class="current-node">
-      <span class="muted small node-k">当前节点</span>
-      <span class="node-v ellipsis" title={outbound.node ?? ''}>
-        {#if outbound.node}
-          {@const nc = detectCountryCode(outbound.node)}
-          {#if nc}<Flag code={nc} size={14} shape="rect" />{/if}
-          <span class="ellipsis">{stripFlagEmoji(outbound.node)}</span>
-        {:else}
-          —
-        {/if}
-      </span>
       <button
         type="button"
-        class="round-btn sm"
-        title="重新测速"
-        aria-label="重新测速"
-        disabled={delayTesting || !kernelRunning || !probeTarget}
-        onclick={() => void measure()}
-      >
-        <Icon name="refresh" size={13} class={delayTesting ? 'spin' : ''} />
-      </button>
-    </div>
-
-    <div class="seg" role="group" aria-label="代理接入">
-      {#each PROXY_MODES as m (m.id)}
-        <button
-          type="button"
-          class={status?.mode === m.id ? 'active' : ''}
-          disabled={!!store.busy || store.backendSwitching}
-          onclick={() => void switchProxyMode(m.id)}
-        >
-          {m.label}
-        </button>
-      {/each}
-    </div>
-
-    <div class="seg" role="group" aria-label="出站模式">
-      {#each RULE_MODES as m (m)}
-        <button
-          type="button"
-          class={store.ruleMode === m ? 'active' : ''}
-          disabled={!kernelRunning || !!store.busy}
-          onclick={() => void store.setRuleMode(m)}
-        >
-          {ruleModeLabel(m)}
-        </button>
-      {/each}
-    </div>
-
-    <div class="action-pair" role="group" aria-label="内核">
-      <button
-        type="button"
-        class="act-pill"
+        class="head-power"
         class:running={kernelRunning}
+        title={kernelRunning ? '停止内核' : '启动内核'}
+        aria-label={kernelRunning ? '停止内核' : '启动内核'}
         disabled={!!store.busy || store.backendSwitching}
         onclick={() => void toggleKernel()}
       >
-        <Icon name="power" size={12} />{kernelRunning ? '停止内核' : '启动内核'}
+        <Icon name="power" size={11} />{kernelRunning ? '停止' : '启动'}
       </button>
-      <button type="button" class="act-pill" disabled={!kernelRunning} onclick={() => void copyAddress()}>
-        <Icon name={copiedAddr ? 'check' : 'copy'} size={12} class={copiedAddr ? 'pop-once' : ''} />{copiedAddr ? '已复制' : '复制地址'}
+      <button
+        type="button"
+        class="round-btn sm head-act"
+        title={copiedAddr ? '已复制代理地址' : '复制代理地址'}
+        aria-label="复制代理地址"
+        disabled={!kernelRunning}
+        onclick={() => void copyAddress()}
+      >
+        <Icon name={copiedAddr ? 'check' : 'copy'} size={12} class={copiedAddr ? 'pop-once' : ''} />
       </button>
+      <button type="button" class="round-btn sm head-act" title="打开主窗口" aria-label="打开主窗口" onclick={() => void api.floatingShowMain()}>
+        <Icon name="maximize" size={12} />
+      </button>
+      <button
+        type="button"
+        class="round-btn sm head-act"
+        class:edit-on={editingSize}
+        title={editingSize ? '完成大小调整' : '自定义弹窗大小'}
+        aria-label={editingSize ? '完成大小调整' : '自定义弹窗大小'}
+        aria-pressed={editingSize}
+        onclick={() => (editingSize = !editingSize)}
+      >
+        <Icon name={editingSize ? 'check' : 'edit'} size={12} />
+      </button>
+      <button type="button" class="round-btn sm head-act" title="收起为悬浮球" aria-label="收起为悬浮球" onclick={() => toggleExpanded(false)}>
+        <Icon name="close" size={13} />
+      </button>
+    </header>
+
+    {#if editingSize}
+      <section
+        class="size-editor"
+        aria-label="自定义弹窗大小"
+        in:fly={{ y: -6, duration: 170, easing: cubicOut }}
+        out:fade={{ duration: 120 }}
+      >
+        <div class="size-preset-row">
+          <div class="size-presets" role="group" aria-label="快捷尺寸">
+            {#each SIZE_PRESETS as p (p.id)}
+              <button
+                type="button"
+                class="size-pill"
+                class:active={panelW === p.w && panelH === p.h}
+                onclick={() => applyPreset(p.w, p.h)}
+              >
+                {p.label}
+              </button>
+            {/each}
+          </div>
+          <span class="size-dim num">{panelW} × {panelH}</span>
+          <button
+            type="button"
+            class="round-btn sm size-reset"
+            title="恢复默认大小 (400 × 560)"
+            aria-label="恢复默认大小"
+            disabled={isDefaultSize}
+            onclick={resetPanelSize}
+          >
+            <Icon name="reset" size={11} />
+          </button>
+        </div>
+        <div class="size-sliders">
+          <label class="size-slider">
+            <span class="size-lbl">宽</span>
+            <input
+              type="range"
+              min={PANEL_MIN.w}
+              max={PANEL_MAX.w}
+              step="10"
+              value={panelW}
+              aria-label="弹窗宽度"
+              oninput={(e) => void applyPanelSize(Number((e.currentTarget as HTMLInputElement).value), panelH, false)}
+              onchange={(e) => void applyPanelSize(Number((e.currentTarget as HTMLInputElement).value), panelH, true)}
+            />
+            <span class="size-val num">{panelW}</span>
+          </label>
+          <label class="size-slider">
+            <span class="size-lbl">高</span>
+            <input
+              type="range"
+              min={PANEL_MIN.h}
+              max={PANEL_MAX.h}
+              step="10"
+              value={panelH}
+              aria-label="弹窗高度"
+              oninput={(e) => void applyPanelSize(panelW, Number((e.currentTarget as HTMLInputElement).value), false)}
+              onchange={(e) => void applyPanelSize(panelW, Number((e.currentTarget as HTMLInputElement).value), true)}
+            />
+            <span class="size-val num">{panelH}</span>
+          </label>
+        </div>
+        <p class="size-hint">拖动右下角弧形把手或右边 / 底边也可自由缩放</p>
+      </section>
+    {/if}
+
+    <section class="hero-card">
+      <div class="current-row">
+        <span class="current-flag">
+          {#if outbound.node}
+            {@const nc = detectCountryCode(outbound.node) ?? detectCountryCode(store.egress?.country_code)}
+            {#if nc}<Flag code={nc} size={18} shape="rect" />{/if}
+          {/if}
+        </span>
+        <strong class="current-name ellipsis" title={outbound.node ?? ''}>
+          {outbound.node ? stripFlagEmoji(outbound.node) : '未连接'}
+        </strong>
+        <button
+          type="button"
+          class="latency-pill num {delayCls(shownDelay)}"
+          title="点击重新测速"
+          aria-label="重新测速当前节点"
+          disabled={delayTesting || !kernelRunning || !probeTarget}
+          onclick={() => void measure(true)}
+        >
+          <Icon name="refresh" size={10} class={delayTesting ? 'spin' : ''} />
+          <span>{delayText(shownDelay)}</span>
+        </button>
+      </div>
+      <div class="telemetry-strip num">
+        <span class="tel down"><Icon name="download" size={10} />{formatRate(latest?.down ?? 0)}</span>
+        <span class="tel up"><Icon name="upload" size={10} />{formatRate(latest?.up ?? 0)}</span>
+        <span class="tel muted">近60s {formatBytes(store.totalUp + store.totalDown)}</span>
+        <span class="tel muted">连接 {store.connections.length}</span>
+      </div>
+    </section>
+
+    <div class="mode-controls">
+      <div class="seg" role="group" aria-label="代理接入">
+        {#each PROXY_MODES as m (m.id)}
+          <button
+            type="button"
+            class={status?.mode === m.id ? 'active' : ''}
+            disabled={!!store.busy || store.backendSwitching}
+            onclick={() => void switchProxyMode(m.id)}
+          >
+            {m.label}
+          </button>
+        {/each}
+      </div>
+
+      <div class="seg" role="group" aria-label="出站模式">
+        {#each RULE_MODES as m (m)}
+          <button
+            type="button"
+            class={store.ruleMode === m ? 'active' : ''}
+            disabled={!kernelRunning || !!store.busy}
+            onclick={() => void store.setRuleMode(m)}
+          >
+            {ruleModeLabel(m)}
+          </button>
+        {/each}
+      </div>
     </div>
 
     <div class="picker">
@@ -807,7 +1143,19 @@
         {/if}
         <button
           type="button"
-          class="round-btn sm"
+          class="picker-sort"
+          class:active={sortMode !== 'default'}
+          title={`当前：${SORT_FULL_LABEL[sortMode]}（与主窗口同步，点击切换）`}
+          aria-label={`节点排序：${SORT_FULL_LABEL[sortMode]}，点击切换`}
+          disabled={!targetGroup}
+          onclick={cycleSortMode}
+        >
+          <Icon name="sort" size={11} />
+          <span>{SORT_SHORT_LABEL[sortMode]}</span>
+        </button>
+        <button
+          type="button"
+          class="round-btn sm picker-act"
           title="整组测速"
           aria-label="整组测速"
           disabled={!targetGroup || testingGroup || !kernelRunning}
@@ -818,13 +1166,36 @@
       </div>
 
       {#if targetGroup}
+        <div class="node-search">
+          <Icon name="search" size={13} />
+          <input
+            type="text"
+            bind:value={nodeQuery}
+            placeholder="搜索节点（如 新加坡 / 香港 / 美国）"
+            aria-label="搜索节点"
+            spellcheck="false"
+          />
+          {#if nodeQuery}
+            <button
+              type="button"
+              class="search-clear"
+              title="清除搜索"
+              aria-label="清除搜索"
+              onclick={() => (nodeQuery = '')}
+            >
+              <Icon name="x" size={11} />
+            </button>
+          {/if}
+          <span class="count-badge num">{members.length}</span>
+        </div>
+
         <div class="nodes scroll">
           <!-- Keyed by position + name: a group can legitimately list the same
                member twice, and a duplicate key would break the block. -->
           {#each members as m, i (`${i}:${m.name}`)}
             {@const current = store.proxies[targetGroup]?.now === m.name}
             {@const ms = delays[m.name]}
-            <div class="node-row" class:current>
+            <div class="node-row" class:current class:dim={m.info}>
               <button
                 type="button"
                 class="node-pick"
@@ -832,14 +1203,14 @@
                 onclick={() => void pick(m.name)}
                 title={m.name}
               >
-                {#if !m.special && !m.group}
+                {#if !m.special && !m.group && !m.info}
                   {@const fc = detectCountryCode(m.name)}
-                  {#if fc}<Flag code={fc} size={13} shape="rect" />{/if}
+                  {#if fc}<Flag code={fc} size={15} shape="rect" />{/if}
                 {/if}
-                <span class="ellipsis">{!m.special && !m.group ? stripFlagEmoji(m.name) : m.name}</span>
-                {#if current}<Icon name="check" size={12} class="pop-once" />{/if}
+                <span class="ellipsis">{!m.special && !m.group && !m.info ? stripFlagEmoji(m.name) : m.name}</span>
+                {#if current}<Icon name="check" size={13} class="pop-once" />{/if}
               </button>
-              {#if !m.special && !m.group}
+              {#if !m.special && !m.group && !m.info}
                 <button
                   type="button"
                   class="delay-pill num {delayCls(ms)}"
@@ -857,15 +1228,17 @@
                   {/if}
                 </button>
               {:else}
-                <span class="muted small kind-lbl">{m.group ? '策略组' : m.type}</span>
+                <span class="muted small kind-lbl">{m.info ? '信息' : m.group ? '策略组' : m.type}</span>
               {/if}
             </div>
           {:else}
-            <p class="hint" style="margin:0">该策略组没有成员。</p>
+            <p class="hint" style="margin:8px 4px">
+              {nodeQuery.trim() ? '未找到匹配的节点。' : '该策略组没有成员。'}
+            </p>
           {/each}
         </div>
       {:else}
-        <p class="hint" style="margin:0">
+        <p class="hint" style="margin:8px 4px">
           {kernelRunning
             ? store.ruleMode === 'direct'
               ? '直连模式不经过策略组。'
@@ -874,12 +1247,6 @@
         </p>
       {/if}
     </div>
-
-    <footer class="foot">
-      <span class="muted small num">
-        近 60 秒 {formatBytes(store.totalUp + store.totalDown)} · 连接 {store.connections.length}
-      </span>
-    </footer>
 
     {#if note || store.toast}
       <div
@@ -890,6 +1257,49 @@
       >
         <span class="ellipsis">{note ?? store.toast?.text}</span>
       </div>
+    {/if}
+
+    {#if editingSize}
+      <button
+        type="button"
+        class="resize-zone resize-right"
+        class:active={resizingKind === 'right'}
+        title="拖动调整弹窗宽度"
+        aria-label="拖动调整弹窗宽度"
+        onpointerdown={(e) => startPanelResize(e, 'right')}
+        onpointermove={movePanelResize}
+        onpointerup={endPanelResize}
+        onpointercancel={cancelPanelResize}
+      ></button>
+      <button
+        type="button"
+        class="resize-zone resize-bottom"
+        class:active={resizingKind === 'bottom'}
+        title="拖动调整弹窗高度"
+        aria-label="拖动调整弹窗高度"
+        onpointerdown={(e) => startPanelResize(e, 'bottom')}
+        onpointermove={movePanelResize}
+        onpointerup={endPanelResize}
+        onpointercancel={cancelPanelResize}
+      ></button>
+      <button
+        type="button"
+        class="resize-zone resize-corner"
+        class:active={resizingKind === 'corner'}
+        title="拖动调整弹窗宽高"
+        aria-label="拖动调整弹窗宽高"
+        onpointerdown={(e) => startPanelResize(e, 'corner')}
+        onpointermove={movePanelResize}
+        onpointerup={endPanelResize}
+        onpointercancel={cancelPanelResize}
+      >
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <path d="M13 5.5A7.5 7.5 0 0 1 5.5 13" />
+        </svg>
+      </button>
+      {#if resizingKind}
+        <span class="resize-live-badge num" aria-hidden="true">{panelW} × {panelH}</span>
+      {/if}
     {/if}
   </div>
 {/if}
@@ -905,14 +1315,14 @@
     background: transparent;
   }
 
-  /* ---- the 60 px translucent liquid crystal orb ------------------------ */
+  /* ---- the 68 px translucent liquid crystal orb ------------------------ */
   .ball {
     --orb-light: #34d399;
     --orb-deep: #059669;
     --orb-ink: #f8fafc;
     --level: 46%;
-    width: 60px;
-    height: 60px;
+    width: 68px;
+    height: 68px;
     padding: 0;
     margin: 0;
     border: 1px solid rgba(255, 255, 255, 0.42);
@@ -921,7 +1331,7 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 1.5px;
+    gap: 2px;
     position: relative;
     overflow: hidden;
     cursor: grab;
@@ -976,10 +1386,10 @@
   .ball::after {
     content: '';
     position: absolute;
-    left: 10px;
+    left: 12px;
     top: 5px;
-    width: 28px;
-    height: 14px;
+    width: 32px;
+    height: 15px;
     border-radius: 50%;
     background: linear-gradient(180deg, rgba(255, 255, 255, 0.72), rgba(255, 255, 255, 0.08));
     transform: rotate(-18deg);
@@ -990,8 +1400,8 @@
   /* Tiny secondary crystal glint dot */
   .orb-glint {
     position: absolute;
-    right: 14px;
-    top: 13px;
+    right: 15px;
+    top: 14px;
     width: 4px;
     height: 4px;
     border-radius: 50%;
@@ -1130,15 +1540,15 @@
   .ball-top {
     position: relative;
     z-index: 4;
-    height: 17px;
+    height: 15px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
   }
 
   .ball-delay {
-    font-size: 12.5px;
-    font-weight: 700;
+    font-size: 12px;
+    font-weight: 750;
     line-height: 1;
     letter-spacing: -0.01em;
     white-space: nowrap;
@@ -1166,26 +1576,39 @@
   .ball-dot.bad { --ring: var(--bad); }
   .ball-dot.idle { --ring: #8b90a2; }
 
-  .ball-rate {
+  .ball-rates {
     position: relative;
     z-index: 4;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1.5px;
+  }
+
+  .ball-rate {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 2px;
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 650;
-    line-height: 1;
+    line-height: 1.08;
     opacity: 0.94;
     white-space: nowrap;
     text-shadow: 0 1px 4px rgba(0, 0, 0, 0.38);
+  }
+
+  .ball-rate.up {
+    font-size: 9px;
+    font-weight: 600;
+    opacity: 0.86;
   }
 
   .ball-rate :global(.icon) {
     opacity: 0.78;
     flex: none;
   }
-  /* ---- expanded panel (318 × 436 window) ------------------------------- */
+  /* ---- expanded panel (400 × 560 node-first cockpit) ------------------- */
   .panel {
     position: relative;
     width: calc(100vw - 8px);
@@ -1193,11 +1616,11 @@
     margin: 4px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 12px 13px 10px;
+    gap: 9px;
+    padding: 13px 14px 12px;
     background:
       radial-gradient(120% 70% at 50% -10%, color-mix(in srgb, var(--primary) 12%, transparent), transparent 62%),
-      color-mix(in srgb, var(--card) 93%, transparent);
+      color-mix(in srgb, var(--card) 94%, transparent);
     backdrop-filter: blur(18px) saturate(1.2);
     color: var(--text);
     border: 1px solid color-mix(in srgb, var(--primary-ring) 38%, var(--line-strong));
@@ -1226,14 +1649,13 @@
   .head {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
     cursor: grab;
     touch-action: none;
-    padding-bottom: 2px;
   }
 
   .head .title {
-    font-size: calc(13px * var(--ui-scale));
+    font-size: calc(13.5px * var(--ui-scale));
     color: var(--text-strong);
     white-space: nowrap;
   }
@@ -1243,113 +1665,400 @@
     font-size: calc(10px * var(--ui-scale));
   }
 
+  .head-power {
+    height: 26px;
+    padding: 0 10px;
+    border: none;
+    border-radius: 999px;
+    background: var(--primary);
+    color: var(--on-primary);
+    font-size: calc(11px * var(--ui-scale));
+    font-weight: 650;
+    gap: 4px;
+    white-space: nowrap;
+  }
+
+  .head-power:hover:not(:disabled) {
+    filter: brightness(0.95);
+    background: var(--primary);
+  }
+
+  .head-power.running {
+    background: var(--bad-soft);
+    color: var(--bad);
+  }
+
+  .head-power.running:hover:not(:disabled) {
+    background: var(--bad-soft);
+    filter: brightness(0.95);
+  }
+
   .head-act {
+    width: 26px;
+    height: 26px;
     background: color-mix(in srgb, var(--card-2) 85%, transparent);
   }
 
-  .stats {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 6px;
+  .head-act.edit-on,
+  .head-act.edit-on:hover:not(:disabled) {
+    background: var(--primary);
+    color: var(--on-primary);
   }
 
-  .stat {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: 7px 9px;
-    border-radius: 13px;
-    border: 1px solid var(--line);
-    background: color-mix(in srgb, var(--card-2) 86%, transparent);
-    min-width: 0;
-    transition: border-color 0.16s ease, transform 0.16s var(--ease-spring);
+  .panel.editing-size {
+    border-style: dashed;
+    border-color: var(--primary-ring);
   }
 
-  .stat:hover {
-    border-color: var(--line-strong);
-    transform: translateY(-1px);
+  .panel.resizing {
+    transition: none;
   }
 
-  .stat-label {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    font-size: calc(10px * var(--ui-scale));
+  .panel.compact-panel {
+    padding: 10px 10px 10px;
+    gap: 7px;
   }
 
-  .stat strong {
-    font-size: calc(12px * var(--ui-scale));
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  .panel.compact-panel .head {
+    gap: 4px;
   }
 
-  .stat strong.down {
-    color: var(--down, var(--primary));
-  }
-
-  .stat strong.up {
-    color: var(--up, var(--text-strong));
-  }
-
-  .current-node {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 8px 6px 10px;
-    border-radius: 12px;
-    background: color-mix(in srgb, var(--card-2) 72%, transparent);
-    border: 1px solid var(--line);
-    min-width: 0;
-  }
-
-  .node-k {
-    flex: none;
+  .panel.compact-panel .telemetry-strip {
     font-size: calc(10.5px * var(--ui-scale));
-  }
-
-  .node-v {
-    flex: 1;
-    min-width: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: flex-end;
     gap: 5px;
-    font-size: calc(12px * var(--ui-scale));
-    font-weight: 600;
-    color: var(--text-strong);
   }
 
-  .panel .seg > button {
-    padding: 5.5px 8px;
-    font-size: calc(11px * var(--ui-scale));
-  }
-
-  .action-pair {
+  .panel.wide-modes .mode-controls {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 6px;
   }
 
-  .act-pill {
-    height: 31px;
+  .panel.two-col-nodes .nodes {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-content: start;
+    gap: 4px 6px;
+  }
+
+  .panel.two-col-nodes .node-row {
+    min-width: 0;
+  }
+
+  /* Inline custom size editor */
+  .size-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 8px 10px;
+    border-radius: 13px;
+    background: color-mix(in srgb, var(--primary) 8%, var(--card-2));
+    border: 1px dashed color-mix(in srgb, var(--primary-ring) 65%, transparent);
+  }
+
+  .size-preset-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .size-presets {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .size-pill {
+    flex: none;
+    height: 22px;
+    padding: 0 8px;
     border: 1px solid var(--line);
     border-radius: 999px;
-    background: color-mix(in srgb, var(--card-2) 86%, transparent);
-    color: var(--text);
-    font-size: calc(11.5px * var(--ui-scale));
+    background: var(--card);
+    color: var(--muted);
+    font-size: calc(10.5px * var(--ui-scale));
+    font-weight: 600;
+    transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .size-pill:hover:not(:disabled) {
+    color: var(--text-strong);
+    border-color: var(--primary-ring);
+  }
+
+  .size-pill.active,
+  .size-pill.active:hover:not(:disabled) {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: var(--on-primary);
+  }
+
+  .size-dim {
+    flex: none;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--card);
+    color: var(--text-strong);
+    font-size: calc(10.5px * var(--ui-scale));
+    font-weight: 650;
+    white-space: nowrap;
+  }
+
+  .size-reset {
+    width: 22px;
+    height: 22px;
+    background: var(--card);
+    color: var(--muted);
+  }
+
+  .size-sliders {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 12px;
+  }
+
+  .size-slider {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-size: calc(10.5px * var(--ui-scale));
+  }
+
+  .size-lbl {
+    flex: none;
+    color: var(--muted);
     font-weight: 600;
   }
 
-  .act-pill:hover:not(:disabled) {
-    background: var(--card-hover);
-    border-color: var(--line-strong);
+  .size-slider input[type='range'] {
+    flex: 1;
+    min-width: 0;
+    height: 4px;
+    padding: 0;
+    accent-color: var(--primary);
+    cursor: pointer;
   }
 
-  .act-pill.running {
-    color: var(--bad);
-    background: var(--bad-soft);
-    border-color: transparent;
+  .size-val {
+    flex: none;
+    width: 26px;
+    text-align: right;
+    color: var(--text-strong);
+    font-weight: 650;
+  }
+
+  .size-hint {
+    margin: 0;
+    font-size: calc(10px * var(--ui-scale));
+    color: var(--muted);
+    text-align: center;
+  }
+
+  /* Direct drag resize grips */
+  .resize-zone {
+    position: absolute;
+    z-index: 6;
+    padding: 0;
+    border: none;
+    background: transparent;
+    box-shadow: none;
+    touch-action: none;
+  }
+
+  .resize-zone:hover:not(:disabled),
+  .resize-zone:active:not(:disabled) {
+    background: transparent;
+    transform: none;
+  }
+
+  .resize-right {
+    right: 0;
+    top: 44px;
+    bottom: 28px;
+    width: 8px;
+    cursor: ew-resize;
+  }
+
+  .resize-right::after {
+    content: '';
+    position: absolute;
+    right: 2px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 3px;
+    height: 44px;
+    border-radius: 999px;
+    background: var(--primary);
+    opacity: 0;
+    transition: opacity 0.14s ease;
+  }
+
+  .resize-right:hover::after,
+  .resize-right.active::after {
+    opacity: 0.72;
+  }
+
+  .resize-bottom {
+    left: 24px;
+    right: 28px;
+    bottom: 0;
+    height: 8px;
+    cursor: ns-resize;
+  }
+
+  .resize-bottom::after {
+    content: '';
+    position: absolute;
+    bottom: 2px;
+    left: 50%;
+    transform: translateX(-50%);
+    height: 3px;
+    width: 48px;
+    border-radius: 999px;
+    background: var(--primary);
+    opacity: 0;
+    transition: opacity 0.14s ease;
+  }
+
+  .resize-bottom:hover::after,
+  .resize-bottom.active::after {
+    opacity: 0.72;
+  }
+
+  .resize-corner {
+    right: 2px;
+    bottom: 2px;
+    width: 26px;
+    height: 26px;
+    border-radius: 0 0 18px 0;
+    display: inline-flex;
+    align-items: flex-end;
+    justify-content: flex-end;
+    padding: 0 5px 5px 0;
+    color: color-mix(in srgb, var(--primary) 82%, var(--muted));
+    cursor: nwse-resize;
+    transition: color 0.14s ease, transform 0.14s ease;
+  }
+
+  .resize-corner:hover,
+  .resize-corner.active,
+  .resize-corner:active:not(:disabled) {
+    color: var(--primary);
+    transform: scale(1.1);
+  }
+
+  .resize-live-badge {
+    position: absolute;
+    right: 28px;
+    bottom: 18px;
+    z-index: 7;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--primary) 92%, transparent);
+    color: var(--on-primary);
+    font-size: calc(10.5px * var(--ui-scale));
+    font-weight: 700;
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.24);
+    pointer-events: none;
+  }
+
+  :global(html[data-motion='reduced']) .size-pill,
+  :global(html[data-motion='reduced']) .resize-right::after,
+  :global(html[data-motion='reduced']) .resize-bottom::after,
+  :global(html[data-motion='reduced']) .resize-corner {
+    transition: none;
+  }
+
+  /* Unified current-node & compact telemetry card */
+  .hero-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px 9px;
+    border-radius: 14px;
+    border: 1px solid var(--line);
+    background: color-mix(in srgb, var(--card-2) 76%, transparent);
+  }
+
+  .current-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .current-flag {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .current-name {
+    flex: 1;
+    min-width: 0;
+    font-size: calc(14px * var(--ui-scale));
+    font-weight: 700;
+    color: var(--text-strong);
+    line-height: 1.25;
+  }
+
+  .latency-pill {
+    flex: none;
+    height: 24px;
+    padding: 0 9px;
+    gap: 4px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--card);
+    font-size: calc(11.5px * var(--ui-scale));
+    font-weight: 700;
+    white-space: nowrap;
+  }
+
+  .latency-pill:hover:not(:disabled) {
+    border-color: var(--primary-ring);
+    background: var(--primary-soft);
+  }
+
+  .telemetry-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 7px;
+    border-top: 1px solid var(--line);
+    font-size: calc(11px * var(--ui-scale));
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .tel {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .tel.down {
+    color: var(--down, var(--primary));
+  }
+
+  .tel.up {
+    color: var(--up, var(--text-strong));
+  }
+
+  .mode-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .panel .seg > button {
+    padding: 5.5px 8px;
+    font-size: calc(11.5px * var(--ui-scale));
   }
 
   .picker {
@@ -1357,14 +2066,103 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 7px;
   }
 
   .picker-head {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     min-width: 0;
+  }
+
+  .picker-act {
+    width: 26px;
+    height: 26px;
+    background: var(--card-2);
+    color: var(--muted);
+  }
+
+  .picker-sort {
+    flex: none;
+    height: 26px;
+    padding: 0 8px;
+    gap: 3px;
+    border: none;
+    border-radius: 999px;
+    background: var(--card-2);
+    color: var(--muted);
+    font-size: calc(10.5px * var(--ui-scale));
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .picker-sort:hover:not(:disabled) {
+    background: var(--card-hover);
+    color: var(--text);
+  }
+
+  .picker-sort.active,
+  .picker-sort.active:hover:not(:disabled) {
+    background: var(--primary-soft);
+    color: var(--primary);
+  }
+
+  .node-search {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    height: 32px;
+    padding: 0 8px 0 10px;
+    border-radius: 11px;
+    border: 1px solid var(--line);
+    background: color-mix(in srgb, var(--card-2) 82%, transparent);
+    color: var(--muted);
+    transition: border-color 0.16s ease, box-shadow 0.16s ease;
+  }
+
+  .node-search:focus-within {
+    border-color: var(--primary-ring);
+    box-shadow: 0 0 0 2px var(--primary-soft);
+  }
+
+  .node-search input {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--text-strong);
+    font-size: calc(12px * var(--ui-scale));
+    outline: none;
+    box-shadow: none;
+  }
+
+  .node-search input:focus {
+    border: none;
+    box-shadow: none;
+  }
+
+  .search-clear {
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: none;
+    border-radius: 999px;
+    background: var(--card-hover);
+    color: var(--muted);
+    flex: none;
+  }
+
+  .count-badge {
+    flex: none;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--card);
+    color: var(--muted);
+    font-size: calc(10px * var(--ui-scale));
+    font-weight: 650;
   }
 
   .chips-wrap {
@@ -1446,19 +2244,24 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
-    gap: 2px;
-    padding-right: 2px;
+    gap: 3px;
+    padding-right: 3px;
   }
 
   .node-row {
     position: relative;
     display: flex;
     align-items: center;
-    gap: 4px;
-    padding: 2px 6px 2px 4px;
-    border-radius: 10px;
+    gap: 6px;
+    padding: 3px 6px 3px 5px;
+    border-radius: 11px;
+    min-height: 34px;
     flex: none;
     transition: background 0.14s var(--ease-spring);
+  }
+
+  .node-row.dim {
+    opacity: 0.62;
   }
 
   .node-row:hover {
@@ -1473,8 +2276,8 @@
     content: '';
     position: absolute;
     left: 0;
-    top: 7px;
-    bottom: 7px;
+    top: 8px;
+    bottom: 8px;
     width: 3px;
     border-radius: 999px;
     background: var(--primary);
@@ -1484,13 +2287,13 @@
     flex: 1;
     min-width: 0;
     justify-content: flex-start;
-    gap: 6px;
+    gap: 8px;
     padding: 5px 6px 5px 8px;
     border: none;
     border-radius: 8px;
     background: transparent;
     color: var(--text);
-    font-size: calc(11.5px * var(--ui-scale));
+    font-size: calc(12.5px * var(--ui-scale));
     font-weight: 500;
     white-space: nowrap;
     overflow: hidden;
@@ -1501,6 +2304,15 @@
     color: var(--text-strong);
   }
 
+  .node-pick:active:not(:disabled) {
+    transform: none;
+    background: transparent;
+  }
+
+  .node-row:not(.current):has(.node-pick:active:not(:disabled)) {
+    background: var(--card-hover);
+  }
+
   .node-pick.current {
     color: var(--primary);
     font-weight: 650;
@@ -1508,13 +2320,13 @@
 
   .delay-pill {
     flex: none;
-    height: 21px;
-    min-width: 26px;
-    padding: 0 6px;
+    height: 22px;
+    min-width: 32px;
+    padding: 0 7px;
     border: none;
     border-radius: 999px;
     background: transparent;
-    font-size: calc(10.5px * var(--ui-scale));
+    font-size: calc(11px * var(--ui-scale));
     font-weight: 650;
     white-space: nowrap;
   }
@@ -1529,22 +2341,15 @@
 
   .kind-lbl {
     flex: none;
-    padding-right: 4px;
-    font-size: calc(10px * var(--ui-scale));
-  }
-
-  .foot {
-    display: flex;
-    align-items: center;
-    padding-top: 2px;
-    min-height: 16px;
+    padding-right: 6px;
+    font-size: calc(10.5px * var(--ui-scale));
   }
 
   .float-note {
     position: absolute;
-    left: 12px;
-    right: 12px;
-    bottom: 30px;
+    left: 14px;
+    right: 14px;
+    bottom: 14px;
     display: flex;
     align-items: center;
     justify-content: center;

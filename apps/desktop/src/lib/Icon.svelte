@@ -118,6 +118,8 @@
     <rect x="13.5" y="5" width="3.5" height="14" rx="1" />
   {:else if name === 'play'}
     <path d="M7 4.5v15l12-7.5-12-7.5Z" />
+  {:else if name === 'stop'}
+    <rect x="6.5" y="6.5" width="11" height="11" rx="2.8" fill="currentColor" stroke="none" />
   {:else if name === 'pin'}
     <path d="M9 4h6l-1 6 3.5 3v1.5h-11V13L10 10 9 4Z" />
     <path d="M12 14.5V21" />
@@ -151,6 +153,11 @@
   {:else if name === 'sort'}
     <path d="M7 4v16M7 20l-3-3M7 20l3-3" />
     <path d="M17 20V4M17 4l-3 3M17 4l3 3" />
+  {:else if name === 'swap'}
+    <path d="M4 8h15" />
+    <path d="m15 4 4 4-4 4" />
+    <path d="M20 16H5" />
+    <path d="m9 12-4 4 4 4" />
   {:else if name === 'route'}
     <circle cx="6" cy="18" r="2.2" />
     <circle cx="18" cy="6" r="2.2" />

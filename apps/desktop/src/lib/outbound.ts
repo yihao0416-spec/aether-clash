@@ -212,26 +212,38 @@ function pickRuleEntry(proxies: ProxyMap): string | null {
   }
   const roots = new Set(groups.filter((name) => !referenced.has(name)));
 
-  // The `MATCH` target is normally the outermost group, normally a manual
-  // `select` one and normally the one that lists everything. Score every
-  // candidate on that; ties go to the group with the most members, then to the
-  // first name — the backend hands the map over as a `BTreeMap`, so `⚡ 自动选择`
-  // sorts before `🚀 节点选择` and "first in the map" is never the answer.
+  // The `MATCH` target is normally a primary `select` group that directly lists
+  // real proxy nodes (e.g. `示例节点™-智能优选` or `Proxy`), whereas narrow service
+  // selectors (e.g. `✨ Gemini`, `🤖 AI 服务`, `✈️ Telegram`) usually reference only
+  // sub-groups. Prefer Selector + resolves + hasDirectNodes, breaking ties by
+  // member count, unreferenced root status, and name (the backend hands the map
+  // over as a `BTreeMap`, so `⚡ 自动选择` sorts before `🚀 节点选择`).
   let best: string | null = null;
   let bestScore = -1;
   let bestMembers = -1;
+  let bestRoot = -1;
   for (const name of groups.slice().sort()) {
+    const entry = proxies[name];
+    const allMembers = entry?.all ?? [];
+    const members = allMembers.length;
+    const directRealNodes = allMembers.filter(
+      (m) => !isGroupEntry(proxies[m]) && !isBuiltin(proxies[m], m),
+    ).length;
     const target = follow(proxies, 'rule', name);
-    const members = proxies[name]?.all?.length ?? 0;
+    const isRoot = roots.has(name) ? 1 : 0;
     const score =
-      (roots.has(name) ? 8 : 0) + // outermost group
-      (proxies[name]?.type === 'Selector' ? 4 : 0) + // rules target select groups
-      (target.isNode ? 2 : 0) + // ends in a real node
-      (target.node !== null ? 1 : 0); // resolves at all
-    if (score > bestScore || (score === bestScore && members > bestMembers)) {
+      (entry?.type === 'Selector' ? 100 : 0) +
+      (target.isNode ? 20 : target.node !== null ? 10 : 0) +
+      (directRealNodes > 0 ? 15 : 0);
+    if (
+      score > bestScore ||
+      (score === bestScore && members > bestMembers) ||
+      (score === bestScore && members === bestMembers && isRoot > bestRoot)
+    ) {
       best = name;
       bestScore = score;
       bestMembers = members;
+      bestRoot = isRoot;
     }
   }
   return best;

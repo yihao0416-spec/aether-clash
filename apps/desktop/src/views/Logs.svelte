@@ -224,10 +224,15 @@
   </header>
 
   <section class="panel view-card">
+    {#key view}
+    <div class="view-pane">
     {#if view !== 'logs'}
       <div class="toolbar row wrap">
         <div class="stats">
-          <span class="badge num"><Icon name="plug" size={11} />{view === 'system' ? systemConnections.length : store.connections.length} 条</span>
+          <span class="badge num">
+            {#if kernelUp && view === 'kernel'}<span class="dot ok pulse"></span>{/if}
+            <Icon name="plug" size={11} />{view === 'system' ? systemConnections.length : store.connections.length} 条
+          </span>
           {#if view === 'kernel'}
             <span class="badge soft-accent num"><Icon name="upload" size={11} />{formatBytes(totalUp)}</span>
             <span class="badge soft-ok num"><Icon name="download" size={11} />{formatBytes(totalDown)}</span>
@@ -381,6 +386,8 @@
         </div>
       {/if}
     {/if}
+    </div>
+    {/key}
   </section>
 </div>
 
@@ -394,8 +401,21 @@
     padding: 14px 16px 16px;
   }
 
+  .view-pane {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    flex: 1 1 auto;
+    min-height: 0;
+    animation: card-enter 0.2s var(--ease-spring) backwards;
+  }
+
   .toolbar {
     gap: 8px;
+  }
+
+  .toolbar > :global(button.sm) {
+    height: 32px;
   }
 
   .stats {
@@ -408,11 +428,11 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    min-height: 32px;
+    height: 32px;
     background: var(--card-2);
     border: 1px solid var(--line);
     border-radius: 999px;
-    padding: 0 8px 0 11px;
+    padding: 0 8px 0 12px;
     min-width: 220px;
     color: var(--muted);
     transition: border-color 0.14s ease, box-shadow 0.14s ease;
@@ -421,7 +441,8 @@
   .search input {
     border: none;
     background: transparent;
-    padding: 5px 0;
+    padding: 0;
+    height: 100%;
     flex: 1;
     box-shadow: none;
     min-width: 0;
@@ -452,10 +473,15 @@
   .table-wrap {
     max-height: calc(100vh - 210px);
     min-height: 340px;
-    border: var(--border-width) solid var(--border-color);
-    border-radius: var(--radius-sm);
+    border: none;
+    border-radius: var(--radius-inner);
     overflow-y: scroll;
     scrollbar-gutter: stable;
+  }
+
+  .table-wrap :global(th),
+  .table-wrap :global(td) {
+    padding: 9px 12px;
   }
 
   .exit-chain {

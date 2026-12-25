@@ -6,6 +6,7 @@
   // Closes on backdrop click, on Esc and on the caller's ✕; focus moves into
   // the sheet when it opens and returns to the trigger when it closes.
   import { onMount, type Snippet } from 'svelte';
+  import { store } from './store.svelte';
   import Icon from './Icon.svelte';
 
   interface Props {
@@ -23,6 +24,7 @@
   let previousFocus: HTMLElement | null = null;
 
   function onKeydown(e: KeyboardEvent): void {
+    if (store.confirmDialog) return;
     if (e.key !== 'Escape') return;
     e.preventDefault();
     e.stopPropagation();
@@ -106,6 +108,9 @@
   .drawer-backdrop:hover:not(:disabled),
   .drawer-backdrop:active:not(:disabled) {
     background: rgba(8, 10, 18, 0.44);
+    border-color: transparent;
+    transform: none;
+    filter: none;
   }
 
   :global(html[data-theme='light']) .drawer-backdrop {
@@ -115,6 +120,9 @@
   :global(html[data-theme='light']) .drawer-backdrop:hover:not(:disabled),
   :global(html[data-theme='light']) .drawer-backdrop:active:not(:disabled) {
     background: rgba(20, 26, 48, 0.26);
+    border-color: transparent;
+    transform: none;
+    filter: none;
   }
 
   .drawer {
@@ -125,7 +133,8 @@
     width: min(460px, 100vw);
     display: flex;
     flex-direction: column;
-    background: var(--card);
+    background: color-mix(in srgb, var(--card) 96%, transparent);
+    backdrop-filter: blur(18px) saturate(1.2);
     color: var(--text);
     border-left: 1px solid var(--line-strong);
     border-radius: var(--radius-card) 0 0 var(--radius-card);

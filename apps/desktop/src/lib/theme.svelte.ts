@@ -50,39 +50,55 @@ class ThemeController {
 
   private media: MediaQueryList | null = null;
   private onMediaChange: ((e: MediaQueryListEvent) => void) | null = null;
+  private storageHandler: ((e: StorageEvent) => void) | null = null;
 
-  /** Load persisted settings and start following the OS theme (for `auto`). */
-  init(): void {
+  private loadFromStorage(): void {
     let raw: string | null = null;
     try {
       raw = localStorage.getItem(STORAGE_KEY);
     } catch {
       /* storage unavailable */
     }
-    if (raw) {
-      try {
-        // An unparseable or foreign payload sanitizes to the defaults; an older
-        // payload keeps its known fields and gets defaults for the new ones.
-        const saved = sanitizeTheme(JSON.parse(raw));
-        this.mode = saved.mode;
-        this.seed = saved.seed;
-        this.pureBlack = saved.pureBlack;
-        this.borderStyle = saved.borderStyle;
-        this.cardRadius = saved.cardRadius;
-        this.density = saved.density;
-        this.fontSize = saved.fontSize;
-        this.motion = saved.motion;
-      } catch {
-        /* corrupt payload → keep defaults */
-      }
+    if (!raw) return;
+    try {
+      // An unparseable or foreign payload sanitizes to the defaults; an older
+      // payload keeps its known fields and gets defaults for the new ones.
+      const saved = sanitizeTheme(JSON.parse(raw));
+      this.mode = saved.mode;
+      this.seed = saved.seed;
+      this.pureBlack = saved.pureBlack;
+      this.borderStyle = saved.borderStyle;
+      this.cardRadius = saved.cardRadius;
+      this.density = saved.density;
+      this.fontSize = saved.fontSize;
+      this.motion = saved.motion;
+    } catch {
+      /* corrupt payload → keep defaults */
     }
+  }
 
-    if (typeof window !== 'undefined' && window.matchMedia) {
+  /** Re-read persisted theme settings from localStorage and re-apply to DOM. */
+  syncFromStorage(): void {
+    this.loadFromStorage();
+    this.apply();
+  }
+
+  /** Load persisted settings and start following the OS theme (for `auto`). */
+  init(): void {
+    this.loadFromStorage();
+
+    if (typeof window !== 'undefined' && window.matchMedia && !this.media) {
       this.media = window.matchMedia('(prefers-color-scheme: dark)');
       this.onMediaChange = () => {
         if (this.mode === 'auto') this.apply();
       };
       this.media.addEventListener('change', this.onMediaChange);
+    }
+    if (typeof window !== 'undefined' && !this.storageHandler) {
+      this.storageHandler = (e: StorageEvent) => {
+        if (e.key === STORAGE_KEY) this.syncFromStorage();
+      };
+      window.addEventListener('storage', this.storageHandler);
     }
     this.apply();
   }
@@ -91,8 +107,12 @@ class ThemeController {
     if (this.media && this.onMediaChange) {
       this.media.removeEventListener('change', this.onMediaChange);
     }
+    if (this.storageHandler && typeof window !== 'undefined') {
+      window.removeEventListener('storage', this.storageHandler);
+    }
     this.media = null;
     this.onMediaChange = null;
+    this.storageHandler = null;
   }
 
   setMode(mode: ThemeMode): void {

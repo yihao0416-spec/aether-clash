@@ -31,7 +31,7 @@ pub mod traffic_stats;
 pub mod tun_config;
 pub mod workflow;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aether_core::state::{KernelMachine, KernelState, ModeMachine, ProxyMode};
@@ -55,11 +55,20 @@ const TRAY_ID: &str = "aether-tray";
 const MAIN_WINDOW_LABEL: &str = "main";
 const FLOATING_WINDOW_LABEL: &str = "floating";
 
-/// Logical size of the collapsed floating ball: a 60 px sphere centred in a
-/// 68 px transparent window (4 px on every side lets the soft shadow breathe).
-const FLOATING_COLLAPSED: (f64, f64) = (68.0, 68.0);
-/// Logical size of the expanded floating panel (opens beside the sphere).
-const FLOATING_EXPANDED: (f64, f64) = (318.0, 436.0);
+/// Logical size of the collapsed floating ball: a 68 px sphere centred in a
+/// 76 px transparent window (4 px on every side lets the soft shadow breathe).
+const FLOATING_COLLAPSED: (f64, f64) = (76.0, 76.0);
+/// Logical size of the expanded floating panel (default / min / max bounds).
+const FLOATING_DEFAULT_SIZE: (u32, u32) = (400, 560);
+const FLOATING_MIN_SIZE: (u32, u32) = (320, 420);
+const FLOATING_MAX_SIZE: (u32, u32) = (720, 860);
+
+fn clamp_floating_size(width: u32, height: u32) -> (u32, u32) {
+    (
+        width.clamp(FLOATING_MIN_SIZE.0, FLOATING_MAX_SIZE.0),
+        height.clamp(FLOATING_MIN_SIZE.1, FLOATING_MAX_SIZE.1),
+    )
+}
 /// Emitted to the floating window whenever the backend resizes it between the
 /// ball and the panel (focus loss collapses the panel on its own).
 const FLOATING_EXPANDED_EVENT: &str = "aether://floating-expanded";
@@ -113,11 +122,17 @@ pub struct AppState {
 impl AppState {
     pub fn new() -> Self {
         let data_root = paths::resolve_data_root();
+        let _ = kernel::ensure_geo_databases(&data_root);
         let kernel_exe = paths::find_kernel(&data_root)
             .unwrap_or_else(|| data_root.join("cores").join("mihomo.exe"));
-        let km = KernelManager::new(data_root.clone(), kernel_exe);
-        let workflow = Arc::new(Workflow::new(data_root.clone(), km));
+        if kernel_exe.is_file() {
+            let _ = kernel_update::prune_old_versions(&data_root, &kernel_exe);
+        }
         let loaded_prefs = prefs::load(&data_root);
+        let km = KernelManager::new(data_root.clone(), kernel_exe);
+        km.set_desired_rule_mode(&loaded_prefs.last_rule_mode);
+        km.load_saved_selections(loaded_prefs.selected_proxies.clone());
+        let workflow = Arc::new(Workflow::new(data_root.clone(), km));
         let stats = Arc::new(traffic_stats::TrafficStats::open(&data_root));
         let install_dir = std::env::current_exe()
             .ok()
@@ -227,15 +242,66 @@ impl AppState {
         }
     }
 
+    /// Remember the outbound rule mode (`rule` | `global` | `direct`) across restarts.
+    pub fn remember_rule_mode(&self, mode: &str) {
+        let norm = prefs::normalize_rule_mode(mode);
+        self.workflow.kernel.set_desired_rule_mode(norm);
+        if self.prefs_snapshot().last_rule_mode == norm {
+            return;
+        }
+        if let Err(e) = self.update_prefs(|p| p.last_rule_mode = norm.to_string()) {
+            eprintln!("warning: could not persist last_rule_mode: {e}");
+        }
+    }
+
+    /// Remember a manual node selection for the active profile across restarts.
+    pub fn remember_proxy_selection(&self, group: &str, member: &str) {
+        let Some(pid) = self
+            .workflow
+            .kernel
+            .running_target()
+            .0
+            .or_else(|| commands::active_profile_id(self))
+        else {
+            return;
+        };
+        self.workflow.kernel.record_selection(&pid, group, member);
+        let unchanged = self
+            .prefs_snapshot()
+            .selected_proxies
+            .get(&pid)
+            .and_then(|g| g.get(group))
+            .map(|m| m == member)
+            .unwrap_or(false);
+        if unchanged {
+            return;
+        }
+        if let Err(e) = self.update_prefs(|p| {
+            p.selected_proxies
+                .entry(pid.clone())
+                .or_default()
+                .insert(group.to_string(), member.to_string());
+        }) {
+            eprintln!("warning: could not persist selected_proxies: {e}");
+        }
+    }
+
     /// Register the TUN helper hooks on the kernel manager. The hooks build the
     /// TUN config from a `final.yaml` path and talk to `aether-service`.
     pub fn install_tun_hooks(&self) {
         let data_root = self.workflow.data_root.clone();
+        let wf = Arc::clone(&self.workflow);
         let start: Arc<
             dyn Fn(&std::path::Path) -> Result<(u16, String, Option<u32>), String> + Send + Sync,
         > = Arc::new(move |final_path: &std::path::Path| {
+            let _ = kernel::ensure_geo_databases(&data_root);
+            let rule_mode = wf.kernel.desired_rule_mode();
             let (config, port, secret) =
-                crate::tun_config::prepare_tun_config_from_final(&data_root, final_path)?;
+                crate::tun_config::prepare_tun_config_from_final_with_mode(
+                    &data_root,
+                    final_path,
+                    Some(&rule_mode),
+                )?;
             let ctl = aether_sys::default_tun_controller();
             let status = ctl
                 .start(&config.to_string_lossy(), &data_root.to_string_lossy())
@@ -443,17 +509,53 @@ fn record_main_window_bounds(app: &AppHandle, window: &tauri::Window) {
     }
 }
 
+/// Explicit 64×64 RGBA main window / taskbar icons so Windows never falls back
+/// to a blank icon when restoring or recreating the window.
+fn window_icon_for(kernel_up: bool) -> tauri::image::Image<'static> {
+    const WIN_ICON_ON: &[u8] = include_bytes!("../icons/window-on-64x64.rgba");
+    const WIN_ICON_OFF: &[u8] = include_bytes!("../icons/window-off-64x64.rgba");
+    let raw = if kernel_up { WIN_ICON_ON } else { WIN_ICON_OFF };
+    tauri::image::Image::new_owned(raw.to_vec(), 64, 64)
+}
+
+fn apply_main_window_icon(window: &WebviewWindow, kernel_up: bool) {
+    let _ = window.set_icon(window_icon_for(kernel_up));
+}
+
+/// Reliably restore, unminimize, bring to foreground, and re-apply the taskbar
+/// icon of an existing main window. Must run on the event-loop thread.
+fn reveal_main_window(app: &AppHandle, window: &WebviewWindow) {
+    let state = app.state::<AppState>();
+    let prefs = state.prefs_snapshot();
+    let kernel_up = state.workflow.kernel.active_kernel() != kernel::ActiveKernel::None;
+    let _ = window.unminimize();
+    if let Ok(pos) = window.outer_position() {
+        if pos.x <= -16000 || pos.y <= -16000 {
+            restore_main_window_bounds(window, &prefs);
+        }
+    }
+    let _ = window.show();
+    // Break Windows foreground focus lock when waking from tray / minimized / floating ball.
+    let was_top = window.is_always_on_top().unwrap_or(false);
+    if !was_top {
+        let _ = window.set_always_on_top(true);
+        let _ = window.set_always_on_top(false);
+    }
+    let _ = window.set_focus();
+    apply_main_window_icon(window, kernel_up);
+}
+
 /// Create the main window (or focus the existing one). Must run on the event
 /// loop thread, never directly inside a synchronous event handler.
 fn create_or_focus_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        let _ = window.show();
-        let _ = window.set_focus();
+        reveal_main_window(app, &window);
         return;
     }
     let state = app.state::<AppState>();
     state.main_window_ready.store(false, Ordering::SeqCst);
     let prefs = state.prefs_snapshot();
+    let kernel_up = state.workflow.kernel.active_kernel() != kernel::ActiveKernel::None;
     match WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
         .title("Aether Clash")
         .decorations(false)
@@ -463,7 +565,9 @@ fn create_or_focus_main_window(app: &AppHandle) {
         .build()
     {
         Ok(window) => {
+            apply_main_window_icon(&window, kernel_up);
             restore_main_window_bounds(&window, &prefs);
+            let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
             state.main_window_ready.store(true, Ordering::SeqCst);
@@ -472,28 +576,17 @@ fn create_or_focus_main_window(app: &AppHandle) {
     }
 }
 
-/// Show / re-create the main window from a tray/menu handler. A worker thread
-/// posts the creation to the event loop (never inline inside the handler);
-/// `SHOW_QUEUED` coalesces repeated clicks.
+/// Show / restore / re-create the main window from a tray, menu, or floating
+/// ball click. Always runs on the event-loop thread and collapses an expanded
+/// floating panel so it never covers or steals focus from the main window.
 fn request_show_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        let _ = window.show();
-        let _ = window.set_focus();
-        return;
-    }
-    if SHOW_QUEUED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let poster = app.clone();
-    std::thread::spawn(move || {
-        let actor = poster.clone();
-        let posted = poster.run_on_main_thread(move || {
-            create_or_focus_main_window(&actor);
-            SHOW_QUEUED.store(false, Ordering::SeqCst);
-        });
-        if posted.is_err() {
-            SHOW_QUEUED.store(false, Ordering::SeqCst);
+    let actor = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(floating) = actor.get_webview_window(FLOATING_WINDOW_LABEL) {
+            set_floating_expanded(&floating, false);
         }
+        create_or_focus_main_window(&actor);
+        SHOW_QUEUED.store(false, Ordering::SeqCst);
     });
 }
 
@@ -601,20 +694,13 @@ fn set_floating_enabled(app: &AppHandle, enabled: bool) {
             }
         });
         request_tray_sync(&handle);
+        commands::notify_state_changed(&handle);
     });
 }
 
-/// Resize the floating window between the collapsed sphere and the panel,
-/// pull it back onto the screen when the new size would hang over an edge (the
-/// ball usually sits near the right / bottom edge, and the panel is much
-/// bigger than the sphere), and tell its frontend which shape is showing.
-fn set_floating_expanded(window: &WebviewWindow, expanded: bool) {
-    let (w, h) = if expanded {
-        FLOATING_EXPANDED
-    } else {
-        FLOATING_COLLAPSED
-    };
-    let _ = window.set_size(LogicalSize::new(w, h));
+/// Pull `window` back onto its monitor when a logical size `(w, h)` would
+/// make its right or bottom edge overhang.
+fn clamp_floating_window_to_monitor(window: &WebviewWindow, w: f64, h: f64) {
     if let Ok(pos) = window.outer_position() {
         let monitor = match window.current_monitor() {
             Ok(Some(m)) => Some(m),
@@ -636,6 +722,52 @@ fn set_floating_expanded(window: &WebviewWindow, expanded: bool) {
                 pos.y.clamp(mon_pos.y, max_y.max(mon_pos.y)),
             ));
         }
+    }
+}
+
+/// Apply a clamped logical size to the expanded floating panel, capping it to
+/// the current monitor's logical bounds so a saved size never overflows a
+/// smaller screen. Returns the effective `(width, height)`.
+fn apply_floating_panel_size(window: &WebviewWindow, width: u32, height: u32) -> (u32, u32) {
+    let (mut w, mut h) = clamp_floating_size(width, height);
+    let monitor = match window.current_monitor() {
+        Ok(Some(m)) => Some(m),
+        _ => window.primary_monitor().ok().flatten(),
+    };
+    if let Some(monitor) = monitor {
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let mon_size = monitor.size();
+        let max_w = ((mon_size.width as f64 / scale - 24.0)
+            .floor()
+            .max(FLOATING_MIN_SIZE.0 as f64)) as u32;
+        let max_h = ((mon_size.height as f64 / scale - 48.0)
+            .floor()
+            .max(FLOATING_MIN_SIZE.1 as f64)) as u32;
+        w = w.min(max_w);
+        h = h.min(max_h);
+    }
+    let _ = window.set_size(LogicalSize::new(w as f64, h as f64));
+    clamp_floating_window_to_monitor(window, w as f64, h as f64);
+    (w, h)
+}
+
+/// Resize the floating window between the collapsed sphere and the panel,
+/// pull it back onto the screen when the new size would hang over an edge (the
+/// ball usually sits near the right / bottom edge, and the panel is much
+/// bigger than the sphere), and tell its frontend which shape is showing.
+fn set_floating_expanded(window: &WebviewWindow, expanded: bool) {
+    if expanded {
+        let (w, h) = window
+            .app_handle()
+            .state::<AppState>()
+            .prefs_snapshot()
+            .floating_size
+            .unwrap_or(FLOATING_DEFAULT_SIZE);
+        apply_floating_panel_size(window, w, h);
+    } else {
+        let (w, h) = FLOATING_COLLAPSED;
+        let _ = window.set_size(LogicalSize::new(w, h));
+        clamp_floating_window_to_monitor(window, w, h);
     }
     let _ = window.emit(FLOATING_EXPANDED_EVENT, expanded);
 }
@@ -664,6 +796,7 @@ fn floating_toggle(app: AppHandle, enabled: Option<bool>) -> Result<bool, String
             }
         });
         request_tray_sync(&handle);
+        commands::notify_state_changed(&handle);
     });
     Ok(next)
 }
@@ -683,6 +816,27 @@ fn floating_set_expanded(window: WebviewWindow, expanded: bool) -> Result<(), St
 #[tauri::command]
 fn floating_save_pos(state: tauri::State<'_, AppState>, x: i32, y: i32) -> Result<(), String> {
     state.update_prefs(|p| p.floating_pos = Some((x, y))).map(|_| ())
+}
+
+/// Resize the expanded floating panel (logical pixels) and optionally persist
+/// the size in `app_prefs.json`. Returns the effective clamped `(w, h)`.
+#[tauri::command]
+fn floating_set_size(
+    app: AppHandle,
+    window: WebviewWindow,
+    width: u32,
+    height: u32,
+    persist: bool,
+) -> Result<(u32, u32), String> {
+    if window.label() != FLOATING_WINDOW_LABEL {
+        return Err("not the floating window".to_string());
+    }
+    let (w, h) = apply_floating_panel_size(&window, width, height);
+    if persist {
+        let state = app.state::<AppState>();
+        state.update_prefs(|p| p.floating_size = Some((w, h)))?;
+    }
+    Ok((w, h))
 }
 
 /// Show the main window from the floating ball / tray.
@@ -733,24 +887,33 @@ impl TrayMenuHandles {
 /// Coalesces "refresh the tray menu" requests: a burst of focus / menu events
 /// must not spawn a thread per event.
 static TRAY_SYNC_QUEUED: AtomicBool = AtomicBool::new(false);
+/// Last applied tray icon state (`0` = unset, `1` = stopped, `2` = running).
+static TRAY_ICON_STATE: AtomicU8 = AtomicU8::new(0);
 
-/// Refresh the tray menu's check marks and its tooltip on a worker thread.
+/// Transparent 32×32 RGBA brand tray icons (dormant slate vs active gradient).
+fn tray_icon_for(kernel_up: bool) -> tauri::image::Image<'static> {
+    const TRAY_ICON_ON: &[u8] = include_bytes!("../icons/tray-on-32x32.rgba");
+    const TRAY_ICON_OFF: &[u8] = include_bytes!("../icons/tray-off-32x32.rgba");
+    let raw = if kernel_up { TRAY_ICON_ON } else { TRAY_ICON_OFF };
+    tauri::image::Image::new_owned(raw.to_vec(), 32, 32)
+}
+
+/// Refresh the tray menu's check marks, icon and tooltip on a worker thread.
 ///
 /// Reading the outbound mode asks the running kernel for `GET /configs` (a
 /// blocking HTTP round-trip with a 1.5 s budget), so this must never run on
 /// the event-loop thread — which is exactly where focus and tray-menu events
 /// are delivered.
-fn request_tray_sync(app: &AppHandle) {
+pub(crate) fn request_tray_sync(app: &AppHandle) {
     if TRAY_SYNC_QUEUED.swap(true, Ordering::SeqCst) {
         return;
     }
     let handle = app.clone();
     std::thread::spawn(move || {
         if let Some(state) = handle.try_state::<AppState>() {
+            let kernel_up = state.workflow.kernel.active_kernel() != kernel::ActiveKernel::None;
             if let Some(handles) = handle.try_state::<TrayMenuHandles>() {
                 let mode = state.mode_machine().mode();
-                let kernel_up =
-                    state.workflow.kernel.active_kernel() != kernel::ActiveKernel::None;
                 let rule_mode = if kernel_up {
                     state
                         .workflow
@@ -764,6 +927,16 @@ fn request_tray_sync(app: &AppHandle) {
                 handles.sync(mode, &rule_mode, kernel_up, floating);
             }
             if let Some(tray) = handle.tray_by_id(TRAY_ID) {
+                let desired = if kernel_up { 2 } else { 1 };
+                if TRAY_ICON_STATE.swap(desired, Ordering::SeqCst) != desired {
+                    let _ = tray.set_icon(Some(tray_icon_for(kernel_up)));
+                    let win_handle = handle.clone();
+                    let _ = handle.run_on_main_thread(move || {
+                        if let Some(main_win) = win_handle.get_webview_window(MAIN_WINDOW_LABEL) {
+                            apply_main_window_icon(&main_win, kernel_up);
+                        }
+                    });
+                }
                 let _ = tray.set_tooltip(Some(tray_tooltip(&state)));
             }
         }
@@ -974,10 +1147,12 @@ fn tray_set_rule_mode(app: &AppHandle, mode: &'static str) {
     spawn_tray_action(app, move |handle| {
         let state = handle.state::<AppState>();
         let _op = state.begin_mode_op();
-        if let Err(e) = state.workflow.kernel.patch_mode(mode) {
-            eprintln!("tray outbound mode {mode} failed: {e}");
+        match state.workflow.kernel.patch_mode(mode) {
+            Ok(()) => state.remember_rule_mode(mode),
+            Err(e) => eprintln!("tray outbound mode {mode} failed: {e}"),
         }
         request_tray_sync(handle);
+        commands::notify_state_changed(handle);
     });
 }
 
@@ -989,6 +1164,7 @@ fn tray_switch_mode(app: &AppHandle, target: ProxyMode) {
             eprintln!("tray mode switch to {} failed: {e}", target.as_str());
         }
         request_tray_sync(handle);
+        commands::notify_state_changed(handle);
     });
 }
 
@@ -1038,6 +1214,7 @@ fn tray_kernel_start(app: &AppHandle) {
             state.workflow.ensure_running()
         });
         request_tray_sync(handle);
+        commands::notify_state_changed(handle);
     });
 }
 
@@ -1052,6 +1229,7 @@ fn tray_kernel_restart(app: &AppHandle) {
             }
         });
         request_tray_sync(handle);
+        commands::notify_state_changed(handle);
     });
 }
 
@@ -1062,6 +1240,7 @@ fn tray_kernel_stop(app: &AppHandle) {
             eprintln!("tray kernel stop: {e}");
         }
         request_tray_sync(handle);
+        commands::notify_state_changed(handle);
     });
 }
 
@@ -1073,11 +1252,12 @@ fn tray_refresh_subscription(app: &AppHandle) {
             return;
         };
         apply_outside_webview(&state, "tray refresh", || {
-            state
-                .workflow
-                .refresh_profile(&id, &aether_sys::SysHttpGetter, None)
+            let getter = commands::subscription_getter(&state);
+            state.workflow.refresh_profile(&id, &getter, None)
         });
         request_tray_sync(handle);
+        commands::notify_state_changed(handle);
+        let _ = handle.emit("aether://profiles-updated", ());
     });
 }
 
@@ -1099,6 +1279,7 @@ fn tray_reset_proxy(app: &AppHandle) {
             Err(e) => eprintln!("tray reset proxy failed: {e}"),
         }
         request_tray_sync(handle);
+        commands::notify_state_changed(handle);
     });
 }
 
@@ -1113,9 +1294,9 @@ fn tray_quit(app: &AppHandle) {
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let menu = build_tray_menu(app)?;
 
-    // Real 32×32 RGBA brand icon (prism "A"), embedded at compile time.
-    const TRAY_ICON_RGBA: &[u8] = include_bytes!("../icons/tray-32x32.rgba");
-    let icon = tauri::image::Image::new_owned(TRAY_ICON_RGBA.to_vec(), 32, 32);
+    // Transparent 32×32 RGBA brand icon (starts in stopped/dormant slate state).
+    TRAY_ICON_STATE.store(1, Ordering::SeqCst);
+    let icon = tray_icon_for(false);
 
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
@@ -1219,6 +1400,8 @@ fn spawn_health_monitor(app: AppHandle) {
         };
         if let Some(msg) = modes::check_kernel_health(&state) {
             eprintln!("health monitor: {msg}");
+            request_tray_sync(&app);
+            commands::notify_state_changed(&app);
         }
     });
 }
@@ -1233,8 +1416,8 @@ fn spawn_health_monitor(app: AppHandle) {
 ///    safely: the transition is aborted and the app stays in `Direct`.
 fn spawn_autostart(app: AppHandle) {
     std::thread::spawn(move || {
-        // Give the event loop + window a moment to come up first.
-        std::thread::sleep(std::time::Duration::from_millis(600));
+        // Give the event loop + window a brief moment to come up first.
+        std::thread::sleep(std::time::Duration::from_millis(150));
         let Some(state) = app.try_state::<AppState>() else {
             return;
         };
@@ -1258,6 +1441,7 @@ fn spawn_autostart(app: AppHandle) {
             // remembered mode must survive a transient failure (it is retried on
             // the next launch).
             request_tray_sync(&app);
+            commands::notify_state_changed(&app);
             return;
         }
         if let Some((port, secret)) = state.workflow.kernel.controller_info() {
@@ -1265,6 +1449,7 @@ fn spawn_autostart(app: AppHandle) {
                 .collectors
                 .attach(port, secret, Arc::clone(&state.obs));
         }
+        commands::notify_state_changed(&app);
         if !prefs.restore_last_mode || prefs.last_mode == ProxyMode::Direct {
             request_tray_sync(&app);
             return;
@@ -1283,6 +1468,7 @@ fn spawn_autostart(app: AppHandle) {
         // The tray menu was built before the kernel came up: bring its check
         // marks and enabled items in line with what is running now.
         request_tray_sync(&app);
+        commands::notify_state_changed(&app);
     });
 }
 
@@ -1434,6 +1620,7 @@ pub fn run() {
             floating_toggle,
             floating_set_expanded,
             floating_save_pos,
+            floating_set_size,
             floating_show_main,
             commands::kernel_version_info,
             commands::kernel_check_update,
@@ -1450,6 +1637,12 @@ pub fn run() {
         .setup(|app| {
             let state = app.state::<AppState>();
             state.install_tun_hooks();
+            {
+                let traffic_handle = app.handle().clone();
+                state.collectors.set_traffic_hook(move |pt| {
+                    let _ = traffic_handle.emit("aether://traffic", pt);
+                });
+            }
             // Startup housekeeping: recover leftover proxy snapshot, clean runtime dirs.
             if let Some(msg) = modes::recover_proxy_on_startup(&state) {
                 eprintln!("{msg}");
@@ -1480,6 +1673,7 @@ pub fn run() {
             // it never flashes at the default spot first.
             if let Some(main_window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
                 let prefs = state.prefs_snapshot();
+                apply_main_window_icon(&main_window, false);
                 restore_main_window_bounds(&main_window, &prefs);
                 let _ = main_window.show();
                 let _ = main_window.set_focus();
@@ -1577,4 +1771,17 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod floating_size_tests {
+    use super::*;
+
+    #[test]
+    fn clamp_floating_size_respects_bounds() {
+        assert_eq!(clamp_floating_size(100, 200), FLOATING_MIN_SIZE);
+        assert_eq!(clamp_floating_size(400, 560), (400, 560));
+        assert_eq!(clamp_floating_size(480, 640), (480, 640));
+        assert_eq!(clamp_floating_size(1200, 1400), FLOATING_MAX_SIZE);
+    }
 }

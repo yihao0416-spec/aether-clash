@@ -69,7 +69,7 @@ pub fn fetch_subscription(
         ("Accept".to_string(), "*/*".to_string()),
     ];
     let resp = getter
-        .get(url, &headers, 30_000)
+        .get(url, &headers, 12_000)
         .map_err(CoreError::InvalidInput)?;
     if resp.status != 200 {
         return Err(CoreError::InvalidInput(format!(

@@ -6,6 +6,9 @@
 #[cfg(not(windows))]
 use crate::SysError;
 
+/// Default body cap for subscription-style responses.
+pub const MAX_SUBSCRIPTION_BODY: usize = 32 * 1024 * 1024;
+
 #[cfg(windows)]
 mod imp {
     use std::ffi::OsStr;
@@ -24,9 +27,17 @@ mod imp {
     const WINHTTP_QUERY_STATUS_CODE: DWORD = 19;
     const WINHTTP_QUERY_FLAG_NUMBER: DWORD = 0x2000_0000;
     const WINHTTP_QUERY_RAW_HEADERS_CRLF: DWORD = 22;
+    const WINHTTP_OPTION_RESOLVE_TIMEOUT: DWORD = 2;
     const WINHTTP_OPTION_CONNECT_TIMEOUT: DWORD = 3;
     const WINHTTP_OPTION_RECEIVE_TIMEOUT: DWORD = 6;
     const WINHTTP_OPTION_SEND_TIMEOUT: DWORD = 5;
+
+    #[derive(Clone, Copy)]
+    enum ProxyAccess<'a> {
+        Automatic,
+        Direct,
+        Named(&'a str),
+    }
 
     #[link(name = "winhttp")]
     extern "system" {
@@ -127,11 +138,8 @@ mod imp {
         headers: &[(String, String)],
         timeout_ms: u32,
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
-        http_get_capped(url, headers, timeout_ms, MAX_SUBSCRIPTION_BODY)
+        http_get_capped(url, headers, timeout_ms, super::MAX_SUBSCRIPTION_BODY)
     }
-
-    /// Default body cap for subscription-style responses.
-    pub const MAX_SUBSCRIPTION_BODY: usize = 32 * 1024 * 1024;
 
     /// Same as [`http_get`] but with an explicit body cap. Kernel release
     /// archives are tens of megabytes, so the updater passes a larger one.
@@ -142,6 +150,16 @@ mod imp {
         max_body: usize,
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
         http_get_capped_via(url, headers, timeout_ms, max_body, None)
+    }
+
+    /// Like [`http_get_capped`], bypassing the system proxy (`NO_PROXY`).
+    pub fn http_get_direct_capped(
+        url: &str,
+        headers: &[(String, String)],
+        timeout_ms: u32,
+        max_body: usize,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        http_get_streaming_access(url, headers, timeout_ms, max_body, ProxyAccess::Direct, None)
     }
 
     /// Like [`http_get_capped`], but routed through an explicit HTTP proxy
@@ -167,12 +185,27 @@ mod imp {
         timeout_ms: u32,
         max_body: usize,
         proxy: Option<&str>,
+        on_progress: Option<&mut dyn FnMut(u64, u64) -> bool>,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        let access = match proxy {
+            Some(p) => ProxyAccess::Named(p),
+            None => ProxyAccess::Automatic,
+        };
+        http_get_streaming_access(url, headers, timeout_ms, max_body, access, on_progress)
+    }
+
+    fn http_get_streaming_access(
+        url: &str,
+        headers: &[(String, String)],
+        timeout_ms: u32,
+        max_body: usize,
+        access: ProxyAccess<'_>,
         mut on_progress: Option<&mut dyn FnMut(u64, u64) -> bool>,
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
         let (secure, host, port, path) = split_url(url)?;
         let agent = wide("AetherClash/0.1");
-        let session = match proxy {
-            Some(p) => {
+        let session = match access {
+            ProxyAccess::Named(p) => {
                 let proxy_w = wide(p);
                 unsafe {
                     WinHttpOpen(
@@ -184,7 +217,7 @@ mod imp {
                     )
                 }
             }
-            None => unsafe {
+            ProxyAccess::Automatic => unsafe {
                 WinHttpOpen(
                     agent.as_ptr(),
                     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -193,8 +226,17 @@ mod imp {
                     0,
                 )
             },
+            ProxyAccess::Direct => unsafe {
+                WinHttpOpen(
+                    agent.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_NO_PROXY,
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                )
+            },
         };
-        let session = if session.is_null() && proxy.is_none() {
+        let session = if session.is_null() && matches!(access, ProxyAccess::Automatic) {
             // Fall back to direct connection when automatic proxy is unavailable.
             unsafe {
                 WinHttpOpen(
@@ -215,6 +257,7 @@ mod imp {
         let result = (|| -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
             let t = timeout_ms;
             unsafe {
+                WinHttpSetOption(session, WINHTTP_OPTION_RESOLVE_TIMEOUT, (&t as *const u32) as *mut _, 4);
                 WinHttpSetOption(session, WINHTTP_OPTION_CONNECT_TIMEOUT, (&t as *const u32) as *mut _, 4);
                 WinHttpSetOption(session, WINHTTP_OPTION_SEND_TIMEOUT, (&t as *const u32) as *mut _, 4);
                 WinHttpSetOption(session, WINHTTP_OPTION_RECEIVE_TIMEOUT, (&t as *const u32) as *mut _, 4);
@@ -437,6 +480,17 @@ impl WinHttpGet {
         imp::http_get_capped(url, headers, timeout_ms, max_body)
     }
 
+    /// Like [`Self::get_raw_capped`], bypassing the system proxy (`NO_PROXY`).
+    pub fn get_raw_direct_capped(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout_ms: u32,
+        max_body: usize,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        imp::http_get_direct_capped(url, headers, timeout_ms, max_body)
+    }
+
     /// Like [`Self::get_raw_capped`], but through an explicit HTTP proxy
     /// (`host:port`). `None` behaves exactly like [`Self::get_raw_capped`].
     pub fn get_raw_capped_via(
@@ -477,6 +531,16 @@ impl WinHttpGet {
     }
 
     pub fn get_raw_capped(
+        &self,
+        _url: &str,
+        _headers: &[(String, String)],
+        _timeout_ms: u32,
+        _max_body: usize,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        Err(SysError::Unsupported("HTTP getter (WinHTTP)").to_string())
+    }
+
+    pub fn get_raw_direct_capped(
         &self,
         _url: &str,
         _headers: &[(String, String)],

@@ -44,6 +44,19 @@ pub struct WindowBounds {
     pub maximized: bool,
 }
 
+/// Normalise an outbound rule mode string (`rule` | `global` | `direct`).
+pub fn normalize_rule_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "global" => "global",
+        "direct" => "direct",
+        _ => "rule",
+    }
+}
+
+fn default_rule_mode() -> String {
+    "rule".to_string()
+}
+
 /// Persisted launch behaviour.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -54,18 +67,30 @@ pub struct AppPrefs {
     pub restore_last_mode: bool,
     /// Last proxy mode that was applied successfully. Defaults to `Direct`.
     pub last_mode: ProxyMode,
+    /// Last outbound rule mode (`rule` | `global` | `direct`).
+    #[serde(default = "default_rule_mode")]
+    pub last_rule_mode: String,
+    /// Remembered manual node selections per profile (`profile_id` -> `group` -> `member`).
+    #[serde(default)]
+    pub selected_proxies: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     /// What to do when the main window is closed.
     pub close_action: CloseAction,
     /// Whether the floating ball is enabled.
     pub floating_enabled: bool,
     /// Last known position of the floating ball (x, y).
     pub floating_pos: Option<(i32, i32)>,
+    /// Last known logical size (width, height) of the expanded floating panel.
+    pub floating_size: Option<(u32, u32)>,
     /// Last known position and size of the main window (physical pixels).
     pub main_window_bounds: Option<WindowBounds>,
     /// Whether to check GitHub Releases for app updates automatically.
     pub auto_check_updates: bool,
     /// Version tag skipped by the user (suppresses startup reminder modal).
     pub skipped_update_version: Option<String>,
+    /// Whether to check GitHub Releases for mihomo kernel updates automatically.
+    pub auto_check_kernel_updates: bool,
+    /// Kernel version tag skipped by the user (suppresses startup reminder modal).
+    pub skipped_kernel_update_version: Option<String>,
 }
 
 impl Default for AppPrefs {
@@ -74,12 +99,17 @@ impl Default for AppPrefs {
             auto_start_kernel: true,
             restore_last_mode: true,
             last_mode: ProxyMode::Direct,
+            last_rule_mode: default_rule_mode(),
+            selected_proxies: std::collections::BTreeMap::new(),
             close_action: CloseAction::Ask,
             floating_enabled: false,
             floating_pos: None,
+            floating_size: None,
             main_window_bounds: None,
             auto_check_updates: true,
             skipped_update_version: None,
+            auto_check_kernel_updates: true,
+            skipped_kernel_update_version: None,
         }
     }
 }
@@ -163,28 +193,42 @@ mod tests {
             height: 860,
             maximized: true,
         };
+        let mut sel = std::collections::BTreeMap::new();
+        let mut groups = std::collections::BTreeMap::new();
+        groups.insert("GLOBAL".to_string(), "HK 01".to_string());
+        sel.insert("airport-a".to_string(), groups);
         let prefs = AppPrefs {
             auto_start_kernel: false,
             restore_last_mode: false,
             last_mode: ProxyMode::Tun,
+            last_rule_mode: "global".to_string(),
+            selected_proxies: sel.clone(),
             close_action: CloseAction::Tray,
             floating_enabled: true,
             floating_pos: Some((100, 200)),
+            floating_size: Some((480, 640)),
             main_window_bounds: Some(bounds),
             auto_check_updates: false,
             skipped_update_version: Some("0.2.0".to_string()),
+            auto_check_kernel_updates: false,
+            skipped_kernel_update_version: Some("v1.20.0".to_string()),
         };
         save(root, &prefs).expect("save");
         let back = load(root);
         assert!(!back.auto_start_kernel);
         assert!(!back.restore_last_mode);
         assert_eq!(back.last_mode, ProxyMode::Tun);
+        assert_eq!(back.last_rule_mode, "global");
+        assert_eq!(back.selected_proxies, sel);
         assert_eq!(back.close_action, CloseAction::Tray);
         assert!(back.floating_enabled);
         assert_eq!(back.floating_pos, Some((100, 200)));
+        assert_eq!(back.floating_size, Some((480, 640)));
         assert_eq!(back.main_window_bounds, Some(bounds));
         assert!(!back.auto_check_updates);
         assert_eq!(back.skipped_update_version.as_deref(), Some("0.2.0"));
+        assert!(!back.auto_check_kernel_updates);
+        assert_eq!(back.skipped_kernel_update_version.as_deref(), Some("v1.20.0"));
     }
 
     #[test]
@@ -224,12 +268,17 @@ mod tests {
             auto_start_kernel: true,
             restore_last_mode: true,
             last_mode: ProxyMode::SystemProxy,
+            last_rule_mode: default_rule_mode(),
+            selected_proxies: std::collections::BTreeMap::new(),
             close_action: CloseAction::Ask,
             floating_enabled: false,
             floating_pos: None,
+            floating_size: None,
             main_window_bounds: None,
             auto_check_updates: true,
             skipped_update_version: None,
+            auto_check_kernel_updates: true,
+            skipped_kernel_update_version: None,
         };
         save(dir.path(), &prefs).expect("save");
         let bytes = std::fs::read(prefs_path(dir.path())).expect("read");
@@ -261,5 +310,7 @@ mod tests {
         assert_eq!(prefs.main_window_bounds, None);
         assert!(prefs.auto_check_updates);
         assert_eq!(prefs.skipped_update_version, None);
+        assert!(prefs.auto_check_kernel_updates);
+        assert_eq!(prefs.skipped_kernel_update_version, None);
     }
 }

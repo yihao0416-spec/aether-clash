@@ -594,6 +594,93 @@ impl aether_core::profile::HttpGetter for SysHttpGetter {
     }
 }
 
+type RawHttpReply = Result<(u16, Vec<(String, String)>, Vec<u8>), String>;
+
+fn should_retry_transport(res: &RawHttpReply) -> bool {
+    match res {
+        Err(_) => true,
+        Ok((502 | 503 | 504, _, _)) => true,
+        Ok(_) => false,
+    }
+}
+
+fn fetch_with_fallback_order(
+    mut step1: impl FnMut() -> RawHttpReply,
+    mut step2: impl FnMut() -> RawHttpReply,
+    step3: Option<&mut dyn FnMut() -> RawHttpReply>,
+) -> RawHttpReply {
+    let first = step1();
+    if !should_retry_transport(&first) {
+        return first;
+    }
+    let second = step2();
+    if !should_retry_transport(&second) {
+        return second;
+    }
+    let (mut best_http, first_err) = match (first, second) {
+        (_, Ok(resp)) => (Some(resp), None),
+        (Ok(resp), Err(_)) => (Some(resp), None),
+        (Err(e1), Err(_)) => (None, Some(e1)),
+    };
+    if let Some(s3) = step3 {
+        let third = s3();
+        if !should_retry_transport(&third) {
+            return third;
+        }
+        if let Ok(resp) = third {
+            best_http = Some(resp);
+        }
+    }
+    if let Some(http) = best_http {
+        return Ok(http);
+    }
+    Err(first_err.unwrap_or_else(|| "request failed".to_string()))
+}
+
+/// Smart HTTP getter for subscriptions: tries automatic system proxy first
+/// (capped at 8 s), bypasses a dead system proxy via direct `NO_PROXY` (6 s),
+/// and finally falls back to the running kernel's local proxy (6 s) when set.
+pub struct FallbackHttpGetter {
+    pub local_proxy: Option<String>,
+}
+
+impl aether_core::profile::HttpGetter for FallbackHttpGetter {
+    fn get(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout_ms: u32,
+    ) -> Result<aether_core::profile::HttpGetResponse, String> {
+        let getter = WinHttpGet;
+        let t1 = timeout_ms.min(8_000);
+        let t2 = timeout_ms.min(6_000);
+        let max_body = http_get::MAX_SUBSCRIPTION_BODY;
+        let via_local = |p: &str| {
+            getter.get_raw_capped_via(url, headers, t2, max_body, Some(p))
+        };
+        let (status, resp_headers, body) = match self.local_proxy.as_deref() {
+            Some(p) => {
+                let mut s3 = || via_local(p);
+                fetch_with_fallback_order(
+                    || getter.get_raw_capped(url, headers, t1, max_body),
+                    || getter.get_raw_direct_capped(url, headers, t2, max_body),
+                    Some(&mut s3),
+                )?
+            }
+            None => fetch_with_fallback_order(
+                || getter.get_raw_capped(url, headers, t1, max_body),
+                || getter.get_raw_direct_capped(url, headers, t2, max_body),
+                None,
+            )?,
+        };
+        Ok(aether_core::profile::HttpGetResponse {
+            status,
+            headers: resp_headers,
+            body,
+        })
+    }
+}
+
 /// Returns the system-proxy controller for the compiled platform.
 pub fn default_proxy_controller() -> Box<dyn SystemProxyController> {
     #[cfg(windows)]
@@ -792,5 +879,80 @@ mod tests {
         assert_eq!(bytes[7], b'-');
         let year: u32 = d[0..4].parse().expect("year");
         assert!(year >= 2020 && year < 2200, "implausible year: {year}");
+    }
+
+    #[test]
+    fn fallback_getter_returns_immediately_on_success() {
+        let mut s2_called = false;
+        let mut s3_called = false;
+        let mut s3 = || {
+            s3_called = true;
+            Ok((200, vec![], b"s3".to_vec()))
+        };
+        let res = fetch_with_fallback_order(
+            || Ok((200, vec![], b"s1".to_vec())),
+            || {
+                s2_called = true;
+                Ok((200, vec![], b"s2".to_vec()))
+            },
+            Some(&mut s3),
+        )
+        .expect("ok");
+        assert_eq!(res.2, b"s1");
+        assert!(!s2_called);
+        assert!(!s3_called);
+    }
+
+    #[test]
+    fn fallback_getter_retries_direct_on_502_or_err() {
+        let mut s3_called = false;
+        let mut s3 = || {
+            s3_called = true;
+            Ok((200, vec![], b"s3".to_vec()))
+        };
+        let res = fetch_with_fallback_order(
+            || Ok((502, vec![], b"bad gw".to_vec())),
+            || Ok((200, vec![], b"direct".to_vec())),
+            Some(&mut s3),
+        )
+        .expect("ok");
+        assert_eq!(res.2, b"direct");
+        assert!(!s3_called);
+
+        let res2 = fetch_with_fallback_order(
+            || Err("timeout".to_string()),
+            || Ok((200, vec![], b"direct2".to_vec())),
+            None,
+        )
+        .expect("ok");
+        assert_eq!(res2.2, b"direct2");
+    }
+
+    #[test]
+    fn fallback_getter_falls_back_to_local_proxy_when_direct_fails() {
+        let mut s3 = || Ok((200, vec![], b"tunnel".to_vec()));
+        let res = fetch_with_fallback_order(
+            || Err("sys timeout".to_string()),
+            || Err("direct reset".to_string()),
+            Some(&mut s3),
+        )
+        .expect("ok");
+        assert_eq!(res.2, b"tunnel");
+    }
+
+    #[test]
+    fn fallback_getter_does_not_retry_on_404() {
+        let mut s2_called = false;
+        let res = fetch_with_fallback_order(
+            || Ok((404, vec![], b"missing".to_vec())),
+            || {
+                s2_called = true;
+                Ok((200, vec![], b"s2".to_vec()))
+            },
+            None,
+        )
+        .expect("ok");
+        assert_eq!(res.0, 404);
+        assert!(!s2_called);
     }
 }

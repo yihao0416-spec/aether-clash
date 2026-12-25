@@ -273,7 +273,7 @@
 
   .select-trigger {
     width: 100%;
-    height: 36px;
+    height: 34px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -281,19 +281,23 @@
     padding: 0 10px 0 12px;
     background: var(--card-2);
     border: 1px solid var(--line);
-    border-radius: var(--radius-inner);
+    border-radius: 12px;
     color: var(--text);
     font-size: calc(12.5px * var(--ui-scale));
     font-weight: 500;
     text-align: left;
     cursor: pointer;
-    transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+    transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease, transform 0.12s ease;
+  }
+
+  .select-trigger:active:not(:disabled) {
+    transform: scale(0.985);
   }
 
   .select-wrap.sm .select-trigger {
-    height: 30px;
-    padding: 0 8px 0 10px;
-    border-radius: var(--radius-xs);
+    height: 32px;
+    padding: 0 10px 0 12px;
+    border-radius: 999px;
     font-size: calc(11.5px * var(--ui-scale));
     gap: 6px;
   }
@@ -344,16 +348,17 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
-    padding: 4px;
-    background: var(--card);
+    padding: 5px;
+    background: color-mix(in srgb, var(--card) 95%, transparent);
+    backdrop-filter: blur(16px) saturate(1.2);
     color: var(--text);
     border: 1px solid var(--line-strong);
-    border-radius: var(--radius-inner);
+    border-radius: 14px;
     box-shadow: var(--shadow);
     overflow-y: auto;
     scrollbar-gutter: stable;
     overscroll-behavior: contain;
-    animation: select-in 0.12s cubic-bezier(0.2, 0, 0, 1) both;
+    animation: select-in 0.14s var(--ease-spring) both;
   }
 
   .select-menu.above {
@@ -381,10 +386,15 @@
     transition: background 0.1s ease, color 0.1s ease;
   }
 
+  .select-opt:active:not(:disabled) {
+    transform: scale(0.99);
+  }
+
   .select-opt:hover:not(:disabled),
   .select-opt.active:not(:disabled) {
     background: var(--card-2);
     color: var(--text-strong);
+    transform: translateX(2px);
   }
 
   .select-opt.selected,

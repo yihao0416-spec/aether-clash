@@ -267,6 +267,235 @@ pub struct KernelManager {
     /// `> 0` while an intentional transition is in progress (see `TransitionGuard`).
     transitions: AtomicUsize,
     tun_hooks: Mutex<Option<TunHooks>>,
+    /// Remembered outbound mode (`rule` | `global` | `direct`) injected on every start.
+    desired_rule_mode: RwLock<String>,
+    /// Remembered manual node selections per profile (`profile_id` -> `group` -> `member`).
+    desired_selections: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
+}
+
+/// Canonical GeoIP / GeoSite database filenames used by mihomo.
+const GEO_DB_NAMES: [&str; 5] = [
+    "geoip.metadb",
+    "geosite.dat",
+    "geoip.dat",
+    "Country.mmdb",
+    "ASN.mmdb",
+];
+
+/// Ignore placeholder/truncated files when seeding GeoIP / GeoSite databases.
+const MIN_GEO_DB_BYTES: u64 = 1024;
+
+fn normalized_dir_key(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\");
+    s.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn default_geo_search_dirs(target_dir: &Path) -> Vec<PathBuf> {
+    let target_key = normalized_dir_key(target_dir);
+    let mut dirs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    let mut push = |p: PathBuf| {
+        if !p.is_dir() {
+            return;
+        }
+        let key = normalized_dir_key(&p);
+        if key == target_key || !seen.insert(key) {
+            return;
+        }
+        dirs.push(p);
+    };
+
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+    {
+        push(exe_dir.join("data"));
+        if let Some(parent) = exe_dir.parent() {
+            push(parent.join("data"));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            let base = PathBuf::from(appdata);
+            for rel in [
+                "com.follow\\clash",
+                "FlClash",
+                "flclash",
+                "io.github.clash-verge-rev.clash-verge-rev",
+                "io.github.clash-verge-rev.clash-verge",
+                "clash-verge",
+                "Clash Verge",
+                "mihomo-party",
+                "Mihomo Party",
+                "clash-nyanpasu",
+                "Clash Nyanpasu",
+                "sparkle",
+                "Sparkle",
+                "Clash for Windows",
+            ] {
+                push(base.join(rel));
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            push(PathBuf::from(local).join("AetherClash"));
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            let cfg = PathBuf::from(profile).join(".config");
+            push(cfg.join("mihomo"));
+            push(cfg.join("clash"));
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let cfg = PathBuf::from(home).join(".config");
+            for rel in [
+                "mihomo",
+                "clash",
+                "clash-verge",
+                "io.github.clash-verge-rev.clash-verge-rev",
+                "com.follow/clash",
+                "mihomo-party",
+            ] {
+                push(cfg.join(rel));
+            }
+        }
+    }
+
+    dirs
+}
+
+fn find_geo_source_in_dir(dir: &Path, target_name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.eq_ignore_ascii_case(target_name) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::metadata(&path).ok()?;
+        if meta.is_file() && meta.len() >= MIN_GEO_DB_BYTES {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Seed missing GeoIP / GeoSite databases into `target_dir` from `search_dirs`
+/// (case-insensitive filename match, atomic copy). Returns the number of files
+/// copied into `target_dir`.
+pub fn ensure_geo_databases_from(target_dir: &Path, search_dirs: &[PathBuf]) -> usize {
+    let _ = std::fs::create_dir_all(target_dir);
+    let mut copied = 0usize;
+    for name in GEO_DB_NAMES {
+        let dst = target_dir.join(name);
+        if let Ok(meta) = std::fs::metadata(&dst) {
+            if meta.is_file() && meta.len() >= MIN_GEO_DB_BYTES {
+                continue;
+            }
+        }
+        let Some(src) = search_dirs
+            .iter()
+            .find_map(|d| find_geo_source_in_dir(d, name))
+        else {
+            continue;
+        };
+        let tmp = target_dir.join(format!("{name}.seed.tmp"));
+        if std::fs::copy(&src, &tmp).is_ok() {
+            if std::fs::rename(&tmp, &dst).is_ok() {
+                copied += 1;
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    copied
+}
+
+/// Seed missing GeoIP / GeoSite databases into `target_dir` from known local
+/// portable data roots and installed Clash-compatible VPN clients.
+pub fn ensure_geo_databases(target_dir: &Path) -> usize {
+    let dirs = default_geo_search_dirs(target_dir);
+    ensure_geo_databases_from(target_dir, &dirs)
+}
+
+fn truncate_long_urls(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(idx) = rest.find("http://").or_else(|| rest.find("https://")) {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | ']'))
+            .unwrap_or(after.len());
+        let url = &after[..end];
+        if url.chars().count() > 64 {
+            for ch in url.chars().take(63) {
+                out.push(ch);
+            }
+            out.push('…');
+        } else {
+            out.push_str(url);
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Produce a concise, user-friendly error summary from `mihomo -t` output.
+pub(crate) fn summarize_mihomo_error(raw: &str) -> String {
+    let low = raw.to_ascii_lowercase();
+    let geo_download_failed = low.contains("can't initial geoip")
+        || low.contains("can't download mmdb")
+        || low.contains("can't download geosite")
+        || (low.contains("geoip.metadb")
+            && (low.contains("timeout")
+                || low.contains("eof")
+                || low.contains("connection")
+                || low.contains("no such host")));
+    if geo_download_failed {
+        return "缺少 GeoIP/GeoSite 数据库（geoip.metadb），直连 GitHub 下载超时。请将 geoip.metadb 放入数据目录，或在可直连 GitHub 的网络环境下重试。".to_string();
+    }
+
+    let cleaned_lines: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(truncate_long_urls)
+        .collect();
+    let picked: Vec<String> = cleaned_lines
+        .iter()
+        .rev()
+        .filter(|l| {
+            let ll = l.to_ascii_lowercase();
+            ll.contains("level=error") || ll.contains("level=fatal") || ll.contains("failed")
+        })
+        .take(3)
+        .cloned()
+        .collect();
+    let chosen: Vec<String> = if picked.is_empty() {
+        cleaned_lines.into_iter().rev().take(3).collect()
+    } else {
+        picked
+    };
+    let joined = chosen.into_iter().rev().collect::<Vec<_>>().join(" | ");
+    if joined.chars().count() > 280 {
+        let mut s: String = joined.chars().take(279).collect();
+        s.push('…');
+        s
+    } else {
+        joined
+    }
 }
 
 impl KernelManager {
@@ -285,6 +514,97 @@ impl KernelManager {
             external_pid: Mutex::new(None),
             transitions: AtomicUsize::new(0),
             tun_hooks: Mutex::new(None),
+            desired_rule_mode: RwLock::new("rule".to_string()),
+            desired_selections: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn set_desired_rule_mode(&self, mode: &str) {
+        let norm = crate::prefs::normalize_rule_mode(mode);
+        *self
+            .desired_rule_mode
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = norm.to_string();
+    }
+
+    pub fn desired_rule_mode(&self) -> String {
+        self.desired_rule_mode
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn load_saved_selections(&self, map: BTreeMap<String, BTreeMap<String, String>>) {
+        *self
+            .desired_selections
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = map;
+    }
+
+    pub fn record_selection(&self, profile_id: &str, group: &str, member: &str) {
+        let mut guard = self
+            .desired_selections
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard
+            .entry(profile_id.to_string())
+            .or_default()
+            .insert(group.to_string(), member.to_string());
+    }
+
+    /// Re-apply remembered outbound mode and manual `Selector` node choices
+    /// for `profile_id` after the kernel starts/restarts. Non-fatal so a
+    /// stale node name removed by an airport never blocks startup.
+    pub fn restore_saved_selections(&self, profile_id: &str) {
+        let desired_mode = self.desired_rule_mode();
+        if let Ok(actual_mode) = self.rule_mode() {
+            if actual_mode != desired_mode {
+                let _ = self.patch_mode(&desired_mode);
+            }
+        }
+        let saved = {
+            let guard = self
+                .desired_selections
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.get(profile_id).cloned()
+        };
+        let Some(saved) = saved else {
+            return;
+        };
+        if saved.is_empty() {
+            return;
+        }
+        let Ok(proxies) = self.list_proxies() else {
+            return;
+        };
+        // Restore sub-groups first, then `GLOBAL` last so root routing wins.
+        let mut ordered: Vec<(String, String)> = saved.into_iter().collect();
+        ordered.sort_by_key(|(g, _)| if g == "GLOBAL" { 1 } else { 0 });
+        for (group, member) in ordered {
+            let Some(entry) = proxies.get(&group) else {
+                continue;
+            };
+            let is_selector = entry
+                .get("type")
+                .and_then(|v| v.as_str())
+                .map(|t| t == "Selector")
+                .unwrap_or(false);
+            if !is_selector {
+                continue;
+            }
+            let has_member = entry
+                .get("all")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().any(|x| x.as_str() == Some(member.as_str())))
+                .unwrap_or(false);
+            if !has_member {
+                continue;
+            }
+            let current = entry.get("now").and_then(|v| v.as_str());
+            if current != Some(member.as_str()) {
+                let _ = self.select_proxy(&group, &member);
+            }
         }
     }
 
@@ -425,6 +745,10 @@ impl KernelManager {
     /// Run `mihomo -t -d <data_root> -f <config>` (G1 for main, or the staging
     /// equivalent with `-d <staging_root>`).
     pub fn static_check(&self, data_dir: &Path, config_path: &Path) -> Result<(), String> {
+        let _ = ensure_geo_databases(&self.data_root);
+        if data_dir != self.data_root {
+            let _ = ensure_geo_databases_from(data_dir, &[self.data_root.clone()]);
+        }
         let mut cmd = Command::new(self.kernel_exe());
         cmd.arg("-t")
             .arg("-d")
@@ -441,15 +765,10 @@ impl KernelManager {
         } else {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let stdout = String::from_utf8_lossy(&out.stdout);
+            let combined = format!("{stderr}\n{stdout}");
             Err(format!(
                 "mihomo -t failed: {}",
-                stderr
-                    .lines()
-                    .chain(stdout.lines())
-                    .rev()
-                    .take(6)
-                    .collect::<Vec<_>>()
-                    .join(" | ")
+                summarize_mihomo_error(&combined)
             ))
         }
     }
@@ -466,6 +785,10 @@ impl KernelManager {
         controller_port: u16,
         secret: &str,
     ) -> Result<KernelProcess, String> {
+        let _ = ensure_geo_databases(&self.data_root);
+        if data_dir != self.data_root {
+            let _ = ensure_geo_databases_from(data_dir, &[self.data_root.clone()]);
+        }
         let exe = self.kernel_exe();
         let mut cmd = Command::new(&exe);
         cmd.arg("-d")
@@ -535,7 +858,7 @@ impl KernelManager {
     /// budget by a margin — otherwise a slow-but-successful probe is reported
     /// as a local timeout (the 1.5 s default client would cut it off).
     fn delay_budget(timeout_ms: u32) -> Duration {
-        Duration::from_millis(u64::from(timeout_ms)) + Duration::from_millis(1500)
+        Duration::from_millis(u64::from(timeout_ms)) + Duration::from_millis(1000)
     }
 
     /// G2: wait until `GET /version` succeeds (≤ 6 s).
@@ -804,6 +1127,7 @@ impl KernelManager {
         *self.active_profile.lock().unwrap_or_else(|p| p.into_inner()) = Some(profile_id.to_string());
         *self.running_profile.lock().unwrap_or_else(|p| p.into_inner()) = Some(profile_id.to_string());
         *self.running_version.lock().unwrap_or_else(|p| p.into_inner()) = Some(candidate_version);
+        self.restore_saved_selections(profile_id);
         ApplyOutcome {
             ok: true,
             version: Some(candidate_version.to_string()),
@@ -860,6 +1184,7 @@ impl KernelManager {
             return Err(format!("TUN kernel not ready: {e}"));
         }
         self.mark_external_running(Some(profile_id), Some(state.last_good));
+        self.restore_saved_selections(profile_id);
         Ok(())
     }
 
@@ -1039,6 +1364,7 @@ impl KernelManager {
         *self.running_profile.lock().unwrap_or_else(|p| p.into_inner()) =
             Some(rollback_profile.clone());
         *self.running_version.lock().unwrap_or_else(|p| p.into_inner()) = Some(rollback_version);
+        self.restore_saved_selections(&rollback_profile);
         RollbackResult {
             failed: false,
             note: format!("rolled back to {rollback_profile} {rollback_version}"),
@@ -1095,9 +1421,10 @@ impl KernelManager {
         // `config.yaml` is written there unconditionally.
         std::fs::create_dir_all(&staging_root).map_err(|e| format!("staging root mkdir: {e}"))?;
 
-        // Link (or copy) existing GeoIP/GeoSite databases from `data_root` into
-        // the staging dir so `mihomo -t` / staging never tries to re-download
-        // 10+ MB of GeoDBs from GitHub on every cold start without a proxy.
+        // Seed missing GeoIP/GeoSite databases from local clients / portable dirs,
+        // then link (or copy) them into the staging dir so `mihomo -t` / staging
+        // never tries to re-download 10+ MB of GeoDBs from GitHub on cold start.
+        let _ = ensure_geo_databases(&self.data_root);
         for geo in [
             "geoip.metadb",
             "GeoSite.dat",
@@ -1289,10 +1616,23 @@ impl KernelManager {
         if let Yaml::Mapping(map) = &mut doc {
             map.insert("mixed-port".into(), Yaml::Number(u64::from(mixed).into()));
             map.insert(
+                "mode".into(),
+                Yaml::String(self.desired_rule_mode()),
+            );
+            map.insert(
                 "external-controller".into(),
                 Yaml::String(format!("127.0.0.1:{controller_port}")),
             );
             map.insert("secret".into(), Yaml::String(secret.to_string()));
+            let mut profile = map
+                .get(&Yaml::String("profile".into()))
+                .and_then(|v| v.as_mapping())
+                .cloned()
+                .unwrap_or_default();
+            profile
+                .entry(Yaml::String("store-selected".into()))
+                .or_insert(Yaml::Bool(true));
+            map.insert(Yaml::String("profile".into()), Yaml::Mapping(profile));
         }
         let out = runtime_dir.join("config.yaml");
         let mut file = std::fs::File::create(&out).map_err(|e| format!("create runtime config: {e}"))?;
@@ -1604,5 +1944,44 @@ mod tests {
     #[test]
     fn payload_kind_detects_node_list() {
         assert_eq!(payload_kind(b"ss://abc"), SourceKind::NodeList);
+    }
+
+    #[test]
+    fn ensure_geo_databases_copies_case_insensitively_and_skips_tiny_files() {
+        let base = std::env::temp_dir().join(format!(
+            "aether-geo-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        std::fs::write(src.join("GEOIP.metadb"), vec![1u8; 2048]).unwrap();
+        std::fs::write(src.join("GEOSITE.dat"), vec![2u8; 2048]).unwrap();
+        std::fs::write(src.join("ASN.mmdb"), vec![3u8; 10]).unwrap();
+        let existing = vec![9u8; 2048];
+        std::fs::write(dst.join("Country.mmdb"), &existing).unwrap();
+        std::fs::write(src.join("Country.mmdb"), vec![4u8; 2048]).unwrap();
+
+        let copied = ensure_geo_databases_from(&dst, &[src.clone()]);
+        assert_eq!(copied, 2);
+        assert!(dst.join("geoip.metadb").is_file());
+        assert!(dst.join("geosite.dat").is_file());
+        assert!(!dst.join("ASN.mmdb").exists());
+        assert_eq!(std::fs::read(dst.join("Country.mmdb")).unwrap(), existing);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn summarize_mihomo_error_detects_geoip_download_timeout() {
+        let raw = r#"time="2026-12-25T14:28:38+08:00" level=error msg="can't initial GeoIP: can't download MMDB: Get \"https://release-assets.githubusercontent.com/github-production-release-asset/610816783/7608dbdc?sp=r&sig=secret\": net/http: TLS handshake timeout""#;
+        let msg = summarize_mihomo_error(raw);
+        assert!(msg.contains("geoip.metadb"), "unexpected msg: {msg}");
+        assert!(!msg.contains("githubusercontent.com"), "should not leak signed URL: {msg}");
     }
 }

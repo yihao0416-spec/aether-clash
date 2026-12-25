@@ -107,17 +107,16 @@
     // soft rounded mound rather than a needle.
     const peak = pts.reduce((m, p) => Math.max(m, p.up, p.down), 0);
     const max = Math.max(1024, peak * 1.3);
-    const step = w / (pts.length - 1);
     const build = (pick: (p: (typeof pts)[number]) => number) => {
       const raws = pts.map(pick);
       const values = smoothTraffic(raws);
       const coords = values.map((v, i) => ({
-        x: i * step,
-        y: h - 1.5 - Math.min(1, v / max) * (h - 9),
+        x: 1 + (i / (values.length - 1)) * 98,
+        y: 34.5 - Math.min(1, v / max) * 29,
         raw: raws[i],
       }));
       const line = smoothPath(coords);
-      return { line, area: `${line} L${w},${h} L0,${h} Z`, coords };
+      return { line, area: `${line} L${coords[coords.length - 1].x.toFixed(2)},${h} L${coords[0].x.toFixed(2)},${h} Z`, coords };
     };
     const down = build((p) => p.down);
     const up = build((p) => p.up);
@@ -389,17 +388,30 @@
     background: var(--card);
     border: var(--border-width) solid var(--border-color);
     border-radius: var(--radius-card);
-    padding: 14px 16px;
+    padding: 15px 17px;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 5px;
     min-width: 0;
     box-shadow: var(--tile-shadow);
+    animation: card-enter 0.28s var(--ease-spring) backwards;
+    transition: transform 0.18s var(--ease-spring), border-color 0.18s ease, box-shadow 0.18s ease;
+  }
+
+  .kpi:nth-child(2) { animation-delay: 40ms; }
+  .kpi:nth-child(3) { animation-delay: 80ms; }
+  .kpi:nth-child(4) { animation-delay: 120ms; }
+
+  .kpi:hover {
+    transform: translateY(-2px);
+    border-color: var(--line-strong);
+    box-shadow: var(--shadow-sm);
   }
 
   .kpi strong {
-    font-size: calc(20px * var(--ui-scale));
-    font-weight: 600;
+    font-size: calc(21px * var(--ui-scale));
+    font-weight: 650;
+    letter-spacing: -0.02em;
     color: var(--text-strong);
   }
 
@@ -448,7 +460,7 @@
 
   .chart-grid {
     stroke: var(--line-strong);
-    stroke-opacity: 0.45;
+    stroke-opacity: 0.24;
     stroke-width: 1;
     stroke-dasharray: 2 3;
   }
@@ -692,6 +704,7 @@
 
   .rank-row .fill {
     height: 100%;
+    min-width: 8px;
     background: var(--primary);
     border-radius: 999px;
     transform-origin: left;

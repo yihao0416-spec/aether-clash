@@ -72,11 +72,13 @@ impl Rings {
 }
 
 pub type SharedRings = Arc<Mutex<Rings>>;
+type TrafficHook = Arc<dyn Fn(&TrafficPoint) + Send + Sync>;
 
 /// Active collector session (at most one per app).
 #[derive(Default)]
 pub struct CollectorHandle {
     inner: Mutex<Option<Session>>,
+    traffic_hook: Mutex<Option<TrafficHook>>,
 }
 
 struct Session {
@@ -88,6 +90,15 @@ struct Session {
 impl CollectorHandle {
     pub fn new() -> Self {
         CollectorHandle::default()
+    }
+
+    /// Register a callback invoked after every incoming `/traffic` sample is
+    /// written into the ring buffer (called with the ring lock released).
+    pub fn set_traffic_hook<F>(&self, hook: F)
+    where
+        F: Fn(&TrafficPoint) + Send + Sync + 'static,
+    {
+        *self.traffic_hook.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(hook));
     }
 
     /// Start (or keep) the collector session for the kernel on `port`.
@@ -102,9 +113,20 @@ impl CollectorHandle {
             s.stop.store(true, Ordering::SeqCst);
         }
         let stop = Arc::new(AtomicBool::new(false));
+        let hook = self
+            .traffic_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         // A new kernel session starts with fresh rings.
         rings.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        spawn_traffic(port, secret.clone(), Arc::clone(&rings), Arc::clone(&stop));
+        spawn_traffic(
+            port,
+            secret.clone(),
+            Arc::clone(&rings),
+            Arc::clone(&stop),
+            hook,
+        );
         spawn_logs(port, secret.clone(), Arc::clone(&rings), Arc::clone(&stop));
         *guard = Some(Session {
             port,
@@ -131,7 +153,13 @@ impl CollectorHandle {
     }
 }
 
-fn spawn_traffic(port: u16, secret: String, rings: SharedRings, stop: Arc<AtomicBool>) {
+fn spawn_traffic(
+    port: u16,
+    secret: String,
+    rings: SharedRings,
+    stop: Arc<AtomicBool>,
+    hook: Option<TrafficHook>,
+) {
     std::thread::spawn(move || {
         while !stop.load(Ordering::SeqCst) {
             match WsClient::connect(port, &secret, "/traffic", Duration::from_secs(5)) {
@@ -141,11 +169,17 @@ fn spawn_traffic(port: u16, secret: String, rings: SharedRings, stop: Arc<Atomic
                     }
                     match ws.read_json::<TrafficSample>() {
                         Ok(Some(sample)) => {
-                            let mut guard = rings.lock().unwrap_or_else(|p| p.into_inner());
-                            guard.push_traffic(TrafficPoint {
+                            let pt = TrafficPoint {
                                 up: sample.up,
                                 down: sample.down,
-                            });
+                            };
+                            {
+                                let mut guard = rings.lock().unwrap_or_else(|p| p.into_inner());
+                                guard.push_traffic(pt.clone());
+                            }
+                            if let Some(ref hook) = hook {
+                                hook(&pt);
+                            }
                         }
                         Ok(None) => break,
                         Err(_) => break,

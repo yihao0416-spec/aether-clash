@@ -1,8 +1,8 @@
 //! Tauri IPC commands (M1.2/M1.3 backend surface).
 //!
-//! Every command is synchronous (`#[tauri::command]` blocking on the IPC thread)
-//! except where noted. Heavy work (fetch, kernel gates) is expected to be called
-//! from the UI via `invoke` which Tauri runs on a worker thread pool by default.
+//! Blocking network, filesystem, and kernel operations run as `async` commands
+//! wrapped in `tauri::async_runtime::spawn_blocking`, so they never stall the
+//! WebView2 / Win32 UI thread or cause `(未响应)` windows.
 
 use aether_core::profile::manager::ProfileMeta;
 use aether_core::profile::local_import::LocalSourceLink;
@@ -11,10 +11,16 @@ use aether_core::state::CoreStatus;
 #[cfg(windows)]
 use aether_sys::autostart;
 use serde::Serialize;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use crate::workflow::{LocalImportReport, UpdateReport, VpnScanReport};
 use crate::AppState;
+
+/// Broadcast a lightweight state-change ping so every open window (main window
+/// and floating ball) refreshes immediately after any mutation.
+pub(crate) fn notify_state_changed(app: &tauri::AppHandle) {
+    let _ = app.emit("aether://state-changed", ());
+}
 
 #[derive(Serialize)]
 pub struct AppInfo {
@@ -149,44 +155,54 @@ pub fn core_lock() -> String {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn list_profiles(state: tauri::State<'_, AppState>) -> Result<Vec<ProfileSummary>, String> {
-    let wf = &state.workflow;
-    let list = wf.list_profiles().map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    for meta in list {
-        let local_source = wf.local_source_for(&meta.id);
-        let store = wf.store_for(&meta.id);
-        let versions: Vec<String> = store
-            .list_versions()
-            .map(|v| v.iter().map(|id| id.to_string()).collect())
-            .unwrap_or_default();
-        let (active_version, last_good) = match store.read_state() {
-            Ok(s) => (Some(s.active.to_string()), Some(s.last_good.to_string())),
-            Err(_) => (None, None),
-        };
-        out.push(ProfileSummary {
-            meta,
-            versions,
-            active_version,
-            last_good,
-            local_source,
-        });
-    }
-    Ok(out)
+pub async fn list_profiles(app: tauri::AppHandle) -> Result<Vec<ProfileSummary>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let wf = &state.workflow;
+        let list = wf.list_profiles().map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for meta in list {
+            let local_source = wf.local_source_for(&meta.id);
+            let store = wf.store_for(&meta.id);
+            let versions: Vec<String> = store
+                .list_versions()
+                .map(|v| v.iter().map(|id| id.to_string()).collect())
+                .unwrap_or_default();
+            let (active_version, last_good) = match store.read_state() {
+                Ok(s) => (Some(s.active.to_string()), Some(s.last_good.to_string())),
+                Err(_) => (None, None),
+            };
+            out.push(ProfileSummary {
+                meta,
+                versions,
+                active_version,
+                last_good,
+                local_source,
+            });
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 #[tauri::command]
-pub fn save_profile(
-    state: tauri::State<'_, AppState>,
+pub async fn save_profile(
+    app: tauri::AppHandle,
     id: String,
     name: String,
     url: Option<String>,
     user_agent: Option<String>,
 ) -> Result<(), String> {
-    let mut meta = ProfileMeta::new(id, name);
-    meta.url = url;
-    meta.user_agent = user_agent;
-    state.workflow.save_profile_meta(meta)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut meta = ProfileMeta::new(id, name);
+        meta.url = url;
+        meta.user_agent = user_agent;
+        state.workflow.save_profile_meta(meta)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 /// `async` + `spawn_blocking`: deleting the active profile stops the kernel and
@@ -222,6 +238,10 @@ pub async fn remove_profile(app: tauri::AppHandle, id: String) -> Result<(), Str
                 return Err(format!("订阅已删除，但停止内核 / 还原系统代理失败：{e}"));
             }
         }
+        if result.is_ok() {
+            crate::request_tray_sync(&app);
+            notify_state_changed(&app);
+        }
         result
     })
     .await
@@ -229,58 +249,102 @@ pub async fn remove_profile(app: tauri::AppHandle, id: String) -> Result<(), Str
 }
 
 #[tauri::command]
-pub fn switch_profile(state: tauri::State<'_, AppState>, id: String) -> UpdateReport {
-    let report = state.workflow.switch_profile(&id);
-    attach_obs_after(&state, &report);
-    report
+pub async fn switch_profile(app: tauri::AppHandle, id: String) -> Result<UpdateReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let report = state.workflow.switch_profile(&id);
+        attach_obs_after(&state, &report);
+        crate::request_tray_sync(&app);
+        notify_state_changed(&app);
+        report
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))
 }
 
 #[tauri::command]
-pub fn import_pasted(
-    state: tauri::State<'_, AppState>,
+pub async fn import_pasted(
+    app: tauri::AppHandle,
     id: String,
     name: String,
     content: String,
-) -> UpdateReport {
-    let report = state.workflow.import_pasted(&id, &name, &content, None);
-    attach_obs_after(&state, &report);
-    report
+) -> Result<UpdateReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let report = state.workflow.import_pasted(&id, &name, &content, None);
+        attach_obs_after(&state, &report);
+        crate::request_tray_sync(&app);
+        notify_state_changed(&app);
+        report
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))
 }
 
 #[tauri::command]
-pub fn refresh_profile(state: tauri::State<'_, AppState>, id: String) -> UpdateReport {
-    let getter = aether_sys::SysHttpGetter;
-    let report = state.workflow.refresh_profile(&id, &getter, None);
-    attach_obs_after(&state, &report);
-    report
+pub async fn refresh_profile(app: tauri::AppHandle, id: String) -> Result<UpdateReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let getter = subscription_getter(&state);
+        let report = state.workflow.refresh_profile(&id, &getter, None);
+        attach_obs_after(&state, &report);
+        crate::request_tray_sync(&app);
+        notify_state_changed(&app);
+        report
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))
 }
 
 #[tauri::command]
-pub fn refresh_profile_metadata(
-    state: tauri::State<'_, AppState>,
+pub async fn refresh_profile_metadata(
+    app: tauri::AppHandle,
     id: String,
 ) -> Result<bool, String> {
-    let getter = aether_sys::SysHttpGetter;
-    state.workflow.refresh_profile_metadata(&id, &getter)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let getter = subscription_getter(&state);
+        state.workflow.refresh_profile_metadata(&id, &getter)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 #[tauri::command]
-pub fn scan_vpn_profiles(state: tauri::State<'_, AppState>) -> VpnScanReport {
-    state.workflow.scan_vpn_profiles()
+pub async fn scan_vpn_profiles(app: tauri::AppHandle) -> Result<VpnScanReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.workflow.scan_vpn_profiles()
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))
 }
 
 /// Re-read the local file linked to `id`; changed content becomes a pending
 /// version (still not applied).
 #[tauri::command]
-pub fn sync_local_file(state: tauri::State<'_, AppState>, id: String) -> LocalImportReport {
-    state.workflow.sync_local_file(&id)
+pub async fn sync_local_file(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<LocalImportReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.workflow.sync_local_file(&id)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))
 }
 
 /// Move a locally discovered profile into the user's own subscription list
 /// (`我的订阅`) without restarting or switching the active kernel.
 #[tauri::command]
-pub fn adopt_local_profile(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
-    state.workflow.adopt_local_profile(&id)
+pub async fn adopt_local_profile(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.workflow.adopt_local_profile(&id)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 /// After an apply attempt: on success (re)attach the traffic/log collectors; on
@@ -316,21 +380,35 @@ pub fn read_override(state: tauri::State<'_, AppState>, id: String) -> Result<Op
 }
 
 #[tauri::command]
-pub fn save_override(
-    state: tauri::State<'_, AppState>,
+pub async fn save_override(
+    app: tauri::AppHandle,
     id: String,
     text: Option<String>,
-) -> UpdateReport {
-    let report = state.workflow.save_override(&id, text.as_deref());
-    attach_obs_after(&state, &report);
-    report
+) -> Result<UpdateReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let report = state.workflow.save_override(&id, text.as_deref());
+        attach_obs_after(&state, &report);
+        crate::request_tray_sync(&app);
+        notify_state_changed(&app);
+        report
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))
 }
 
 #[tauri::command]
-pub fn reapply_profile(state: tauri::State<'_, AppState>, id: String) -> UpdateReport {
-    let report = state.workflow.reapply_override(&id);
-    attach_obs_after(&state, &report);
-    report
+pub async fn reapply_profile(app: tauri::AppHandle, id: String) -> Result<UpdateReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let report = state.workflow.reapply_override(&id);
+        attach_obs_after(&state, &report);
+        crate::request_tray_sync(&app);
+        notify_state_changed(&app);
+        report
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -338,10 +416,17 @@ pub fn reapply_profile(state: tauri::State<'_, AppState>, id: String) -> UpdateR
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn kernel_start(state: tauri::State<'_, AppState>, id: String) -> UpdateReport {
-    let report = state.workflow.reapply_override(&id);
-    attach_obs_after(&state, &report);
-    report
+pub async fn kernel_start(app: tauri::AppHandle, id: String) -> Result<UpdateReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let report = state.workflow.reapply_override(&id);
+        attach_obs_after(&state, &report);
+        crate::request_tray_sync(&app);
+        notify_state_changed(&app);
+        report
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))
 }
 
 #[tauri::command]
@@ -351,10 +436,15 @@ pub fn kernel_running(state: tauri::State<'_, AppState>) -> bool {
 }
 
 #[tauri::command]
-pub fn list_proxies(
-    state: tauri::State<'_, AppState>,
+pub async fn list_proxies(
+    app: tauri::AppHandle,
 ) -> Result<std::collections::BTreeMap<String, serde_json::Value>, String> {
-    state.workflow.kernel.list_proxies()
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.workflow.kernel.list_proxies()
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 #[tauri::command]
@@ -367,48 +457,72 @@ pub async fn preview_proxies(app: tauri::AppHandle, id: String) -> Result<crate:
 }
 
 #[tauri::command]
-pub fn select_proxy(
-    state: tauri::State<'_, AppState>,
+pub async fn select_proxy(
+    app: tauri::AppHandle,
     group: String,
     name: String,
 ) -> Result<(), String> {
-    state.workflow.kernel.select_proxy(&group, &name)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let res = state.workflow.kernel.select_proxy(&group, &name);
+        if res.is_ok() {
+            state.remember_proxy_selection(&group, &name);
+            crate::request_tray_sync(&app);
+            notify_state_changed(&app);
+        }
+        res
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
-/// `async` on purpose: Tauri runs non-async commands on the main thread, and a
-/// delay probe blocks for up to `timeout_ms` while mihomo measures (plus the
-/// transport margin). As an async command it runs on the runtime's worker
-/// pool, so the window stays responsive while a probe is in flight.
+/// `async` + `spawn_blocking`: runs the blocking controller TCP probe off the
+/// Tokio worker pool so concurrent probes never starve unrelated IPC calls.
 #[tauri::command]
 pub async fn proxy_delay(
-    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
     name: String,
     url: String,
     timeout_ms: Option<u32>,
 ) -> Result<u64, String> {
-    state
-        .workflow
-        .kernel
-        .proxy_delay(&name, &url, timeout_ms.unwrap_or(5000))
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state
+            .workflow
+            .kernel
+            .proxy_delay(&name, &url, timeout_ms.unwrap_or(3000))
+    })
+    .await
+    .map_err(|e| format!("测速任务失败：{e}"))?
 }
 
-/// See [`proxy_delay`] — same blocking profile, same reason to be async.
+/// See [`proxy_delay`] — same blocking profile, same reason to use `spawn_blocking`.
 #[tauri::command]
 pub async fn group_delay(
-    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
     group: String,
     url: String,
     timeout_ms: Option<u32>,
 ) -> Result<std::collections::BTreeMap<String, u64>, String> {
-    state
-        .workflow
-        .kernel
-        .group_delay(&group, &url, timeout_ms.unwrap_or(5000))
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state
+            .workflow
+            .kernel
+            .group_delay(&group, &url, timeout_ms.unwrap_or(3000))
+    })
+    .await
+    .map_err(|e| format!("整组测速任务失败：{e}"))?
 }
 
 #[tauri::command]
-pub fn connections(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
-    state.workflow.kernel.connections()
+pub async fn connections(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.workflow.kernel.connections()
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 #[tauri::command]
@@ -457,17 +571,27 @@ pub fn obs_stop(state: tauri::State<'_, AppState>) -> bool {
 /// (`spawn_health_monitor`), not here — this avoids the WebView and the monitor
 /// racing to run the cleanup twice.
 #[tauri::command]
-pub fn kernel_health_check(state: tauri::State<'_, AppState>) -> Option<String> {
-    if crate::modes::kernel_health_problem(&state) {
-        Some("内核似乎已异常退出，正在自动恢复系统代理…".to_string())
-    } else {
-        None
-    }
+pub async fn kernel_health_check(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        if crate::modes::kernel_health_problem(&state) {
+            Some("内核似乎已异常退出，正在自动恢复系统代理…".to_string())
+        } else {
+            None
+        }
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))
 }
 
 #[tauri::command]
-pub fn close_connections(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    state.workflow.kernel.close_connections()
+pub async fn close_connections(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.workflow.kernel.close_connections()
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 /// `async` + `spawn_blocking`: serialised with the proxy-mode operations (a
@@ -481,15 +605,26 @@ pub async fn patch_mode(app: tauri::AppHandle, mode: String) -> Result<(), Strin
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let _op = state.begin_mode_op();
-        state.workflow.kernel.patch_mode(&mode)
+        let res = state.workflow.kernel.patch_mode(&mode);
+        if res.is_ok() {
+            state.remember_rule_mode(&mode);
+            crate::request_tray_sync(&app);
+            notify_state_changed(&app);
+        }
+        res
     })
     .await
     .map_err(|e| format!("切换规则模式任务失败：{e}"))?
 }
 
 #[tauri::command]
-pub async fn get_rule_mode(state: tauri::State<'_, AppState>) -> Result<String, String> {
-    state.workflow.kernel.rule_mode()
+pub async fn get_rule_mode(app: tauri::AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.workflow.kernel.rule_mode()
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 // ---------------------------------------------------------------------------
@@ -519,7 +654,10 @@ pub async fn set_mode(app: tauri::AppHandle, mode: String) -> ModeResult {
     let requested = mode.clone();
     let switched = tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        crate::modes::switch_mode(&state, target)
+        let res = crate::modes::switch_mode(&state, target);
+        crate::request_tray_sync(&app);
+        notify_state_changed(&app);
+        res
     })
     .await;
     match switched {
@@ -552,15 +690,26 @@ pub async fn kernel_stop(app: tauri::AppHandle) -> Result<(), String> {
         // system proxy (ownership-checked) and converge the mode machine to
         // Direct. A failed system-proxy restore is reported back instead of
         // being swallowed.
-        crate::modes::stop_kernel_and_converge(&state, "user stopped the kernel").map(|_| ())
+        let res = crate::modes::stop_kernel_and_converge(&state, "user stopped the kernel").map(|_| ());
+        crate::request_tray_sync(&app);
+        notify_state_changed(&app);
+        res
     })
     .await
     .map_err(|e| format!("停止内核任务失败：{e}"))?
 }
 
 #[tauri::command]
-pub fn reset_proxy(state: tauri::State<'_, AppState>, force: bool) -> Result<String, String> {
-    crate::modes::reset_proxy(&state, force)
+pub async fn reset_proxy(app: tauri::AppHandle, force: bool) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let res = crate::modes::reset_proxy(&state, force);
+        crate::request_tray_sync(&app);
+        notify_state_changed(&app);
+        res
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 #[tauri::command]
@@ -593,37 +742,47 @@ pub fn autostart_set(enabled: bool) -> Result<(), String> {
     }
 }
 
-/// `async`: a busy helper pipe can stall `WaitNamedPipeW` for up to 10 s, which
-/// must not freeze the window (non-async commands run on the main thread).
+/// `async` + `spawn_blocking`: a busy helper pipe can stall `WaitNamedPipeW`
+/// for up to 10 s, which must not freeze the window or starve Tokio workers.
 #[tauri::command]
-pub async fn tun_status(state: tauri::State<'_, AppState>) -> Result<aether_sys::TunStatus, String> {
-    let ctl = state.tun_controller();
-    match aether_sys::TunController::status(ctl) {
-        Ok(s) => Ok(s),
-        Err(aether_sys::SysError::HelperUnavailable(_)) => Ok(aether_sys::TunStatus::default()),
-        Err(e) => Err(e.to_string()),
-    }
+pub async fn tun_status(app: tauri::AppHandle) -> Result<aether_sys::TunStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let ctl = state.tun_controller();
+        match aether_sys::TunController::status(ctl) {
+            Ok(s) => Ok(s),
+            Err(aether_sys::SysError::HelperUnavailable(_)) => Ok(aether_sys::TunStatus::default()),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+    .await
+    .map_err(|e| format!("查询 TUN 状态任务失败：{e}"))?
 }
 
-/// `async` for the same reason as [`tun_status`] (pipe round-trip).
+/// `async` + `spawn_blocking` for the same reason as [`tun_status`].
 ///
 /// Answers "is the service **registered**", not "does the pipe answer": a
 /// registered-but-stopped service must still offer its uninstall entry.
 #[tauri::command]
 pub async fn tun_service_installed() -> Result<bool, String> {
-    #[cfg(windows)]
-    {
-        if let Some(state) = aether_sys::tun_service_state(aether_sys::windows::TUN_SERVICE_NAME) {
-            return Ok(state.registered);
+    tauri::async_runtime::spawn_blocking(|| {
+        #[cfg(windows)]
+        {
+            if let Some(state) = aether_sys::tun_service_state(aether_sys::windows::TUN_SERVICE_NAME)
+            {
+                return Ok(state.registered);
+            }
+            // SCM query unavailable: fall back to "the pipe answers".
+            let ctl = aether_sys::windows::WindowsTunController::new();
+            Ok(aether_sys::TunController::is_installed(&ctl).unwrap_or(false))
         }
-        // SCM query unavailable: fall back to "the pipe answers".
-        let ctl = aether_sys::windows::WindowsTunController::new();
-        Ok(aether_sys::TunController::is_installed(&ctl).unwrap_or(false))
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(false)
-    }
+        #[cfg(not(windows))]
+        {
+            Ok(false)
+        }
+    })
+    .await
+    .map_err(|e| format!("查询 TUN 服务任务失败：{e}"))?
 }
 
 /// `async`: registers (and starts) the built-in privileged TUN helper through
@@ -673,46 +832,51 @@ pub fn sanitize_diagnostic(json_text: String) -> Result<String, String> {
 
 /// Build a fresh diagnostic bundle (sanitised) from the current runtime state.
 #[tauri::command]
-pub fn export_diagnostic(state: tauri::State<'_, AppState>) -> Result<String, String> {
-    let kernel = state.kernel_machine();
-    let mode = state.mode_machine();
-    let status = CoreStatus::from_machines(&kernel, &mode);
-    drop(kernel);
-    drop(mode);
-    let mut nodes: Vec<serde_json::Value> = Vec::new();
-    if let Ok(proxies) = state.workflow.kernel.list_proxies() {
-        for (name, v) in proxies.iter().take(50) {
-            nodes.push(serde_json::json!({
-                "name": name,
-                "type": v.get("type").and_then(|t| t.as_str()).unwrap_or(""),
-            }));
+pub async fn export_diagnostic(app: tauri::AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let kernel = state.kernel_machine();
+        let mode = state.mode_machine();
+        let status = CoreStatus::from_machines(&kernel, &mode);
+        drop(kernel);
+        drop(mode);
+        let mut nodes: Vec<serde_json::Value> = Vec::new();
+        if let Ok(proxies) = state.workflow.kernel.list_proxies() {
+            for (name, v) in proxies.iter().take(50) {
+                nodes.push(serde_json::json!({
+                    "name": name,
+                    "type": v.get("type").and_then(|t| t.as_str()).unwrap_or(""),
+                }));
+            }
         }
-    }
-    // Recent kernel logs (already redacted when they entered the ring buffer).
-    // Format as parseable `level=… msg="…"` lines so the sanitiser treats them
-    // as structured fields rather than whole-line placeholders.
-    let log_lines: Vec<String> = crate::obs::logs_snapshot(&state.obs, 100)
-        .into_iter()
-        .map(|l| {
-            let escaped = l.payload.replace('\\', "\\\\").replace('"', "\\\"");
-            format!("level={} msg=\"{}\"", l.level, escaped)
-        })
-        .collect();
-    let bundle = serde_json::json!({
-        "app_version": env!("CARGO_PKG_VERSION"),
-        "core_version": aether_core::CORE_VERSION,
-        "kernel_version": "v1.19.35",
-        "platform": aether_sys::current_platform().as_str(),
-        "kernel_state": status.kernel_state,
-        "mode": status.mode,
-        "proxy_allowed": status.proxy_allowed,
-        "last_good_valid": status.last_good_valid,
-        "last_good_version": status.last_good,
-        "nodes_count": nodes.len(),
-        "nodes": nodes,
-        "logs": log_lines
-    });
-    sanitize_diagnostic(bundle.to_string())
+        // Recent kernel logs (already redacted when they entered the ring buffer).
+        // Format as parseable `level=… msg="…"` lines so the sanitiser treats them
+        // as structured fields rather than whole-line placeholders.
+        let log_lines: Vec<String> = crate::obs::logs_snapshot(&state.obs, 100)
+            .into_iter()
+            .map(|l| {
+                let escaped = l.payload.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("level={} msg=\"{}\"", l.level, escaped)
+            })
+            .collect();
+        let bundle = serde_json::json!({
+            "app_version": env!("CARGO_PKG_VERSION"),
+            "core_version": aether_core::CORE_VERSION,
+            "kernel_version": "v1.19.35",
+            "platform": aether_sys::current_platform().as_str(),
+            "kernel_state": status.kernel_state,
+            "mode": status.mode,
+            "proxy_allowed": status.proxy_allowed,
+            "last_good_valid": status.last_good_valid,
+            "last_good_version": status.last_good,
+            "nodes_count": nodes.len(),
+            "nodes": nodes,
+            "logs": log_lines
+        });
+        sanitize_diagnostic(bundle.to_string())
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 // ---------------------------------------------------------------------------
@@ -738,6 +902,8 @@ pub fn app_prefs_set(
     floating_pos: Option<(i32, i32)>,
     auto_check_updates: Option<bool>,
     skipped_update_version: Option<String>,
+    auto_check_kernel_updates: Option<bool>,
+    skipped_kernel_update_version: Option<String>,
 ) -> Result<crate::prefs::AppPrefs, String> {
     state.update_prefs(|next| {
         if let Some(v) = auto_start_kernel {
@@ -761,6 +927,17 @@ pub fn app_prefs_set(
         if let Some(v) = skipped_update_version {
             let trimmed = v.trim();
             next.skipped_update_version = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(v) = auto_check_kernel_updates {
+            next.auto_check_kernel_updates = v;
+        }
+        if let Some(v) = skipped_kernel_update_version {
+            let trimmed = v.trim();
+            next.skipped_kernel_update_version = if trimmed.is_empty() {
                 None
             } else {
                 Some(trimmed.to_string())
@@ -801,6 +978,12 @@ pub async fn app_quit(app: tauri::AppHandle) -> Result<(), String> {
 // App self-update (GitHub Releases)
 // ---------------------------------------------------------------------------
 
+pub(crate) fn subscription_getter(state: &AppState) -> aether_sys::FallbackHttpGetter {
+    aether_sys::FallbackHttpGetter {
+        local_proxy: running_proxy_hint(state),
+    }
+}
+
 fn running_proxy_hint(state: &AppState) -> Option<String> {
     let active = state.workflow.kernel.active_kernel();
     if active == crate::kernel::ActiveKernel::None {
@@ -829,28 +1012,37 @@ pub async fn app_update_check(
 }
 
 #[tauri::command]
-pub fn app_update_download(
-    state: tauri::State<'_, AppState>,
+pub async fn app_update_download(
+    app: tauri::AppHandle,
 ) -> Result<crate::app_update::AppUpdateSnapshot, String> {
-    let proxy = running_proxy_hint(&state);
-    state.app_updater.start_download(proxy)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let proxy = running_proxy_hint(&state);
+        state.app_updater.start_download(proxy)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 #[tauri::command]
-pub fn app_update_apply(
+pub async fn app_update_apply(
     app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
 ) -> Result<crate::app_update::AppUpdateSnapshot, String> {
-    let snap = state.app_updater.apply_update()?;
-    let handle = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        let state = handle.state::<AppState>();
-        crate::flush_main_window_bounds(&state);
-        crate::modes::shutdown(&state);
-        handle.exit(0);
-    });
-    Ok(snap)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let snap = state.app_updater.apply_update()?;
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let state = handle.state::<AppState>();
+            crate::flush_main_window_bounds(&state);
+            crate::modes::shutdown(&state);
+            handle.exit(0);
+        });
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 #[tauri::command]
@@ -882,10 +1074,15 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn kernel_version_info(
-    state: tauri::State<'_, AppState>,
-) -> crate::kernel_update::KernelVersionInfo {
-    crate::kernel_update::version_info(&state.workflow.kernel)
+pub async fn kernel_version_info(
+    app: tauri::AppHandle,
+) -> Result<crate::kernel_update::KernelVersionInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        crate::kernel_update::version_info(&state.workflow.kernel)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))
 }
 
 /// Profile id of the currently active subscription (if any).
@@ -970,100 +1167,119 @@ pub(crate) fn attach_collectors(state: &AppState) {
     }
 }
 
-/// `async`: performs a network request (GitHub API), must not block the main
-/// thread.
+/// `async` + `spawn_blocking`: performs a network request (GitHub API), must
+/// not block the main thread or starve Tokio workers.
 #[tauri::command]
 pub async fn kernel_check_update(
-    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
 ) -> Result<crate::kernel_update::KernelUpdateInfo, String> {
-    crate::kernel_update::check_update(&state.workflow.kernel)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        crate::kernel_update::check_update(&state.workflow.kernel)
+    })
+    .await
+    .map_err(|e| format!("检查内核更新任务失败：{e}"))?
 }
 
-/// `async`: downloads + verifies + installs the new kernel, then swaps the
-/// binary path. When a kernel is already running the active profile is
-/// **force-restarted** (a binary swap keeps the config identical), and the
-/// kernel that answers afterwards is verified to be the new one — sidecar: the
-/// binary it was spawned from; both kinds: `GET /version`. If that fails the
-/// new binary is stopped, removed from the version selection range and the
-/// previous kernel is brought back and re-verified; if that also fails the
-/// proxy state is cleaned up and an explicit error returned.
+/// `async` + `spawn_blocking`: downloads + verifies + installs the new kernel,
+/// then swaps the binary path. When a kernel is already running the active
+/// profile is **force-restarted** (a binary swap keeps the config identical),
+/// and the kernel that answers afterwards is verified to be the new one —
+/// sidecar: the binary it was spawned from; both kinds: `GET /version`. If that
+/// fails the new binary is stopped, removed from the version selection range
+/// and the previous kernel is brought back and re-verified; if that also fails
+/// the proxy state is cleaned up and an explicit error returned.
 #[tauri::command]
 pub async fn kernel_update(
-    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
 ) -> Result<crate::kernel_update::KernelUpdateInfo, String> {
-    let km = &state.workflow.kernel;
-    let mut info = crate::kernel_update::check_update(km)?;
-    if !info.has_update {
-        return Ok(info);
-    }
-    let previous = km.kernel_exe();
-    let previous_version = crate::paths::version_of_kernel_path(&previous);
-    let installed = crate::kernel_update::download_and_install(km, &info)?;
-    // What the running kernel has to report afterwards: the version directory
-    // it was installed under, or the release tag when that is not a version
-    // path. An update is never accepted without this matching.
-    let want_version = crate::paths::version_of_kernel_path(&installed)
-        .unwrap_or_else(|| info.latest_version.clone());
-    // Snapshot what is serving traffic at the moment of the swap: which kind of
-    // kernel it is and what it reports on `GET /version`. Under TUN the helper
-    // picks the binary itself, so the reported version — not the configured
-    // path — is what a rollback has to bring back.
-    let previous_kind = km.active_kernel();
-    let previous_reported = if previous_kind != crate::kernel::ActiveKernel::None {
-        km.controller_version()
-    } else {
-        None
-    };
-    km.set_kernel_exe(installed.clone());
-
-    if previous_kind != crate::kernel::ActiveKernel::None {
-        let restart = restart_kernel_with_current_exe(&state);
-        let active = km.active_kernel();
-        let sidecar_exe = km.sidecar_exe();
-        let reported = km.controller_version();
-        if restart.outcome.ok
-            && update_took_effect(
-                active,
-                sidecar_exe.as_deref(),
-                &installed,
-                reported.as_deref(),
-                Some(want_version.as_str()),
-            )
-        {
-            attach_collectors(&state);
-            info.has_update = false;
-            info.current_version = Some(info.latest_version.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let km = &state.workflow.kernel;
+        let mut info = crate::kernel_update::check_update(km)?;
+        if !info.has_update {
             return Ok(info);
         }
-        let reason = if !restart.outcome.ok {
-            restart.error.unwrap_or_else(|| "unknown error".to_string())
-        } else if active == crate::kernel::ActiveKernel::None {
-            "no kernel is running after the restart".to_string()
-        } else if active == crate::kernel::ActiveKernel::Sidecar
-            && sidecar_exe.as_deref() != Some(installed.as_path())
-        {
-            "new kernel started from the wrong executable".to_string()
+        let previous = km.kernel_exe();
+        let previous_version = crate::paths::version_of_kernel_path(&previous);
+        let installed = crate::kernel_update::download_and_install(km, &info)?;
+        // What the running kernel has to report afterwards: the version directory
+        // it was installed under, or the release tag when that is not a version
+        // path. An update is never accepted without this matching.
+        let want_version = crate::paths::version_of_kernel_path(&installed)
+            .unwrap_or_else(|| info.latest_version.clone());
+        // Snapshot what is serving traffic at the moment of the swap: which kind of
+        // kernel it is and what it reports on `GET /version`. Under TUN the helper
+        // picks the binary itself, so the reported version — not the configured
+        // path — is what a rollback has to bring back.
+        let previous_kind = km.active_kernel();
+        let previous_reported = if previous_kind != crate::kernel::ActiveKernel::None {
+            km.controller_version()
         } else {
-            format!(
-                "kernel reports {} instead of {}",
-                reported.as_deref().unwrap_or("nothing"),
-                want_version
-            )
+            None
         };
-        return Err(rollback_failed_update(
-            &state,
-            previous,
-            previous_version,
-            previous_reported,
-            previous_kind,
-            installed,
-            &reason,
-        ));
-    }
-    // No kernel was running: the new binary is in place for the next start.
-    info.has_update = false;
-    info.current_version = Some(info.latest_version.clone());
-    Ok(info)
+        km.set_kernel_exe(installed.clone());
+
+        if previous_kind != crate::kernel::ActiveKernel::None {
+            let restart = restart_kernel_with_current_exe(&state);
+            let active = km.active_kernel();
+            let sidecar_exe = km.sidecar_exe();
+            let reported = km.controller_version();
+            if restart.outcome.ok
+                && update_took_effect(
+                    active,
+                    sidecar_exe.as_deref(),
+                    &installed,
+                    reported.as_deref(),
+                    Some(want_version.as_str()),
+                )
+            {
+                attach_collectors(&state);
+                let _ = crate::kernel_update::prune_old_versions(&km.data_root, &installed);
+                crate::request_tray_sync(&app);
+                notify_state_changed(&app);
+                info.has_update = false;
+                info.current_version = Some(info.latest_version.clone());
+                return Ok(info);
+            }
+            let reason = if !restart.outcome.ok {
+                restart.error.unwrap_or_else(|| "unknown error".to_string())
+            } else if active == crate::kernel::ActiveKernel::None {
+                "no kernel is running after the restart".to_string()
+            } else if active == crate::kernel::ActiveKernel::Sidecar
+                && sidecar_exe.as_deref() != Some(installed.as_path())
+            {
+                "new kernel started from the wrong executable".to_string()
+            } else {
+                format!(
+                    "kernel reports {} instead of {}",
+                    reported.as_deref().unwrap_or("nothing"),
+                    want_version
+                )
+            };
+            let err = rollback_failed_update(
+                &state,
+                previous,
+                previous_version,
+                previous_reported,
+                previous_kind,
+                installed,
+                &reason,
+            );
+            crate::request_tray_sync(&app);
+            notify_state_changed(&app);
+            return Err(err);
+        }
+        // No kernel was running: the new binary is in place for the next start.
+        let _ = crate::kernel_update::prune_old_versions(&km.data_root, &installed);
+        crate::request_tray_sync(&app);
+        notify_state_changed(&app);
+        info.has_update = false;
+        info.current_version = Some(info.latest_version.clone());
+        Ok(info)
+    })
+    .await
+    .map_err(|e| format!("更新内核任务失败：{e}"))?
 }
 
 /// Undo an update that did not take over: stop **every** kernel process (so the
@@ -1298,6 +1514,18 @@ pub struct EgressInfo {
     pub country_code: Option<String>,
     /// Organisation / ISP reported by the probe, when known.
     pub org: Option<String>,
+    /// Classified IP origin: `"residential"`, `"datacenter"`, or `"mobile"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip_type: Option<String>,
+    /// Classified quality tier: `"excellent"`, `"good"`, `"fair"`, or `"poor"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
+    /// Measured HTTP round-trip latency of the successful probe (ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u32>,
+    /// Whether the probe flagged this exit as a known proxy/VPN.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_proxy: Option<bool>,
 }
 
 /// Cap for a geo-IP reply (a few hundred bytes in practice).
@@ -1307,7 +1535,10 @@ const EGRESS_MAX_BODY: usize = 64 * 1024;
 /// the *network path* sees, and an HTTPS probe through a fake-ip tunnel would
 /// add a TLS handshake for no extra information.
 const EGRESS_PROBES: &[(&str, EgressShape)] = &[
-    ("http://ip-api.com/json/?fields=status,countryCode,isp,org,query", EgressShape::IpApi),
+    (
+        "http://ip-api.com/json/?fields=status,countryCode,isp,org,as,mobile,proxy,hosting,query",
+        EgressShape::IpApi,
+    ),
     ("https://api.ip.sb/geoip", EgressShape::IpSb),
     ("https://ipinfo.io/json", EgressShape::IpInfo),
 ];
@@ -1323,20 +1554,116 @@ fn non_empty(s: Option<&str>) -> Option<String> {
     s.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
+fn classify_ip_type(
+    hosting: Option<bool>,
+    mobile: Option<bool>,
+    org: Option<&str>,
+) -> Option<&'static str> {
+    if mobile == Some(true) {
+        return Some("mobile");
+    }
+    if hosting == Some(true) {
+        return Some("datacenter");
+    }
+    if hosting == Some(false) {
+        return Some("residential");
+    }
+    let low = org?.to_ascii_lowercase();
+    const DC_KEYS: &[&str] = &[
+        "aws", "amazon", "google", "gcp", "microsoft", "azure", "oracle", "alibaba",
+        "aliyun", "tencent", "digitalocean", "vultr", "linode", "akamai", "cloudflare",
+        "hetzner", "ovh", "choopa", "zenlayer", "dmit", "bandwagon", "datacamp",
+        "leaseweb", "cdn", "cloud", "hosting", "server", "vps", "datacenter",
+    ];
+    if DC_KEYS.iter().any(|k| low.contains(k)) {
+        return Some("datacenter");
+    }
+    const RES_KEYS: &[&str] = &[
+        "telecom", "chinanet", "unicom", "mobile", "pccw", "hkt", "chunghwa", "hinet",
+        "ntt", "kddi", "softbank", "comcast", "verizon", "at&t", "singtel", "starhub",
+        "broadband", "communications", "cable", "fiber", "isp",
+    ];
+    if RES_KEYS.iter().any(|k| low.contains(k)) {
+        return Some("residential");
+    }
+    None
+}
+
+fn classify_quality(
+    ip_type: Option<&str>,
+    is_proxy: Option<bool>,
+    latency_ms: Option<u32>,
+) -> &'static str {
+    if is_proxy == Some(true) {
+        return if latency_ms.map(|ms| ms < 500).unwrap_or(true) {
+            "fair"
+        } else {
+            "poor"
+        };
+    }
+    match ip_type {
+        Some("residential") | Some("mobile") => match latency_ms {
+            None => "excellent",
+            Some(ms) if ms <= 450 => "excellent",
+            Some(ms) if ms <= 900 => "good",
+            Some(_) => "fair",
+        },
+        Some("datacenter") => match latency_ms {
+            Some(ms) if ms <= 220 => "excellent",
+            None => "good",
+            Some(ms) if ms <= 550 => "good",
+            Some(ms) if ms <= 1000 => "fair",
+            Some(_) => "poor",
+        },
+        _ => match latency_ms {
+            None => "good",
+            Some(ms) if ms <= 400 => "good",
+            Some(ms) if ms <= 900 => "fair",
+            Some(_) => "poor",
+        },
+    }
+}
+
 /// Parse one probe reply. `None` when it does not carry a usable IP.
 fn parse_egress(shape: EgressShape, body: &[u8]) -> Option<EgressInfo> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
     let field = |k: &str| v.get(k).and_then(|x| x.as_str());
-    let (ip, country, org) = match shape {
+    let flag = |k: &str| v.get(k).and_then(|x| x.as_bool());
+    let (ip, country, org, hosting, mobile, is_proxy) = match shape {
         EgressShape::IpApi => {
             // `status: "fail"` is a valid reply (rate limited / private IP).
             if field("status") != Some("success") {
                 return None;
             }
-            (field("query"), field("countryCode"), field("org").or_else(|| field("isp")))
+            let org_text = field("org")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| field("isp"))
+                .or_else(|| field("as"));
+            (
+                field("query"),
+                field("countryCode"),
+                org_text,
+                flag("hosting"),
+                flag("mobile"),
+                flag("proxy"),
+            )
         }
-        EgressShape::IpSb => (field("ip"), field("country_code"), field("organization").or_else(|| field("isp"))),
-        EgressShape::IpInfo => (field("ip"), field("country"), field("org")),
+        EgressShape::IpSb => (
+            field("ip"),
+            field("country_code"),
+            field("organization").or_else(|| field("isp")),
+            None,
+            None,
+            None,
+        ),
+        EgressShape::IpInfo => (
+            field("ip"),
+            field("country"),
+            field("org"),
+            None,
+            None,
+            None,
+        ),
     };
     let ip = non_empty(ip)?;
     // Reject anything that is not a real public address: the card must never
@@ -1355,10 +1682,17 @@ fn parse_egress(shape: EgressShape, body: &[u8]) -> Option<EgressInfo> {
     if !usable {
         return None;
     }
+    let org = non_empty(org);
+    let ip_type = classify_ip_type(hosting, mobile, org.as_deref()).map(str::to_string);
+    let quality = Some(classify_quality(ip_type.as_deref(), is_proxy, None).to_string());
     Some(EgressInfo {
         ip,
         country_code: non_empty(country).map(|c| c.to_ascii_uppercase()),
-        org: non_empty(org),
+        org,
+        ip_type,
+        quality,
+        latency_ms: None,
+        is_proxy,
     })
 }
 
@@ -1383,30 +1717,78 @@ pub async fn egress_ip_info(
         .map_err(|e| format!("egress probe task failed: {e}"))
 }
 
-/// Blocking part of [`egress_ip_info`]: try each probe until one answers with a
-/// usable public address.
-fn probe_egress(proxy: Option<&str>) -> Option<EgressInfo> {
-    let headers = vec![("Accept".to_string(), "application/json".to_string())];
-    for probe in EGRESS_PROBES {
-        let (url, shape) = *probe;
-        let reply = aether_sys::WinHttpGet.get_raw_capped_via(
-            url,
-            &headers,
-            4000,
-            EGRESS_MAX_BODY,
-            proxy,
-        );
-        let Ok((status, _headers, body)) = reply else {
-            continue;
-        };
-        if status != 200 {
-            continue;
-        }
-        if let Some(info) = parse_egress(shape, &body) {
-            return Some(info);
+const EGRESS_PROBE_TIMEOUT_MS: u32 = 2600;
+const EGRESS_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(3000);
+
+/// Race `items` concurrently and return the first valid `Some(EgressInfo)`
+/// immediately, or `None` once all fail or `budget` elapses.
+fn race_egress_probes<I, F>(
+    items: Vec<I>,
+    budget: std::time::Duration,
+    probe_fn: F,
+) -> Option<EgressInfo>
+where
+    I: Send + 'static,
+    F: Fn(I) -> Option<EgressInfo> + Send + Sync + 'static,
+{
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    let total = items.len();
+    if total == 0 {
+        return None;
+    }
+    let probe_fn = std::sync::Arc::new(probe_fn);
+    let (tx, rx) = mpsc::channel::<Option<EgressInfo>>();
+    for item in items {
+        let tx = tx.clone();
+        let f = std::sync::Arc::clone(&probe_fn);
+        std::thread::spawn(move || {
+            let _ = tx.send(f(item));
+        });
+    }
+    drop(tx);
+
+    let deadline = std::time::Instant::now() + budget;
+    let mut remaining = total;
+    while remaining > 0 {
+        let wait = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(wait) {
+            Ok(Some(info)) => return Some(info),
+            Ok(None) => remaining -= 1,
+            Err(RecvTimeoutError::Disconnected) | Err(RecvTimeoutError::Timeout) => return None,
         }
     }
     None
+}
+
+/// Blocking part of [`egress_ip_info`]: race all probes concurrently and
+/// return the first valid public address within [`EGRESS_TOTAL_BUDGET`].
+fn probe_egress(proxy: Option<&str>) -> Option<EgressInfo> {
+    let proxy_owned = proxy.map(str::to_string);
+    let items: Vec<(&'static str, EgressShape)> = EGRESS_PROBES.to_vec();
+    race_egress_probes(items, EGRESS_TOTAL_BUDGET, move |(url, shape)| {
+        let headers = vec![("Accept".to_string(), "application/json".to_string())];
+        let started = std::time::Instant::now();
+        let reply = aether_sys::WinHttpGet.get_raw_capped_via(
+            url,
+            &headers,
+            EGRESS_PROBE_TIMEOUT_MS,
+            EGRESS_MAX_BODY,
+            proxy_owned.as_deref(),
+        );
+        let elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        let Ok((status, _headers, body)) = reply else {
+            return None;
+        };
+        if status != 200 {
+            return None;
+        }
+        let mut info = parse_egress(shape, &body)?;
+        info.latency_ms = Some(elapsed_ms);
+        info.quality = Some(
+            classify_quality(info.ip_type.as_deref(), info.is_proxy, info.latency_ms).to_string(),
+        );
+        Some(info)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1603,5 +1985,111 @@ mod tests {
         assert!(parse_egress(EgressShape::IpInfo, br#"{"ip":"127.0.0.1"}"#).is_none());
         assert!(parse_egress(EgressShape::IpInfo, b"<html>nope</html>").is_none());
         assert!(parse_egress(EgressShape::IpInfo, br#"{"ip":""}"#).is_none());
+    }
+
+    #[test]
+    fn egress_ip_type_and_quality_classification() {
+        let res = br#"{"status":"success","countryCode":"HK","org":"PCCW IMS Limited","hosting":false,"mobile":false,"proxy":false,"query":"58.152.106.194"}"#;
+        let info = parse_egress(EgressShape::IpApi, res).expect("residential");
+        assert_eq!(info.ip_type.as_deref(), Some("residential"));
+        assert_eq!(info.quality.as_deref(), Some("excellent"));
+        assert_eq!(info.is_proxy, Some(false));
+
+        let dc = br#"{"status":"success","countryCode":"SG","org":"Amazon Web Services","hosting":true,"mobile":false,"proxy":false,"query":"13.212.1.2"}"#;
+        let info = parse_egress(EgressShape::IpApi, dc).expect("datacenter");
+        assert_eq!(info.ip_type.as_deref(), Some("datacenter"));
+        assert_eq!(info.quality.as_deref(), Some("good"));
+        assert_eq!(classify_quality(Some("datacenter"), Some(false), Some(150)), "excellent");
+        assert_eq!(classify_quality(Some("datacenter"), Some(false), Some(700)), "fair");
+        assert_eq!(classify_quality(Some("datacenter"), Some(false), Some(1200)), "poor");
+
+        let mob = br#"{"status":"success","countryCode":"JP","org":"NTT Docomo","hosting":false,"mobile":true,"proxy":false,"query":"126.10.20.30"}"#;
+        let info = parse_egress(EgressShape::IpApi, mob).expect("mobile");
+        assert_eq!(info.ip_type.as_deref(), Some("mobile"));
+        assert_eq!(info.quality.as_deref(), Some("excellent"));
+
+        let prx = br#"{"status":"success","countryCode":"US","org":"Choopa LLC","hosting":true,"mobile":false,"proxy":true,"query":"45.76.1.2"}"#;
+        let info = parse_egress(EgressShape::IpApi, prx).expect("proxy");
+        assert_eq!(info.quality.as_deref(), Some("fair"));
+        assert_eq!(classify_quality(Some("datacenter"), Some(true), Some(800)), "poor");
+
+        // Fallback keyword classification when hosting/mobile flags are absent (ip.sb / ipinfo).
+        assert_eq!(classify_ip_type(None, None, Some("Cloudflare")), Some("datacenter"));
+        assert_eq!(classify_ip_type(None, None, Some("Chunghwa Telecom")), Some("residential"));
+        assert_eq!(classify_ip_type(None, None, Some("Unknown Org")), None);
+    }
+
+    fn fake_egress(ip: &str) -> EgressInfo {
+        EgressInfo {
+            ip: ip.to_string(),
+            country_code: Some("SG".to_string()),
+            org: None,
+            ip_type: None,
+            quality: None,
+            latency_ms: Some(20),
+            is_proxy: None,
+        }
+    }
+
+    #[test]
+    fn race_egress_probes_returns_fastest_valid_winner() {
+        let started = std::time::Instant::now();
+        let res = race_egress_probes(
+            vec![0u8, 1, 2],
+            std::time::Duration::from_millis(2000),
+            |idx| match idx {
+                0 => {
+                    std::thread::sleep(std::time::Duration::from_millis(5000));
+                    Some(fake_egress("1.1.1.1"))
+                }
+                1 => None,
+                _ => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    Some(fake_egress("8.8.8.8"))
+                }
+            },
+        )
+        .expect("winner");
+        assert_eq!(res.ip, "8.8.8.8");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "expected fast winner, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn race_egress_probes_returns_none_immediately_when_all_fail() {
+        let started = std::time::Instant::now();
+        let res = race_egress_probes(
+            vec![0u8, 1, 2],
+            std::time::Duration::from_millis(3000),
+            |_| None,
+        );
+        assert!(res.is_none());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "expected immediate None, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn race_egress_probes_honors_total_budget_when_all_stall() {
+        let started = std::time::Instant::now();
+        let res = race_egress_probes(
+            vec![0u8, 1, 2],
+            std::time::Duration::from_millis(150),
+            |_| {
+                std::thread::sleep(std::time::Duration::from_millis(2000));
+                Some(fake_egress("8.8.4.4"))
+            },
+        );
+        assert!(res.is_none());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "expected bounded wait, took {:?}",
+            started.elapsed()
+        );
     }
 }

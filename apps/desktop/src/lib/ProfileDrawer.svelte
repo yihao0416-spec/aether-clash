@@ -1,8 +1,7 @@
 <script lang="ts">
-  // The dashboard's 配置 drawer: quickly switch between subscriptions, refresh
-  // the active one, or unfold a compact URL import — all without leaving the
-  // dashboard. Full management (versions, overrides, paste import) stays on
-  // the 配置 page, one click away.
+  // The dashboard's 配置 drawer supports two focused views:
+  // - `switch`: minimalist, full-row clickable subscription switcher (inspired by p4)
+  // - `info`: current airport / subscription details (quota, nodes, source, version)
   import { onMount } from 'svelte';
   import * as api from './ipc';
   import { partitionProfiles } from './ipc';
@@ -10,6 +9,7 @@
   import {
     formatBytes,
     formatAgo,
+    formatUnixTime,
     daysUntil,
     slugifyId,
     quotaPercent,
@@ -19,10 +19,18 @@
   import Icon from './Icon.svelte';
   import Drawer from './Drawer.svelte';
 
+  const SPECIAL_NODES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE']);
+
   interface Props {
+    mode?: 'switch' | 'info';
     onclose: () => void;
   }
-  let { onclose }: Props = $props();
+  let { mode = 'switch', onclose }: Props = $props();
+
+  let view = $state<'switch' | 'info'>('switch');
+  $effect(() => {
+    view = mode;
+  });
 
   let importOpen = $state(false);
   let discoveredOpen = $state(false);
@@ -31,12 +39,63 @@
   let submitting = $state(false);
   let busyId = $state<string | null>(null);
   let refreshingActive = $state(false);
+  let copiedField = $state<'url' | 'path' | null>(null);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
   let partitioned = $derived(partitionProfiles(store.profiles));
   let myProfiles = $derived(partitioned.mine);
   let discoveredProfiles = $derived(partitioned.discovered);
   let active = $derived(myProfiles.find((p) => p.meta.active) ?? myProfiles[0] ?? null);
   let activeQuota = $derived(quotaOf(active?.meta.userinfo ?? null));
+  let catalogStats = $derived.by(() => {
+    let groups = 0;
+    let nodes = 0;
+    for (const [name, entry] of Object.entries(store.proxyCatalog)) {
+      if (Array.isArray(entry.all) && entry.all.length > 0) {
+        groups += 1;
+      } else if (!SPECIAL_NODES.has(name.toUpperCase())) {
+        nodes += 1;
+      }
+    }
+    return { groups, nodes };
+  });
+
+  function expireDate(ts: number | null | undefined): string {
+    return ts ? new Date(ts * 1000).toLocaleDateString('sv-SE') : '';
+  }
+
+  function quotaOf(
+    ui: {
+      upload?: number | null;
+      download?: number | null;
+      total?: number | null;
+      expire?: number | null;
+    } | null,
+  ) {
+    if (!ui) return null;
+    const used = (ui.upload ?? 0) + (ui.download ?? 0);
+    const total = ui.total ?? 0;
+    const pct = quotaPercent(used, total);
+    const width = quotaBarWidth(used, total);
+    const pctText = formatQuotaPercent(used, total);
+    const days = daysUntil(ui.expire);
+    return { used, total, pct, width, pctText, days };
+  }
+
+  async function copyText(text: string, label: string, field: 'url' | 'path'): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+      copiedField = field;
+      if (copyTimer) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => {
+        copiedField = null;
+        copyTimer = null;
+      }, 1500);
+      store.notify('ok', `已复制${label}`);
+    } catch (e) {
+      store.notify('err', `复制失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
 
   async function adoptOne(id: string, name: string): Promise<void> {
     if (busyId || !!store.busy) return;
@@ -52,36 +111,12 @@
     }
   }
 
-  function quotaOf(
-    ui: {
-      upload?: number | null;
-      download?: number | null;
-      total?: number | null;
-      expire?: number | null;
-    } | null,
-  ) {
-    if (!ui) return null;
-    const used = (ui.upload ?? 0) + (ui.download ?? 0);
-    const total = ui.total ?? 0;
-    // Same helpers as the 配置 page and dashboard: fractional percent + a
-    // visible ≥ 2% sliver for any non-zero usage (1.13 GB / 1 TB -> 0.1%).
-    const pct = quotaPercent(used, total);
-    const width = quotaBarWidth(used, total);
-    const pctText = formatQuotaPercent(used, total);
-    const days = daysUntil(ui.expire);
-    return { used, total, pct, width, pctText, days };
-  }
-
   function reportResult(r: Awaited<ReturnType<typeof api.refreshProfile>>, okText: string, failText: string): void {
     store.lastReport = r;
     if (r.outcome.ok) store.notify('ok', okText);
     else store.notify('err', `${failText}：${r.error ?? '未知错误'}`);
   }
 
-  /**
-   * Local-file profiles have no subscription URL: re-read the linked file
-   * (changed content becomes a pending version) and then apply it.
-   */
   async function reloadProfile(id: string): Promise<Awaited<ReturnType<typeof api.refreshProfile>> | null> {
     const p = store.profiles.find((x) => x.meta.id === id);
     if (p?.local_source) {
@@ -98,8 +133,10 @@
   async function refreshActive(): Promise<void> {
     if (!active || refreshingActive || !!store.busy) return;
     refreshingActive = true;
+    const minSpin = new Promise((resolve) => setTimeout(resolve, 580));
     try {
       const r = await store.runExclusive('刷新订阅', () => reloadProfile(active!.meta.id));
+      await minSpin;
       if (r) {
         reportResult(r, '订阅已刷新', '刷新失败');
         await store.refreshProfiles();
@@ -110,23 +147,10 @@
     }
   }
 
-  async function refreshOne(id: string): Promise<void> {
-    if (busyId || !!store.busy) return;
-    busyId = id;
-    try {
-      const r = await store.runExclusive('刷新订阅', () => reloadProfile(id));
-      if (r) {
-        reportResult(r, '订阅已刷新', '刷新失败');
-        await store.refreshProfiles();
-        await store.refreshStatus();
-      }
-    } finally {
-      busyId = null;
-    }
-  }
-
   async function activate(id: string): Promise<void> {
     if (busyId || !!store.busy) return;
+    const target = myProfiles.find((p) => p.meta.id === id);
+    if (target?.meta.active) return;
     busyId = id;
     try {
       const r = await store.runExclusive('切换订阅', () => api.switchProfile(id));
@@ -152,8 +176,6 @@
     try {
       const id = slugifyId(name || 'sub');
       await api.saveProfile(id, name, url, null);
-      // Applying a profile restarts the kernel: serialise it against the other
-      // kernel / proxy state changes.
       const r = await store.runExclusive('订阅导入', () => api.refreshProfile(id));
       if (!r) return;
       reportResult(r, '订阅导入成功', '订阅导入失败');
@@ -173,267 +195,651 @@
 
   onMount(() => {
     void store.refreshProfiles();
+    return () => {
+      if (copyTimer) clearTimeout(copyTimer);
+    };
   });
 </script>
 
-<Drawer
-  title="配置"
-  subtitle={myProfiles.length
-    ? `${myProfiles.length} 个订阅${discoveredProfiles.length ? ` · ${discoveredProfiles.length} 待同步` : ''}`
-    : discoveredProfiles.length
-      ? `${discoveredProfiles.length} 个本机配置待同步`
-      : '订阅切换与快速导入'}
-  {onclose}
->
-  {#snippet actions()}
-    <button
-      type="button"
-      title="刷新当前订阅"
-      aria-label="刷新当前订阅"
-      disabled={!active || refreshingActive || !!store.busy}
-      onclick={() => void refreshActive()}
-    >
-      <Icon name="refresh" size={15} class={refreshingActive ? 'spin' : ''} />
-    </button>
-    <button
-      type="button"
-      class={importOpen ? 'on' : ''}
-      title={importOpen ? '收起快速导入' : '快速导入订阅'}
-      aria-label="快速导入订阅"
-      aria-expanded={importOpen}
-      onclick={() => (importOpen = !importOpen)}
-    >
-      <Icon name={importOpen ? 'x' : 'plus'} size={15} />
-    </button>
-  {/snippet}
-
-  {#if importOpen || !myProfiles.length}
-    <section class="import-card">
-      <div class="row">
-        <strong class="card-label">快速导入订阅</strong>
-        <span class="spacer"></span>
-        <span class="muted small">订阅链接方式</span>
-      </div>
-      <input
-        placeholder="名称（可选），例如：我的机场"
-        aria-label="订阅名称"
-        bind:value={urlName}
-      />
-      <input
-        placeholder="https://… 订阅链接"
-        aria-label="订阅链接"
-        bind:value={urlValue}
-        onkeydown={(e) => {
-          if (e.key === 'Enter') void importUrl();
-        }}
-      />
-      <div class="row">
-        <span class="muted small">导入后会拉取、校验并立即生效</span>
-        <span class="spacer"></span>
-        {#if importOpen && myProfiles.length}
-          <button type="button" class="ghost sm" onclick={() => (importOpen = false)}>取消</button>
-        {/if}
-        <button
-          type="button"
-          class="primary sm"
-          disabled={submitting || !urlValue.trim()}
-          onclick={() => void importUrl()}
-        >
-          <Icon name="download" size={13} />{submitting ? '导入并校验中…' : '导入并生效'}
-        </button>
-      </div>
-    </section>
-  {/if}
-
-  {#if active}
-    <section class="active-card">
-      <div class="row">
-        <span class="badge accent"><span class="dot ok"></span>当前订阅</span>
-        <span class="spacer"></span>
-        <span class="muted small">更新于 {formatAgo(active.meta.updated_at)}</span>
-      </div>
-      <strong class="active-name ellipsis" title={active.meta.name}>{active.meta.name}</strong>
-      {#if activeQuota && activeQuota.total > 0}
-        <div class="quota">
-          <div class="row small muted num">
-            <span>{formatBytes(activeQuota.used)} / {formatBytes(activeQuota.total)} · {activeQuota.pctText} 已用</span>
-            <span class="spacer"></span>
-            {#if activeQuota.days !== null}
-              <span class={activeQuota.days <= 3 ? 'err' : ''}>
-                {activeQuota.days === 0 ? '已到期' : `剩余 ${activeQuota.days} 天`}
-              </span>
-            {/if}
-          </div>
-          <div class="bar"><div class="bar-fill" style={`width:${activeQuota.width}%`}></div></div>
-        </div>
-      {:else}
-        <span class="muted small">该订阅未提供流量 / 到期信息</span>
-      {/if}
-      {#if active.meta.last_error}
-        <div class="err small">最近错误：{active.meta.last_error}</div>
-      {/if}
-    </section>
-  {/if}
-
-  <div class="list-head">
-    <span class="muted small">{myProfiles.length > 1 ? '快速切换订阅' : '我的订阅'}</span>
-    <span class="spacer"></span>
-    <button type="button" class="ghost sm" onclick={() => store.go('profiles')}>
-      管理全部配置<Icon name="arrow-right" size={12} />
-    </button>
-  </div>
-
-  {#if !myProfiles.length}
-    <div class="empty-card">
-      <span class="empty-icon"><Icon name="layers" size={22} /></span>
-      <strong>还没有已同步的订阅</strong>
-      <span class="muted small">粘贴订阅链接导入，或从下方「本机 VPN 待同步」中选择同步。</span>
-    </div>
-  {:else}
-    {#each myProfiles as p (p.meta.id)}
-      {@const q = quotaOf(p.meta.userinfo)}
-      {#if !p.meta.active || myProfiles.length > 1}
-        <article class="p-card" class:active={p.meta.active}>
-          <div class="p-top">
-            <span class="p-name ellipsis" title={p.meta.name}>{p.meta.name}</span>
-            {#if p.meta.active}
-              <span class="badge accent">当前</span>
-            {:else if p.local_source?.pending_version && p.last_good}
-              <span class="badge soft-warn">有更新</span>
-            {:else if p.local_source?.pending_version}
-              <span class="badge">待启用</span>
-            {/if}
-            <span class="spacer"></span>
-            <button
-              type="button"
-              class="round-btn sm"
-              title="刷新此订阅"
-              aria-label={`刷新 ${p.meta.name}`}
-              disabled={!!store.busy || busyId === p.meta.id || refreshingActive}
-              onclick={() => void refreshOne(p.meta.id)}
-            >
-              <Icon name="refresh" size={13} class={busyId === p.meta.id ? 'spin' : ''} />
-            </button>
-            {#if !p.meta.active}
-              <button
-                type="button"
-                class="btn-activate sm"
-                disabled={!!store.busy || busyId === p.meta.id}
-                onclick={() => void activate(p.meta.id)}
-              >
-                <Icon name="check" size={12} />{busyId === p.meta.id ? '切换中…' : '设为当前'}
-              </button>
-            {/if}
-          </div>
-          <div class="p-meta muted small">
-            <span>更新于 {formatAgo(p.meta.updated_at)}</span>
-            <span>{p.versions.length} 个版本</span>
-            {#if q && q.total > 0}
-              <span class="num">{formatBytes(q.used)} / {formatBytes(q.total)}</span>
-            {/if}
-            {#if q?.days != null}
-              <span class="num {q.days === 0 ? 'err' : ''}">{q.days === 0 ? '已到期' : `剩 ${q.days} 天`}</span>
-            {/if}
-          </div>
-          {#if p.meta.last_error}
-            <div class="err small">最近错误：{p.meta.last_error}</div>
-          {/if}
-        </article>
-      {/if}
-    {/each}
-  {/if}
-
-  {#if discoveredProfiles.length}
-    <div class="disc-divider">
+{#if view === 'info'}
+  <Drawer title={active?.meta.name ?? '机场信息'} subtitle={active ? '当前机场信息' : ''} {onclose}>
+    {#snippet actions()}
       <button
         type="button"
-        class="ghost sm disc-toggle"
-        aria-expanded={discoveredOpen}
-        onclick={() => (discoveredOpen = !discoveredOpen)}
+        title="切换订阅"
+        aria-label="切换订阅"
+        onclick={() => (view = 'switch')}
       >
-        <span class="chev" class:open={discoveredOpen}><Icon name="chevron" size={12} /></span>
-        <span>本机 VPN 待同步（{discoveredProfiles.length}）</span>
+        <Icon name="swap" size={15} />
       </button>
-    </div>
-    {#if discoveredOpen}
-      {#each discoveredProfiles as p (p.meta.id)}
-        <article class="p-card discovered">
-          <div class="p-top">
-            <span class="p-name ellipsis" title={p.meta.name}>{p.meta.name}</span>
-            <span class="badge soft-warn">待同步</span>
-            <span class="spacer"></span>
-            <button
-              type="button"
-              class="btn-activate sm"
-              disabled={!!store.busy || busyId === p.meta.id}
-              onclick={() => void adoptOne(p.meta.id, p.meta.name)}
-            >
-              同步
-            </button>
-            <button
-              type="button"
-              class="ghost sm"
-              disabled={!!store.busy || busyId === p.meta.id}
-              onclick={() => void activate(p.meta.id)}
-            >
-              启用
-            </button>
-          </div>
-        </article>
-      {/each}
-    {/if}
-  {/if}
+      <button
+        type="button"
+        title="刷新订阅"
+        aria-label="刷新订阅"
+        disabled={!active || refreshingActive || !!store.busy}
+        onclick={() => void refreshActive()}
+      >
+        <Icon name="refresh" size={15} class={refreshingActive ? 'spin' : ''} />
+      </button>
+    {/snippet}
 
-  <p class="hint" style="margin:2px 0 0">
-    切换或刷新订阅会重启内核；版本历史、覆写与粘贴导入请在「配置」页进行。
-  </p>
-</Drawer>
+    {#if !active}
+      <div class="empty-card">
+        <span class="empty-icon"><Icon name="layers" size={22} /></span>
+        <strong>当前还没有启用的订阅</strong>
+        <span class="muted small">点击下方按钮导入订阅或从列表中选择配置。</span>
+        <button type="button" class="pill-primary sm-pill" onclick={() => (view = 'switch')}>
+          <Icon name="plus" size={13} />导入或选择配置
+        </button>
+      </div>
+    {:else}
+      {@const expDate = expireDate(active.meta.userinfo?.expire)}
+      {@const uploadBytes = active.meta.userinfo?.upload ?? 0}
+      {@const downloadBytes = active.meta.userinfo?.download ?? 0}
+      {@const remainBytes = activeQuota && activeQuota.total > 0 ? Math.max(0, activeQuota.total - activeQuota.used) : 0}
+      <section class="info-hero">
+        <div class="info-tags">
+          <span class="badge soft-ok"><span class="dot ok"></span>当前生效</span>
+          <span class="badge">{active.meta.url ? '远程订阅' : active.local_source ? '本机同步' : '本地配置'}</span>
+          {#if expDate}
+            <span class="exp-pill num" class:expired={activeQuota?.days === 0}>{expDate}</span>
+          {/if}
+        </div>
+
+        {#if activeQuota && activeQuota.total > 0}
+          <div class="info-usage-row num">
+            <div class="info-usage-main">
+              <strong>{formatBytes(activeQuota.used)}</strong>
+              <span class="muted">/ {formatBytes(activeQuota.total)}</span>
+            </div>
+            <span class="info-usage-pct" class:warn={activeQuota.pct >= 85 && activeQuota.pct < 95} class:err={activeQuota.pct >= 95}>
+              {activeQuota.pctText} 已用
+            </span>
+          </div>
+          <div class="bar">
+            <div
+              class="bar-fill"
+              class:warn={activeQuota.pct >= 85 && activeQuota.pct < 95}
+              class:bad={activeQuota.pct >= 95}
+              style={`width:${activeQuota.width}%`}
+            ></div>
+          </div>
+          <div class="info-metrics num">
+            <div class="info-metric">
+              <span class="faint small">已上传</span>
+              <strong>{formatBytes(uploadBytes)}</strong>
+            </div>
+            <div class="info-metric">
+              <span class="faint small">已下载</span>
+              <strong>{formatBytes(downloadBytes)}</strong>
+            </div>
+            <div class="info-metric">
+              <span class="faint small">剩余流量</span>
+              <strong>{formatBytes(remainBytes)}</strong>
+            </div>
+          </div>
+        {:else}
+          <p class="muted small" style="margin:2px 0 0">该机场未返回流量配额信息。</p>
+        {/if}
+      </section>
+
+      <div class="info-stats num">
+        <div class="stat-tile">
+          <span class="faint small">可用节点</span>
+          <strong>{catalogStats.nodes > 0 ? catalogStats.nodes : '—'}</strong>
+        </div>
+        <div class="stat-tile">
+          <span class="faint small">策略组</span>
+          <strong>{catalogStats.groups > 0 ? catalogStats.groups : '—'}</strong>
+        </div>
+        <div class="stat-tile">
+          <span class="faint small">有效期</span>
+          <strong class={activeQuota?.days != null && activeQuota.days <= 3 ? 'err' : ''}>
+            {activeQuota?.days != null
+              ? activeQuota.days === 0
+                ? '已到期'
+                : `剩余 ${activeQuota.days} 天`
+              : '长期 / 未知'}
+          </strong>
+        </div>
+      </div>
+
+      <section class="info-group">
+        <div class="info-row">
+          <span class="info-k">来源类型</span>
+          <span class="info-v">{active.meta.url ? '远程订阅' : active.local_source ? '本机 VPN 同步' : '手动导入'}</span>
+        </div>
+
+        {#if active.meta.url}
+          <div class="info-row">
+            <span class="info-k">订阅链接</span>
+            <div class="info-v-copy">
+              <span class="mono ellipsis" title={active.meta.url}>{active.meta.url}</span>
+              <button
+                type="button"
+                class="copy-btn"
+                title="复制订阅链接"
+                aria-label="复制订阅链接"
+                onclick={() => void copyText(active!.meta.url!, '订阅链接', 'url')}
+              >
+                <Icon name={copiedField === 'url' ? 'check' : 'copy'} size={13} class={copiedField === 'url' ? 'pop-once' : ''} />
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        {#if active.local_source?.source_path}
+          <div class="info-row">
+            <span class="info-k">本地源文件</span>
+            <div class="info-v-copy">
+              <span class="mono ellipsis" title={active.local_source.source_path}>{active.local_source.source_path}</span>
+              <button
+                type="button"
+                class="copy-btn"
+                title="复制本地路径"
+                aria-label="复制本地路径"
+                onclick={() => void copyText(active!.local_source!.source_path, '本地路径', 'path')}
+              >
+                <Icon name={copiedField === 'path' ? 'check' : 'copy'} size={13} class={copiedField === 'path' ? 'pop-once' : ''} />
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        <div class="info-row">
+          <span class="info-k">最近更新</span>
+          <span class="info-v num">{formatUnixTime(active.meta.updated_at)}（{formatAgo(active.meta.updated_at)}）</span>
+        </div>
+
+        <div class="info-row">
+          <span class="info-k">当前版本</span>
+          <span class="info-v num">
+            {active.active_version ?? active.last_good ?? '—'} · 共 {active.versions.length} 个版本
+            {#if active.local_source?.pending_version}
+              <span class="badge soft-warn pending-pill">待应用 {active.local_source.pending_version}</span>
+            {/if}
+          </span>
+        </div>
+
+        {#if active.meta.user_agent}
+          <div class="info-row">
+            <span class="info-k">User-Agent</span>
+            <span class="info-v mono ellipsis" title={active.meta.user_agent}>{active.meta.user_agent}</span>
+          </div>
+        {/if}
+      </section>
+
+      {#if active.meta.last_error}
+        <div class="info-error">
+          <Icon name="alert" size={15} />
+          <span>{active.meta.last_error}</span>
+        </div>
+      {/if}
+
+      <div class="info-actions">
+        <button type="button" class="pill-tonal" onclick={() => (view = 'switch')}>
+          <Icon name="swap" size={14} />切换配置
+        </button>
+        <button type="button" class="pill-tonal" onclick={() => store.go('profiles')}>
+          <Icon name="settings" size={14} />管理与覆写
+        </button>
+        <button
+          type="button"
+          class="pill-primary"
+          disabled={refreshingActive || !!store.busy}
+          onclick={() => void refreshActive()}
+        >
+          <Icon name="refresh" size={14} class={refreshingActive ? 'spin' : ''} />刷新订阅
+        </button>
+      </div>
+    {/if}
+  </Drawer>
+{:else}
+  <Drawer title="配置" {onclose}>
+    {#snippet actions()}
+      <button
+        type="button"
+        title="刷新当前订阅"
+        aria-label="刷新当前订阅"
+        disabled={!active || refreshingActive || !!store.busy}
+        onclick={() => void refreshActive()}
+      >
+        <Icon name="refresh" size={15} class={refreshingActive ? 'spin' : ''} />
+      </button>
+      <button
+        type="button"
+        class={importOpen ? 'on' : ''}
+        title={importOpen ? '收起快速导入' : '快速导入订阅'}
+        aria-label="快速导入订阅"
+        aria-expanded={importOpen}
+        onclick={() => (importOpen = !importOpen)}
+      >
+        <Icon name={importOpen ? 'x' : 'plus'} size={15} />
+      </button>
+    {/snippet}
+
+    {#if importOpen || !myProfiles.length}
+      <section class="import-card">
+        <div class="row">
+          <strong class="card-label">快速导入订阅</strong>
+          <span class="spacer"></span>
+          <span class="muted small">订阅链接</span>
+        </div>
+        <input
+          placeholder="名称（可选），例如：我的机场"
+          aria-label="订阅名称"
+          bind:value={urlName}
+        />
+        <input
+          placeholder="https://… 订阅链接"
+          aria-label="订阅链接"
+          bind:value={urlValue}
+          onkeydown={(e) => {
+            if (e.key === 'Enter') void importUrl();
+          }}
+        />
+        <div class="row">
+          <span class="muted small">拉取校验后立即生效</span>
+          <span class="spacer"></span>
+          {#if importOpen && myProfiles.length}
+            <button type="button" class="ghost sm" onclick={() => (importOpen = false)}>取消</button>
+          {/if}
+          <button
+            type="button"
+            class="pill-primary sm-pill"
+            disabled={submitting || !urlValue.trim()}
+            onclick={() => void importUrl()}
+          >
+            <Icon name="download" size={13} />{submitting ? '导入中…' : '导入并生效'}
+          </button>
+        </div>
+      </section>
+    {/if}
+
+    {#if !myProfiles.length}
+      <div class="empty-card">
+        <span class="empty-icon"><Icon name="layers" size={22} /></span>
+        <strong>还没有已同步的订阅</strong>
+        <span class="muted small">粘贴订阅链接导入，或从下方「本机 VPN 待同步」中选择同步。</span>
+      </div>
+    {:else}
+      <div class="sw-list">
+        {#each myProfiles as p, idx (p.meta.id)}
+          {@const q = quotaOf(p.meta.userinfo)}
+          {@const expDate = expireDate(p.meta.userinfo?.expire)}
+          <button
+            type="button"
+            class="sw-item"
+            class:active={p.meta.active}
+            class:switching={busyId === p.meta.id}
+            style={`--i:${idx}`}
+            aria-current={p.meta.active ? 'true' : undefined}
+            disabled={!!store.busy || busyId !== null}
+            onclick={() => void activate(p.meta.id)}
+          >
+            <div class="sw-main">
+              <div class="sw-title-row">
+                <span class="sw-name ellipsis" title={p.meta.name}>{p.meta.name}</span>
+                {#if expDate}
+                  <span class="exp-pill num" class:expired={q?.days === 0}>{expDate}</span>
+                {/if}
+              </div>
+              <span class="sw-sub num">
+                {#if q && q.total > 0}
+                  {formatBytes(q.used)} / {formatBytes(q.total)}
+                {:else}
+                  {p.meta.url ? '远程订阅' : '本地配置'}
+                {/if}
+              </span>
+              {#if p.meta.last_error}
+                <span class="sw-err ellipsis" title={p.meta.last_error}>{p.meta.last_error}</span>
+              {/if}
+            </div>
+
+            <div class="sw-right">
+              <span class="sw-ago num">{formatAgo(p.meta.updated_at)}</span>
+              {#if busyId === p.meta.id}
+                <span class="sw-check spinning" aria-hidden="true">
+                  <Icon name="refresh" size={13} class="spin" />
+                </span>
+              {:else if p.meta.active}
+                <span class="sw-check" aria-hidden="true">
+                  <Icon name="check" size={13} stroke={2.4} class="pop-once" />
+                </span>
+              {/if}
+            </div>
+          </button>
+        {/each}
+      </div>
+    {/if}
+
+    {#if discoveredProfiles.length}
+      <div class="disc-section">
+        <button
+          type="button"
+          class="ghost sm disc-toggle"
+          aria-expanded={discoveredOpen}
+          onclick={() => (discoveredOpen = !discoveredOpen)}
+        >
+          <span class="chev" class:open={discoveredOpen}><Icon name="chevron" size={12} /></span>
+          <span>本机 VPN 待同步（{discoveredProfiles.length}）</span>
+        </button>
+        {#if discoveredOpen}
+          <div class="disc-list">
+            {#each discoveredProfiles as p (p.meta.id)}
+              <div class="disc-item">
+                <div class="sw-main">
+                  <span class="sw-name ellipsis" title={p.meta.name}>{p.meta.name}</span>
+                  <span class="sw-sub">本机发现</span>
+                </div>
+                <button
+                  type="button"
+                  class="pill-tonal sm-pill"
+                  disabled={!!store.busy || busyId !== null}
+                  onclick={() => void adoptOne(p.meta.id, p.meta.name)}
+                >
+                  同步
+                </button>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {/if}
+
+    <button type="button" class="drawer-foot-link" onclick={() => store.go('profiles')}>
+      管理全部配置、版本与覆写<Icon name="arrow-right" size={13} />
+    </button>
+  </Drawer>
+{/if}
 
 <style>
-  .import-card,
-  .active-card,
-  .p-card {
-    flex: none;
+  /* ---- minimalist p4-inspired switcher ---- */
+  .sw-list {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .sw-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 13px 15px;
+    border-radius: 16px;
     background: var(--card-2);
-    border: var(--border-width) solid var(--line);
-    border-radius: var(--radius-card);
-    padding: 10px 12px;
+    border: 1px solid transparent;
+    color: var(--text);
+    text-align: left;
+    white-space: normal;
+    animation: card-enter 0.24s var(--ease-spring) backwards;
+    animation-delay: calc(var(--i, 0) * 28ms);
+    transition:
+      background 0.16s var(--ease-spring),
+      border-color 0.16s var(--ease-spring),
+      transform 0.16s var(--ease-spring);
+  }
+
+  .sw-item:hover:not(:disabled) {
+    background: var(--card-hover);
+    transform: translateY(-1px);
+  }
+
+  .sw-item:active:not(:disabled) {
+    transform: scale(0.985);
+  }
+
+  .sw-item.active {
+    background: color-mix(in srgb, var(--primary-soft) 50%, var(--card-2));
+    border-color: var(--primary-ring);
+  }
+
+  .sw-item.active:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--primary-soft) 65%, var(--card-2));
+  }
+
+  .sw-item:disabled {
+    opacity: 0.72;
+  }
+
+  .sw-item.active:disabled {
+    opacity: 1;
+  }
+
+  .sw-main {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .sw-title-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
     min-width: 0;
   }
 
-  .import-card {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    border-color: var(--primary-ring);
-  }
-
-  .card-label {
-    font-size: calc(12.5px * var(--ui-scale));
-    font-weight: 600;
-    color: var(--text-strong);
-  }
-
-  .active-card {
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-    background: var(--card-2);
-    border-color: var(--primary-ring);
-    box-shadow: var(--glow);
-  }
-
-  .active-name {
-    font-size: calc(15px * var(--ui-scale));
+  .sw-name {
+    font-size: calc(14px * var(--ui-scale));
     font-weight: 650;
     color: var(--text-strong);
     min-width: 0;
   }
 
-  .quota {
+  .sw-sub {
+    font-size: calc(11.5px * var(--ui-scale));
+    color: var(--muted);
+  }
+
+  .sw-err {
+    font-size: calc(11px * var(--ui-scale));
+    color: var(--bad);
+  }
+
+  .sw-right {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .sw-ago {
+    font-size: calc(11.5px * var(--ui-scale));
+    color: var(--faint);
+    white-space: nowrap;
+  }
+
+  .sw-check {
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--primary);
+    color: var(--on-primary);
+    flex: none;
+  }
+
+  .sw-check.spinning {
+    background: var(--primary-soft);
+    color: var(--primary);
+  }
+
+  .exp-pill {
+    flex: none;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: calc(10.5px * var(--ui-scale));
+    font-weight: 600;
+    line-height: 1.25;
+    background: var(--primary-soft);
+    color: var(--primary);
+    white-space: nowrap;
+  }
+
+  .exp-pill.expired {
+    background: var(--bad-soft);
+    color: var(--bad);
+  }
+
+  /* ---- quick import card ---- */
+  .import-card {
+    flex: none;
     display: flex;
     flex-direction: column;
+    gap: 8px;
+    padding: 13px 14px;
+    border-radius: 18px;
+    background: var(--card-2);
+    border: 1px solid var(--primary-ring);
+  }
+
+  .card-label {
+    font-size: calc(12.5px * var(--ui-scale));
+    font-weight: 650;
+    color: var(--text-strong);
+  }
+
+  /* ---- discovered local configs ---- */
+  .disc-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 6px;
+    border-top: 1px dashed var(--line-strong);
+  }
+
+  .disc-toggle {
+    align-self: flex-start;
+    padding: 4px 8px;
     gap: 5px;
+    font-size: calc(11.5px * var(--ui-scale));
+  }
+
+  .disc-toggle:active:not(:disabled) {
+    transform: none;
+    opacity: 0.78;
+  }
+
+  .chev {
+    display: inline-flex;
+    transition: transform 0.16s var(--ease-spring);
+  }
+
+  .chev.open {
+    transform: rotate(180deg);
+  }
+
+  .disc-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .disc-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 14px;
+    border-radius: 16px;
+    background: var(--card-2);
+    border: 1px dashed var(--line-strong);
+  }
+
+  .drawer-foot-link {
+    align-self: center;
+    margin-top: 4px;
+    padding: 7px 14px;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--muted);
+    font-size: calc(12px * var(--ui-scale));
+    font-weight: 550;
+  }
+
+  .drawer-foot-link:hover:not(:disabled) {
+    background: var(--card-2);
+    color: var(--text);
+  }
+
+  .drawer-foot-link:active:not(:disabled) {
+    transform: none;
+    background: var(--card-hover);
+    color: var(--text-strong);
+  }
+
+  /* ---- current airport info view ---- */
+  .info-hero,
+  .info-stats,
+  .info-group {
+    animation: card-enter 0.26s var(--ease-spring) backwards;
+  }
+
+  .info-stats {
+    animation-delay: 45ms;
+  }
+
+  .info-group {
+    animation-delay: 90ms;
+  }
+
+  .info-hero {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 15px;
+    border-radius: 18px;
+    background: var(--card-2);
+    border: 1px solid var(--line);
+  }
+
+  .info-tags {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .info-usage-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .info-usage-main {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .info-usage-main strong {
+    font-size: calc(18px * var(--ui-scale));
+    font-weight: 700;
+    color: var(--text-strong);
+  }
+
+  .info-usage-main span {
+    font-size: calc(12.5px * var(--ui-scale));
+  }
+
+  .info-usage-pct {
+    font-size: calc(12px * var(--ui-scale));
+    font-weight: 650;
+    color: var(--primary);
+    white-space: nowrap;
+  }
+
+  .info-usage-pct.warn {
+    color: var(--warn);
   }
 
   .bar {
@@ -447,145 +853,222 @@
     height: 100%;
     border-radius: 999px;
     background: var(--primary);
-    transition: width 0.25s ease;
+    transition: width 0.25s var(--ease-spring);
   }
 
-  .list-head {
-    flex: none;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin: 2px 2px -2px;
-    min-width: 0;
+  .bar-fill.warn {
+    background: var(--warn);
   }
 
-  .empty-card {
-    flex: none;
+  .bar-fill.bad {
+    background: var(--bad);
+  }
+
+  .info-metrics {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    padding-top: 4px;
+  }
+
+  .info-metric {
     display: flex;
     flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    text-align: center;
-    padding: 30px 16px;
-    background: var(--card-2);
-    border-radius: var(--radius-card);
-  }
-
-  .empty-card strong {
-    font-size: calc(13px * var(--ui-scale));
-    color: var(--text-strong);
-  }
-
-  .empty-icon {
-    width: 46px;
-    height: 46px;
-    border-radius: 50%;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
+    gap: 2px;
+    padding: 8px 10px;
+    border-radius: 12px;
     background: var(--card);
-    color: var(--muted);
-    margin-bottom: 2px;
   }
 
-  /* ---- subscription rows inside the drawer ---- */
-  .p-card {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    transition: border-color 0.16s ease, background 0.16s ease;
-  }
-
-  .p-card:hover {
-    border-color: var(--line-strong);
-  }
-
-  .p-card.active {
-    border-color: var(--primary-ring);
-  }
-
-  .p-top {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-  }
-
-  .p-name {
-    font-size: calc(13px * var(--ui-scale));
+  .info-metric strong {
+    font-size: calc(12.5px * var(--ui-scale));
     font-weight: 650;
     color: var(--text-strong);
+  }
+
+  .info-stats {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 9px;
+  }
+
+  .stat-tile {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 11px 12px;
+    border-radius: 16px;
+    background: var(--card-2);
+    border: 1px solid var(--line);
+  }
+
+  .stat-tile strong {
+    font-size: calc(14px * var(--ui-scale));
+    font-weight: 650;
+    color: var(--text-strong);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .info-group {
+    border-radius: 18px;
+    background: var(--card-2);
+    border: 1px solid var(--line);
+    overflow: hidden;
+  }
+
+  .info-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 14px;
     min-width: 0;
-    flex: 0 1 auto;
   }
 
-  .p-top .spacer {
+  .info-row + .info-row {
+    border-top: 1px solid var(--line);
+  }
+
+  .info-k {
+    flex: none;
+    font-size: calc(12px * var(--ui-scale));
+    color: var(--muted);
+  }
+
+  .info-v {
+    min-width: 0;
+    text-align: right;
+    font-size: calc(12px * var(--ui-scale));
+    color: var(--text);
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .info-v-copy {
+    min-width: 0;
     flex: 1;
-  }
-
-  .p-top .round-btn {
-    width: 28px;
-    height: 28px;
-    background: var(--card);
-  }
-
-  .p-top .round-btn:hover:not(:disabled) {
-    background: var(--card-hover);
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    font-size: calc(11.5px * var(--ui-scale));
     color: var(--text);
   }
 
-  .p-top .badge {
+  .copy-btn {
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: none;
+    border-radius: 8px;
+    background: var(--card);
+    color: var(--muted);
     flex: none;
   }
 
-  .p-meta {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 4px 10px;
+  .copy-btn:hover:not(:disabled) {
+    background: var(--primary-soft);
+    color: var(--primary);
   }
 
-  .btn-activate {
-    background: var(--primary-soft);
-    border-color: transparent;
-    color: var(--primary);
+  .pending-pill {
+    font-size: calc(10px * var(--ui-scale));
+    padding: 1px 6px;
+  }
+
+  .info-error {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 11px 13px;
+    border-radius: 14px;
+    background: var(--bad-soft);
+    color: var(--bad);
+    font-size: calc(12px * var(--ui-scale));
+    line-height: 1.45;
+    word-break: break-word;
+  }
+
+  .info-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding-top: 2px;
+  }
+
+  .info-actions > button {
+    flex: 1 1 auto;
+  }
+
+  /* ---- shared pill buttons & empty state ---- */
+  .pill-primary,
+  .pill-tonal {
+    height: 36px;
+    padding: 0 14px;
+    border: none;
+    border-radius: 999px;
+    font-size: calc(12.5px * var(--ui-scale));
     font-weight: 600;
   }
 
-  .btn-activate:hover:not(:disabled) {
+  .sm-pill {
+    height: 30px;
+    padding: 0 12px;
+    font-size: calc(11.5px * var(--ui-scale));
+  }
+
+  .pill-primary {
     background: var(--primary);
     color: var(--on-primary);
   }
 
-  .disc-divider {
-    flex: none;
-    margin-top: 4px;
-    padding-top: 8px;
-    border-top: 1px solid var(--line);
+  .pill-primary:hover:not(:disabled) {
+    background: var(--primary-container);
+    color: var(--on-primary-container);
   }
 
-  .disc-toggle {
-    padding: 2px 4px;
-    gap: 4px;
-    color: var(--muted);
+  .pill-tonal {
+    background: var(--card-2);
+    color: var(--text);
   }
 
-  .chev {
+  .pill-tonal:hover:not(:disabled) {
+    background: var(--card-hover);
+    color: var(--text-strong);
+  }
+
+  .empty-card {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 8px;
+    padding: 28px 18px;
+    border-radius: 18px;
+    background: var(--card-2);
+    border: 1px dashed var(--line-strong);
+  }
+
+  .empty-icon {
+    width: 44px;
+    height: 44px;
+    border-radius: 14px;
     display: inline-flex;
-    transition: transform 0.16s ease;
+    align-items: center;
+    justify-content: center;
+    background: var(--primary-soft);
+    color: var(--primary);
   }
 
-  .chev.open {
-    transform: rotate(180deg);
-  }
-
-  .p-card.discovered {
-    border-style: dashed;
-    background: transparent;
-  }
-
-  .err {
-    color: var(--bad);
+  .empty-card strong {
+    font-size: calc(13.5px * var(--ui-scale));
+    font-weight: 650;
+    color: var(--text-strong);
   }
 </style>
