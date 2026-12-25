@@ -68,18 +68,31 @@ jobs:
             throw "Release tag $tag (version $ver) does not match Cargo.toml workspace version $wsV"
           }
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: '9.15.9'
-          run_install: false
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
-          cache: 'pnpm'
-          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+          node-version: '24.18.1'
+
+      - name: Setup pnpm
+        id: pnpm
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm install --global pnpm@11.25.0
+          if ($LASTEXITCODE -ne 0) { throw "npm install -g pnpm@11.25.0 failed (exit $LASTEXITCODE)" }
+          $version = (pnpm --version).Trim()
+          if ($LASTEXITCODE -ne 0 -or $version -ne '11.25.0') { throw "Expected pnpm 11.25.0, got '$version'" }
+          $store = (pnpm store path).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($store)) { throw 'Failed to resolve pnpm store path' }
+          "store=$store" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm.outputs.store }}
+          key: ${{ runner.os }}-pnpm-${{ hashFiles('apps/desktop/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -139,6 +152,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "pnpm install --frozen-lockfile failed (exit $LASTEXITCODE)" }
           pnpm run check
           if ($LASTEXITCODE -ne 0) { throw "pnpm run check failed (exit $LASTEXITCODE)" }
+          pnpm run build
+          if ($LASTEXITCODE -ne 0) { throw "pnpm run build failed (exit $LASTEXITCODE)" }
           pnpm test
           if ($LASTEXITCODE -ne 0) { throw "pnpm test failed (exit $LASTEXITCODE)" }
           git diff --exit-code -- pnpm-lock.yaml
