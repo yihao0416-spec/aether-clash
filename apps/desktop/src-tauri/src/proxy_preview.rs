@@ -26,7 +26,8 @@ pub struct Entry {
 pub fn load(workflow: &Workflow, id: &str) -> Result<ProxyPreview, String> {
     ProfileManager::validate_id(id).map_err(|error| error.to_string())?;
     let store = workflow.store_for(id);
-    let pending = workflow.local_source_for(id).and_then(|link| link.pending_version);
+    let pending = workflow.queued_version(id)
+        .or_else(|| workflow.local_source_for(id).and_then(|link| link.pending_version));
     let saved = store.read_state().or_else(|_| store.read_state_bak()).ok();
     let candidates = pending.into_iter().chain(saved.map(|state| state.last_good));
     let source = candidates

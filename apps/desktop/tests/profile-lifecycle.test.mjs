@@ -506,3 +506,12 @@ test('kernelStatusText and proxySwitchActive never report connected / proxy-on d
   assert.equal(proxySwitchActive(statusOf('running', 'direct', true), 'system_proxy'), false);
   assert.equal(kernelStatusText(null), '未连接');
 });
+
+test('remembered switches are independent of current connectivity', () => {
+  const offline = { ...statusOf('stopped', 'direct', false), preferred_mode: 'both' };
+  assert.equal(proxySwitchActive(offline, 'system_proxy'), true);
+  assert.equal(proxySwitchActive(offline, 'tun'), true);
+  assert.equal(isProxyEngaged(offline), false);
+  assert.equal(isProxyEngaged(statusOf('running', 'both')), true);
+  assert.equal(hasUsableVersion(makeProfile({ queued_version: 'v0001' })), true);
+});

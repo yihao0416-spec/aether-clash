@@ -32,7 +32,7 @@ export function isKernelTransitioning(status: CoreStatus | null | undefined): bo
  * while the kernel process is running.
  */
 export function isProxyEngaged(status: CoreStatus | null | undefined): boolean {
-  return isKernelServing(status) && (status?.mode === 'system_proxy' || status?.mode === 'tun');
+  return isKernelServing(status) && (status?.mode === 'system_proxy' || status?.mode === 'tun' || status?.mode === 'both');
 }
 
 /**
@@ -45,7 +45,9 @@ export function proxySwitchActive(
   status: CoreStatus | null | undefined,
   mode: 'system_proxy' | 'tun',
 ): boolean {
-  return status != null && isKernelServing(status) && status.mode === mode;
+  if (!status) return false;
+  const selected = isKernelServing(status) ? status.mode : status.preferred_mode;
+  return selected === mode || selected === 'both';
 }
 
 const KERNEL_PHASE_LABEL: Record<string, string> = {
@@ -78,7 +80,7 @@ export function canProbeProxyEgress(
 
 /** Whether this profile has a version that `reapply` can render. */
 export function hasUsableVersion(p: ProfileSummary): boolean {
-  return !!p.last_good || !!p.local_source?.pending_version;
+  return !!p.queued_version || !!p.last_good || !!p.local_source?.pending_version;
 }
 
 function isPendingDiscoveredLocal(p: ProfileSummary): boolean {
@@ -213,7 +215,9 @@ export function createProfileActions(deps: ProfileActionDeps) {
     }
     const status = deps.getStatus();
     const step = nextStepHint(status);
-    if (isProxyEngaged(status)) {
+    if (!isKernelServing(status)) {
+      deps.notify('info', `已选择「${displayName}」`, { detail: step.detail });
+    } else if (isProxyEngaged(status)) {
       deps.notify('ok', `${label}成功：代理已生效`, {
         detail: `「${displayName}」· 版本 ${r.version ?? '—'} · ${step.detail}`,
         badges: reportBadges(r),
@@ -437,7 +441,7 @@ export function createProfileActions(deps: ProfileActionDeps) {
       deps.notify('err', `刷新「${p.meta.name}」失败：${res.failure ?? '未知错误'}`);
       return false;
     }
-    if (res.r.outcome.ok && !wasActive) {
+    if (res.r.outcome.ok && !wasActive && isKernelServing(deps.getStatus())) {
       deps.setLastReport(res.r);
       const step = nextStepHint(deps.getStatus());
       deps.notify(
@@ -521,6 +525,7 @@ export type ProfileActions = ReturnType<typeof createProfileActions>;
 
 /** Human-readable label for the proxy mode. */
 export function proxyModeLabel(mode: ProxyMode | string | undefined): string {
+  if (mode === 'both') return '系统代理 + TUN';
   if (mode === 'system_proxy') return '系统代理';
   if (mode === 'tun') return 'TUN';
   return '直连';

@@ -1054,7 +1054,7 @@ class AppStore {
     const restarted =
       !wasRunning ||
       next.last_good !== prevLastGood ||
-      (prevMode !== next.mode && (prevMode === 'tun' || next.mode === 'tun'));
+      (prevMode === 'tun' || prevMode === 'both') !== (next.mode === 'tun' || next.mode === 'both');
     if (running && restarted) {
       this.sessionId += 1;
       // A new kernel process (not merely mode re-engage) may have new problems.
@@ -1130,7 +1130,7 @@ class AppStore {
         // Switching the active profile invalidates any acknowledged warning.
         this.resetHealthContext(true);
       }
-      await this.refreshProxyPreview();
+      await this.refreshProxyPreview(prevActive !== nextActive ? nextActive : this.proxyPreviewId);
     } catch {
       /* handled by caller when needed */
     }
@@ -1237,14 +1237,7 @@ class AppStore {
         const latestMap = result.map ?? this.proxies;
         const cleanName = stripFlagEmoji(name);
         if (group === GLOBAL_GROUP) {
-          if (this.ruleMode !== 'global') {
-            const switched = await this.setRuleMode('global');
-            message = switched
-              ? `已切回全局并切换到 ${cleanName}`
-              : `已切换到 ${cleanName}（当前非全局模式，可能未按预期生效）`;
-          } else {
-            message = `已切换到 ${cleanName}`;
-          }
+          message = `已选择 GLOBAL → ${cleanName}`;
         } else if (this.ruleMode === 'global') {
           const globalAll = latestMap[GLOBAL_GROUP]?.all ?? [];
           const routeTo = globalAll.includes(group)
@@ -1262,23 +1255,7 @@ class AppStore {
             message = `已切换「${group}」→ ${cleanName}`;
           }
         } else if (this.ruleMode === 'direct') {
-          const switched = await this.setRuleMode('rule');
-          const ruleEntry = resolveOutbound(latestMap, 'rule').entry;
-          if (
-            switched &&
-            ruleEntry &&
-            ruleEntry !== group &&
-            latestMap[ruleEntry]?.type === 'Selector' &&
-            (latestMap[ruleEntry]?.all ?? []).includes(group)
-          ) {
-            const routed = await switcher.pick(ruleEntry, group);
-            if (routed.status !== 'stale' && routed.status !== 'failed' && routed.map) {
-              this.applyProxies(routed.map);
-            }
-          }
-          message = switched
-            ? `已切回规则并切换「${group}」→ ${cleanName}`
-            : `已切换「${group}」→ ${cleanName}，但切回规则模式未完成`;
+          message = `已选择「${group}」→ ${cleanName}，当前为直连`;
         } else {
           const currentEntry = resolveOutbound(latestMap, 'rule').entry;
           if (
@@ -2087,23 +2064,20 @@ class AppStore {
     }
   }
 
-  /** Switch proxy mode (Direct / SystemProxy / Tun). */
-  async setMode(mode: 'direct' | 'system_proxy' | 'tun'): Promise<boolean> {
-    const res = await this.runExclusive('切换模式', async () => {
-      const r = await api.setMode(mode);
+  async setMode(mode: 'direct' | 'system_proxy' | 'tun', enabled = true): Promise<boolean> {
+    const res = await this.runExclusive('切换接入方式', async () => {
+      const r = await api.setMode(mode, enabled);
       await this.refreshStatus();
       return r;
     });
     if (!res) return false;
     if (res.ok) {
-      // `res.mode` is the mode that actually took effect (the backend converges
-      // to direct when the kernel lost the right to use a proxy).
-      if (res.mode === 'direct') {
-        this.notify('info', '已切换到直连（未开启系统代理 / TUN）', {
-          detail: '内核保持运行，但应用流量不会经过代理。',
-        });
+      if (!this.kernelIsRunning()) {
+        this.notify('info', res.mode === 'direct' ? '已关闭代理接入' : `已保存 ${modeLabel(res.mode)}，启动内核后生效`);
+      } else if (res.mode === 'direct') {
+        this.notify('info', '已关闭代理接入，内核保持运行');
       } else {
-        this.notify('ok', `已开启${modeLabel(res.mode)}`);
+        this.notify('ok', `当前接入方式为 ${modeLabel(res.mode)}`);
       }
     } else {
       this.notify('err', res.message ?? `切换到 ${modeLabel(mode)} 失败`);
@@ -2179,6 +2153,7 @@ class AppStore {
 }
 
 export function modeLabel(mode: string): string {
+  if (mode === 'both') return '系统代理 + TUN';
   return mode === 'direct' ? '直连' : mode === 'system_proxy' ? '系统代理' : mode === 'tun' ? 'TUN' : mode;
 }
 

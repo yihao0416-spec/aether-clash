@@ -82,6 +82,7 @@ pub fn prepare_tun_config_from_final_with_mode(
         .map_err(|e| format!("read {}: {e}", final_path.display()))?;
     let mut doc: Yaml =
         serde_yaml::from_str(&text).map_err(|e| format!("parse final.yaml: {e}"))?;
+    crate::kernel::use_bundled_rules(&mut doc, data_root);
     let Yaml::Mapping(map) = &mut doc else {
         return Err("final.yaml is not a mapping".to_string());
     };

@@ -5,10 +5,6 @@
 //!    the machine only reports [`KernelMachine::proxy_allowed`] when the kernel is
 //!    `Running` **and** a valid `last_good` version exists. The proxy mode machine
 //!    refuses to enable `SystemProxy`/`Tun` otherwise.
-//! 2. **Proxy mode machine** (`Direct / SystemProxy / Tun`) — `SystemProxy` and
-//!    `Tun` are mutually exclusive; every transition produces an ordered plan
-//!    (`Direct → SystemProxy → Tun` etc.) and can be aborted; when the kernel
-//!    leaves `Running` mid-flight the mode converges back to `Direct`.
 
 use serde::{Deserialize, Serialize};
 
@@ -180,6 +176,7 @@ pub enum ProxyMode {
     Direct,
     SystemProxy,
     Tun,
+    Both,
 }
 
 impl ProxyMode {
@@ -188,10 +185,29 @@ impl ProxyMode {
             ProxyMode::Direct => "direct",
             ProxyMode::SystemProxy => "system_proxy",
             ProxyMode::Tun => "tun",
+            ProxyMode::Both => "both",
         }
     }
 
-    /// Whether this mode needs the kernel `Running` + valid `last_good`.
+    pub fn system_proxy(self) -> bool {
+        matches!(self, Self::SystemProxy | Self::Both)
+    }
+
+    pub fn tun(self) -> bool {
+        matches!(self, Self::Tun | Self::Both)
+    }
+
+    pub fn with_switch(self, switch: Self, enabled: bool) -> Self {
+        let system = if switch == Self::SystemProxy { enabled } else { self.system_proxy() };
+        let tun = if switch == Self::Tun { enabled } else { self.tun() };
+        match (system, tun) {
+            (true, true) => Self::Both,
+            (true, false) => Self::SystemProxy,
+            (false, true) => Self::Tun,
+            (false, false) => Self::Direct,
+        }
+    }
+
     pub fn uses_proxy(self) -> bool {
         !matches!(self, ProxyMode::Direct)
     }
@@ -207,31 +223,22 @@ pub enum ModeAction {
     EnableTun,
 }
 
-/// Ordered plan for `from → to` (proposal §3.5 ④ "切换请求（A→B）").
-///
-/// Invariants: leaving `SystemProxy` always restores it first; leaving `Tun`
-/// always stops it first; the two are never enabled together.
 pub fn plan_mode_transition(from: ProxyMode, to: ProxyMode) -> Vec<ModeAction> {
     use ModeAction::*;
-    use ProxyMode::*;
-    if from == to {
-        return Vec::new();
-    }
     let mut plan = Vec::new();
-    match from {
-        SystemProxy => plan.push(RestoreSystemProxy),
-        Tun => plan.push(StopTun),
-        Direct => {}
+    let changing_kernel = from.tun() != to.tun();
+    if from.system_proxy() && (!to.system_proxy() || changing_kernel) {
+        plan.push(RestoreSystemProxy);
     }
-    match to {
-        SystemProxy => plan.push(EnableSystemProxy),
-        Tun => plan.push(EnableTun),
-        Direct => {}
+    if changing_kernel {
+        plan.push(if to.tun() { EnableTun } else { StopTun });
+    }
+    if to.system_proxy() && (!from.system_proxy() || changing_kernel) {
+        plan.push(EnableSystemProxy);
     }
     plan
 }
 
-/// Mutually exclusive proxy mode machine with an explicit in-flight transition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModeMachine {
     mode: ProxyMode,
@@ -312,7 +319,11 @@ impl ModeMachine {
         }
     }
 
-    /// Force back to `Direct` (e.g. after `on_kernel_state` returned `Some`).
+    pub fn clear_system_proxy(&mut self) {
+        self.pending = None;
+        self.mode = self.mode.with_switch(ProxyMode::SystemProxy, false);
+    }
+
     pub fn force_direct(&mut self) {
         self.pending = None;
         self.mode = ProxyMode::Direct;
@@ -324,6 +335,7 @@ impl ModeMachine {
 pub struct CoreStatus {
     pub kernel_state: KernelState,
     pub mode: ProxyMode,
+    pub preferred_mode: ProxyMode,
     pub proxy_allowed: bool,
     pub last_good_valid: bool,
     pub last_good: Option<String>,
@@ -335,6 +347,7 @@ impl CoreStatus {
         CoreStatus {
             kernel_state: kernel.state(),
             mode: mode.mode(),
+            preferred_mode: mode.mode(),
             proxy_allowed: kernel.proxy_allowed(),
             last_good_valid: kernel.last_good_valid(),
             last_good: kernel.last_good().map(str::to_string),
@@ -465,6 +478,12 @@ mod tests {
     fn plan_orders_restore_before_enable() {
         use ModeAction::*;
         use ProxyMode::*;
+        assert_eq!(SystemProxy.with_switch(Tun, true), Both);
+        assert_eq!(Both.with_switch(SystemProxy, false), Tun);
+        assert_eq!(Both.with_switch(Tun, false), SystemProxy);
+        assert_eq!(plan_mode_transition(Tun, Both), vec![EnableSystemProxy]);
+        assert_eq!(plan_mode_transition(Both, Tun), vec![RestoreSystemProxy]);
+        assert_eq!(plan_mode_transition(Both, SystemProxy), vec![RestoreSystemProxy, StopTun, EnableSystemProxy]);
         assert_eq!(plan_mode_transition(Direct, SystemProxy), vec![EnableSystemProxy]);
         assert_eq!(plan_mode_transition(Direct, Tun), vec![EnableTun]);
         assert_eq!(plan_mode_transition(SystemProxy, Direct), vec![RestoreSystemProxy]);

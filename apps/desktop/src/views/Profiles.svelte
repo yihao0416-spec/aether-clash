@@ -3,7 +3,7 @@
   import * as api from '../lib/ipc';
   import { partitionProfiles } from '../lib/ipc';
   import { store } from '../lib/store.svelte';
-  import { isProxyEngaged, isProfileServing } from '../lib/profile-lifecycle';
+  import { hasUsableVersion, isProxyEngaged, isProfileServing } from '../lib/profile-lifecycle';
   import {
     formatBytes,
     formatUnixTime,
@@ -591,14 +591,14 @@
         {@const isExpanded = !!detailsOpen[p.meta.id]}
         {@const expDate = expireDate(p.meta.userinfo?.expire)}
         {@const isServing = isProfileServing(p, store.status)}
-        {@const hasVersion = !!p.last_good || !!link?.pending_version}
+        {@const hasVersion = hasUsableVersion(p)}
         {@const cardDisabled = isServing || !!store.busy || store.backendSwitching || !!busyCardId}
         <article class="profile" class:active={p.meta.active} class:clickable={!isServing && !cardDisabled}>
           <button
             type="button"
             class="card-hit"
             disabled={cardDisabled}
-            title={isServing ? (isProxyEngaged(store.status) ? '当前代理使用中' : '当前配置运行中（直连未开代理）') : p.meta.active ? '当前配置未运行，点击启用' : `点击切换到「${p.meta.name}」`}
+            title={isServing ? (isProxyEngaged(store.status) ? '当前代理使用中' : '当前配置运行中（直连未开代理）') : p.meta.active ? '已选中，请点击电源键连接' : `点击切换到「${p.meta.name}」`}
             aria-label={isServing ? `${p.meta.name} 当前使用中` : `启用订阅 ${p.meta.name}`}
             onclick={() => activate(p.meta.id)}
           ></button>
@@ -614,7 +614,9 @@
                 {expDate}
               </span>
             {/if}
-            {#if link?.pending_version && p.last_good}
+            {#if p.queued_version}
+              <span class="badge tiny">待连接</span>
+            {:else if link?.pending_version && p.last_good}
               <span class="badge soft-warn tiny" title={`新版本 ${link.pending_version} 待应用`}>有更新</span>
             {:else if link?.pending_version}
               <span class="badge tiny" title={`版本 ${link.pending_version} 待启用`}>待启用</span>

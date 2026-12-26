@@ -465,6 +465,38 @@ const DEFAULT_GEO_UPDATE_INTERVAL: u64 = 24;
 /// Bounded readiness budget (after `/version` answers) for provider initial load.
 const PROVIDER_READY_BUDGET_SECS: u64 = 60;
 
+pub(crate) fn use_bundled_rules(doc: &mut Yaml, root: &Path) {
+    let Some(providers) = doc.get_mut("rule-providers").and_then(Yaml::as_mapping_mut) else {
+        return;
+    };
+    for (_, provider) in providers.iter_mut() {
+        if provider.get("type").and_then(Yaml::as_str) != Some("http") {
+            continue;
+        }
+        let Some(url) = provider.get("url").and_then(Yaml::as_str) else { continue };
+        let file = url.split(['?', '#']).next().unwrap_or_default().rsplit('/').next();
+        let behavior = provider.get("behavior").and_then(Yaml::as_str);
+        let rule = match (file, behavior) {
+            (Some("geoip-private.txt"), Some("ipcidr"))
+                if root.join("geoip.dat").is_file() && root.join("geoip.metadb").is_file() => "GEOIP,private,no-resolve",
+            (Some("geosite-openai.txt"), Some("domain"))
+                if root.join("geosite.dat").is_file() => "GEOSITE,openai",
+            _ => continue,
+        };
+        if let Some(path) = provider.get("path").and_then(Yaml::as_str) {
+            let path = Path::new(path);
+            if path.components().all(|component| matches!(component, std::path::Component::CurDir | std::path::Component::Normal(_)))
+                && root.join(path).metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+            {
+                continue;
+            }
+        }
+        *provider = serde_yaml::to_value(serde_json::json!({
+            "type": "inline", "behavior": "classical", "payload": [rule]
+        })).expect("string rule provider");
+    }
+}
+
 fn is_zero_geo_update_interval(doc: &Yaml) -> bool {
     doc.get("geo-update-interval")
         .and_then(Yaml::as_u64)
@@ -1859,8 +1891,9 @@ impl KernelManager {
         }
 
         // Derive staging config from candidate.
-        let candidate_doc: Yaml =
+        let mut candidate_doc: Yaml =
             serde_yaml::from_slice(final_yaml).map_err(|e| format!("parse candidate yaml: {e}"))?;
+        use_bundled_rules(&mut candidate_doc, &self.data_root);
         let secret = random_secret();
         let mut derived = derive_staging_config(&candidate_doc, ports, &secret)
             .map_err(|e| format!("derive staging config: {e}"))?;
@@ -2036,6 +2069,7 @@ impl KernelManager {
         let _ = aether_sys::restrict_dir_to_current_user(&runtime_dir);
         let text = std::fs::read_to_string(final_path).map_err(|e| format!("read final: {e}"))?;
         let mut doc: Yaml = serde_yaml::from_str(&text).map_err(|e| format!("parse final: {e}"))?;
+        use_bundled_rules(&mut doc, &self.data_root);
         let geo_zero = is_zero_geo_update_interval(&doc);
         if let Yaml::Mapping(map) = &mut doc {
             map.insert("mixed-port".into(), Yaml::Number(u64::from(mixed).into()));
@@ -2557,6 +2591,28 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn missing_geo_lists_use_inline_rules_and_preserve_cached_and_custom_sources() {
+        let root = temp_test_dir("geo-lists");
+        for file in ["geoip.dat", "geoip.metadb", "geosite.dat", "cached.txt"] {
+            std::fs::write(root.join(file), b"data").unwrap();
+        }
+        let mut doc: Yaml = serde_yaml::from_str(r#"
+rule-providers:
+  lan: {type: http, behavior: ipcidr, url: https://example.org/geoip-private.txt}
+  ai: {type: http, behavior: domain, url: https://example.org/geosite-openai.txt}
+  custom: {type: http, behavior: domain, url: https://example.org/other.txt}
+  saved: {type: http, behavior: domain, url: https://example.org/geosite-openai.txt, path: ./cached.txt}
+"#).unwrap();
+        use_bundled_rules(&mut doc, &root);
+        let providers = &doc["rule-providers"];
+        assert_eq!(providers["lan"]["payload"][0], "GEOIP,private,no-resolve");
+        assert_eq!(providers["ai"]["payload"][0], "GEOSITE,openai");
+        assert_eq!(providers["custom"]["type"], "http");
+        assert_eq!(providers["saved"]["type"], "http");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

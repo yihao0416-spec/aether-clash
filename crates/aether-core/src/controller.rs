@@ -377,6 +377,11 @@ impl ControllerClient {
         self.send_json("GET", "/providers/rules", None)
     }
 
+    pub fn refresh_rule_provider(&self, name: &str) -> CoreResult<()> {
+        let path = format!("/providers/rules/{}", encode_path_segment(name));
+        self.send("PUT", &path, None).map(|_| ())
+    }
+
     /// `GET /connections`.
     pub fn connections(&self) -> CoreResult<ConnectionsResponse> {
         self.send_json("GET", "/connections", None)
@@ -674,6 +679,16 @@ mod tests {
         assert!(p.proxies.contains_key("GLOBAL"));
         let prov = c.providers_proxies().unwrap();
         assert!(prov.providers.contains_key("p1"));
+    }
+
+    #[test]
+    fn refresh_rule_provider_escapes_the_provider_name() {
+        let controller = client(|request| {
+            assert_eq!(request.method, "PUT");
+            assert_eq!(request.path, "/providers/rules/my%20rules%2Fdaily");
+            json_resp(204, "")
+        });
+        controller.refresh_rule_provider("my rules/daily").unwrap();
     }
 
     #[test]

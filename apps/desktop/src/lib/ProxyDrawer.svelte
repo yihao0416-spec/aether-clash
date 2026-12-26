@@ -269,7 +269,7 @@
     {#if !kernelUp}
       <p class="hint">{store.proxyPreview?.missing_providers ? '订阅预览 · 部分远程节点暂无本地缓存' : '订阅预览'}</p>
     {:else if activeGroup.name === GLOBAL_GROUP && store.ruleMode !== 'global'}
-      <p class="hint">选择节点后切换为全局模式。</p>
+      <p class="hint">GLOBAL 的选择在全局模式下生效，出站模式可单独切换。</p>
     {/if}
     {#each [activeGroup] as g (g.name)}
       {@const members = groupMembers(g)}

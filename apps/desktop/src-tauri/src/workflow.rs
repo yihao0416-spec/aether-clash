@@ -115,6 +115,7 @@ pub struct Workflow {
     pub profiles: ProfileManager,
     pub kernel: KernelManager,
     commit_lock: Mutex<()>,
+    manual_start: bool,
 }
 
 impl Workflow {
@@ -125,7 +126,23 @@ impl Workflow {
             profiles,
             kernel,
             commit_lock: Mutex::new(()),
+            manual_start: false,
         }
+    }
+
+    pub fn with_manual_start(mut self) -> Self {
+        self.manual_start = true;
+        self
+    }
+
+    fn offline(&self) -> bool {
+        self.manual_start && self.kernel.active_kernel() == crate::kernel::ActiveKernel::None
+    }
+
+    pub fn queued_version(&self, id: &str) -> Option<VersionId> {
+        let path = self.profiles.profile_dir(id).join("queued-version");
+        let version = std::fs::read_to_string(path).ok()?;
+        VersionId::parse(version.trim()).ok()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -424,6 +441,16 @@ impl Workflow {
         // pending_version is kept so retrying reapply tries the same pending
         // content again; a missing/corrupt pending version is an explicit error
         // (sync_local_file heals it) rather than silently running last_good.
+        if let Some(version) = self.queued_version(profile_id) {
+            if !store.version_is_usable(version) {
+                return fail(profile_id, "待启用配置损坏，请刷新订阅".to_string());
+            }
+            let source = match store.read_version_file(version, "source.yaml") {
+                Ok(source) => source,
+                Err(error) => return fail(profile_id, error.to_string()),
+            };
+            return self.write_and_apply(profile_id, &source, None, force_restart, override_choice);
+        }
         if let Some(mut link) = link {
             if let Some(pending) = link.pending_version {
                 if !store.version_is_usable(pending) {
@@ -445,7 +472,7 @@ impl Workflow {
                 };
                 let report =
                     self.write_and_apply(profile_id, &bytes, None, force_restart, override_choice);
-                if report.outcome.ok {
+                if report.outcome.ok && !self.offline() {
                     let applied = report
                         .version
                         .as_deref()
@@ -955,6 +982,8 @@ impl Workflow {
             .is_some();
         let last_good_candidate = if has_pending_local {
             None
+        } else if let Some(queued) = self.queued_version(profile_id) {
+            store.version_is_usable(queued).then_some(queued)
         } else {
             match store.read_state() {
                 Ok(state)
@@ -1093,6 +1122,33 @@ impl Workflow {
 
         // Intentional kernel restart in progress: the background health monitor
         // must not treat the restart window as an unexpected exit.
+        let queue_path = self.profiles.profile_dir(profile_id).join("queued-version");
+        if !force_restart && self.offline() {
+            let local_pending = self.local_source_for(profile_id).and_then(|link| link.pending_version);
+            if local_pending.is_none() {
+                if let Err(error) = aether_core::profile::store::atomic_write(
+                    &queue_path, version_id.to_string().as_bytes(),
+                ) {
+                    return fail(profile_id, format!("保存待启用配置失败：{error}"));
+                }
+            }
+            if let Err(error) = self.profiles.set_active(profile_id) {
+                return fail(profile_id, format!("保存当前配置失败：{error}"));
+            }
+            return UpdateReport {
+                profile_id: profile_id.to_string(),
+                version: Some(version_id.to_string()),
+                kind: Some(rendered.kind),
+                outcome: ApplyOutcome {
+                    ok: true,
+                    version: Some(version_id.to_string()),
+                    gates: Vec::new(),
+                    error: None,
+                    rollback_failed: false,
+                },
+                error: None,
+            };
+        }
         let _tg = self.kernel.begin_transition();
 
         // Both new versions and reused `last_good` run the exact same staging +
@@ -1127,6 +1183,11 @@ impl Workflow {
         // Keep outcome.ok / error / outcome.error consistent for callers that
         // check either field (frontend checks outcome.ok, some backend paths
         // historically checked error.is_none()).
+        if ok && queue_path.exists() {
+            if let Err(cleanup) = std::fs::remove_file(&queue_path) {
+                error = Some(format!("清除待启用状态失败：{cleanup}"));
+            }
+        }
         let mut outcome = outcome;
         if let Some(err) = &error {
             outcome.ok = false;
@@ -1310,7 +1371,7 @@ impl Workflow {
         let Some(meta) = chosen else {
             return fail("", "no profile configured".to_string());
         };
-        self.reapply_locked(&meta.id, force_restart, None)
+        self.reapply_locked(&meta.id, force_restart || self.offline(), None)
     }
 
     fn has_usable_last_good(&self, meta: &ProfileMeta) -> bool {
@@ -1323,6 +1384,9 @@ impl Workflow {
 
     fn profile_has_usable_source(&self, meta: &ProfileMeta) -> bool {
         let store = self.store_for(&meta.id);
+        if let Some(version) = self.queued_version(&meta.id) {
+            return store.version_is_usable(version);
+        }
         if let Ok(Some(link)) = read_local_source_link(&self.profiles.profile_dir(&meta.id)) {
             if let Some(pending) = link.pending_version {
                 if store.version_is_usable(pending) {
@@ -1547,7 +1611,7 @@ impl Workflow {
             // Kernel is running the candidate override, but override.yaml could
             // not be updated: converge the kernel back to the stored override so
             // disk and runtime do not silently diverge.
-            let rollback = self.reapply_locked(profile_id, true, None);
+            let rollback = self.reapply_locked(profile_id, !self.offline(), None);
             let extra = if rollback.outcome.ok {
                 String::new()
             } else {
@@ -1708,6 +1772,24 @@ mod tests {
         let data = tmp.path().join("data");
         let km = KernelManager::new(data.clone(), tmp.path().join("mihomo.exe"));
         (tmp, Workflow::new(data, km))
+    }
+
+    #[test]
+    fn offline_selection_queues_the_latest_source_without_confirming_or_starting() {
+        let (_root, workflow) = local_workflow("offline");
+        let workflow = workflow.with_manual_start();
+        for node in ["first", "second"] {
+            let report = workflow.import_pasted("sub", "Sub", &clash_with_node(node), None);
+            assert!(report.outcome.ok, "{:?}", report.error);
+            let queued = workflow.queued_version("sub").unwrap();
+            let store = workflow.store_for("sub");
+            assert!(store.read_state().is_err());
+            let bytes = store.read_version_file(queued, "source.yaml").unwrap();
+            assert!(String::from_utf8_lossy(&bytes).contains(node));
+        }
+        assert!(workflow.switch_profile("sub").outcome.ok);
+        assert_eq!(workflow.kernel.active_kernel(), ActiveKernel::None);
+        assert_eq!(active_ids(&workflow), vec!["sub"]);
     }
 
     #[test]

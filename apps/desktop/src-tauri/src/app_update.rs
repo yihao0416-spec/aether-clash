@@ -541,7 +541,7 @@ impl AppUpdater {
             None,
             &mut update_progress,
         );
-        if resp.is_err() && !cancel_token.load(Ordering::SeqCst) && !is_stale(self) {
+        if !matches!(resp, Ok((200, _, _))) && !is_stale(self) {
             if let Some(p) = proxy {
                 resp = getter.get_raw_with_progress(
                     url,
@@ -552,6 +552,14 @@ impl AppUpdater {
                     &mut update_progress,
                 );
             }
+        }
+        if !matches!(resp, Ok((200, _, _))) && !is_stale(self)
+            && url == release_archive_url(version) && is_safe_version_string(version)
+        {
+            resp = github_asset(Some(version), MAX_APP_ARCHIVE_BYTES, proxy, |downloaded, _| {
+                update_progress(downloaded, expected_size)
+            })
+                .map(|bytes| (200, Vec::new(), bytes));
         }
 
         if is_stale(self) {
@@ -899,7 +907,7 @@ impl AppUpdater {
         ];
         let getter = WinHttpGet;
         let should_fallback = |res: &Result<(u16, Vec<(String, String)>, Vec<u8>), String>| {
-            matches!(res, Err(_) | Ok((502 | 503 | 504, _, _)))
+            matches!(res, Err(_) | Ok((403 | 429 | 502 | 503 | 504, _, _)))
         };
         let first = match proxy {
             Some(p) => getter.get_raw_capped_via(url, &headers, timeout_ms, max_body, Some(p)),
@@ -937,18 +945,26 @@ impl AppUpdater {
                 }
                 return Ok(Some(m));
             }
-            Ok((404, _)) => {}
-            Ok((status, _)) => return Err(format!("latest.json 返回 HTTP {status}")),
-            Err(_) => {}
+            _ => {}
         }
 
-        let (status, body) = self.http_get_with_fallback(
+        let api = self.http_get_with_fallback(
             &self.api_latest_url,
             "application/vnd.github+json",
             8_000,
             proxy,
             8 * 1024 * 1024,
-        )?;
+        );
+        if self.manifest_url == DEFAULT_MANIFEST_URL && !matches!(api, Ok((200, _))) {
+            let body = github_asset(None, 8 * 1024 * 1024, proxy, |_, _| true)?;
+            let mut manifest = parse_latest_json(&String::from_utf8_lossy(&body))?;
+            if manifest.download_url != release_archive_url(&manifest.version) {
+                return Err("更新包与仓库发布版本不匹配".to_string());
+            }
+            self.complete_manifest_sha256(&mut manifest, proxy)?;
+            return Ok(Some(manifest));
+        }
+        let (status, body) = api?;
         if status == 404 {
             return Ok(None);
         }
@@ -1024,6 +1040,88 @@ impl AppUpdater {
                 .to_string(),
         )
     }
+}
+
+fn release_archive_url(version: &str) -> String {
+    format!("https://github.com/yihao0416-spec/aether-clash/releases/download/v{version}/{DEFAULT_ZIP_ASSET_NAME}")
+}
+
+fn github_asset(
+    version: Option<&str>,
+    limit: usize,
+    proxy: Option<&str>,
+    mut progress: impl FnMut(u64, u64) -> bool,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut command = Command::new("gh");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    if let Some(endpoint) = proxy {
+        let endpoint = endpoint.trim_start_matches("http://");
+        if let Ok(address) = endpoint.parse::<std::net::SocketAddr>() {
+            if address.ip().is_loopback() {
+                command.env("HTTPS_PROXY", format!("http://{address}"));
+            }
+        }
+    }
+    command.args(["release", "download", "--repo", "github.com/yihao0416-spec/aether-clash"]);
+    if let Some(version) = version {
+        command.arg(format!("v{version}")).args(["-p", DEFAULT_ZIP_ASSET_NAME]);
+    } else {
+        command.args(["-p", "latest.json"]);
+    }
+    let mut child = command.args(["-O", "-"])
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
+        .spawn().map_err(|_| "无法匿名访问发布包。请安装 GitHub CLI 并用有仓库权限的账号执行 gh auth login。".to_string())?;
+    let output = child.stdout.take().expect("piped stdout");
+    let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&received);
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut stream = output.take(limit as u64 + 1);
+        let mut buffer = [0u8; 32768];
+        loop {
+            let count = stream.read(&mut buffer)?;
+            if count == 0 { break; }
+            bytes.extend_from_slice(&buffer[..count]);
+            counter.store(bytes.len(), Ordering::Relaxed);
+        }
+        Ok::<_, std::io::Error>(bytes)
+    });
+    let timeout = std::time::Duration::from_secs(if version.is_some() { 90 } else { 20 });
+    let mut last_change = std::time::Instant::now();
+    let mut previous = 0;
+    let success = loop {
+        let downloaded = received.load(Ordering::Relaxed);
+        if downloaded != previous {
+            previous = downloaded;
+            last_change = std::time::Instant::now();
+        }
+        if last_change.elapsed() >= timeout || !progress(downloaded as u64, 0) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("GitHub 下载已取消或超时".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let bytes = reader.join().ok().and_then(Result::ok)
+        .filter(|bytes| success && !bytes.is_empty() && bytes.len() <= limit)
+        .ok_or("无法读取 GitHub 发布包，请检查网络及 gh auth status，确认账号有权访问私有仓库。")?;
+    Ok(bytes)
 }
 
 fn clear_download_fields(s: &mut UpdaterInner) {
@@ -3044,6 +3142,38 @@ mod tests {
         zip.extend_from_slice(&(comment.len() as u16).to_le_bytes());
         zip.extend_from_slice(comment);
         zip
+    }
+
+    #[test]
+    #[ignore = "requires GitHub Release access"]
+    fn live_release_check_and_download_without_applying() {
+        let base = TempDir::new("live-update");
+        let install = base.path().join("install");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(install.join("AetherClash.exe"), b"MZ").unwrap();
+        let mut updater = AppUpdater::new(base.path().join("data"), install);
+        updater.current_version = "0.0.1".into();
+        let updater = Arc::new(updater);
+        let check = updater.check_for_updates(None);
+        assert_eq!(check.status, "available", "{}", check.error);
+        println!("release v{} ({} bytes)", check.latest_version, check.total_bytes);
+        updater.start_download(None).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1200);
+        let mut percent = 0;
+        loop {
+            let current = updater.snapshot();
+            if current.total_bytes == check.total_bytes && current.percent >= percent + 10 {
+                percent = current.percent;
+                println!("received {} bytes", current.downloaded_bytes);
+            }
+            if current.status != "downloading" {
+                assert_eq!(current.status, "ready", "{}", current.error);
+                assert_eq!(current.verified_sha256, check.expected_sha256);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
     }
 
     #[test]

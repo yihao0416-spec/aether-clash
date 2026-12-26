@@ -53,7 +53,6 @@ import { DELAY_TIMEOUT_MS } from '../lib/ipc';
   ] as const;
   type ServiceId = (typeof SERVICES)[number]['id'];
 
-  let starting = $state(false);
   /**
    * `{ key, ms }` per service. `key` is the exit the delay was measured
    * through (kernel session + node), so a reply that arrives after the
@@ -652,42 +651,18 @@ import { DELAY_TIMEOUT_MS } from '../lib/ipc';
     return DASH_CARDS.find((c) => c.id === id)?.label ?? id;
   }
 
-  /** Flip one of the two "top level" proxy switches (system proxy / TUN). */
   async function toggleProxySwitch(kind: 'system_proxy' | 'tun', el: HTMLInputElement): Promise<void> {
-    // The store serialises kernel / proxy state changes (`runExclusive`): a
-    // second click while the first waits for an administrator prompt is refused
-    // there, so this only has to guard its own start-then-switch sequence.
-    if (starting || store.busy || store.backendSwitching) {
-      el.checked = store.status?.mode === kind;
-      return;
-    }
-    const active = store.status?.mode === kind;
     try {
-      if (active) {
-        await store.setMode('direct');
-        return;
-      }
-      if (!store.kernelIsRunning()) {
-        starting = true;
-        await store.kernelStart();
-        starting = false;
-      }
-      if (store.kernelIsRunning()) {
-        await store.setMode(kind);
-      } else {
-        if (store.status?.kernel_state !== 'stopped' && store.status?.kernel_state !== 'failed') {
-          store.notify('err', '内核尚未就绪，请稍候重试');
-        }
+      if (!store.busy && !store.backendSwitching && !kernelBusy) {
+        await store.setMode(kind, el.checked);
       }
     } finally {
-      // The checkbox is a controlled input: mirror the authoritative mode so a
-      // failed switch never leaves the UI showing "on".
       el.checked = proxySwitchActive(store.status, kind);
     }
   }
 
   async function toggleKernel(): Promise<void> {
-    if (store.busy || store.backendSwitching || starting || kernelBusy) return;
+    if (store.busy || store.backendSwitching || kernelBusy) return;
     if (kernelRunning) await store.kernelStop();
     else await store.kernelStart();
   }
@@ -1337,18 +1312,18 @@ import { DELAY_TIMEOUT_MS } from '../lib/ipc';
                 type="button"
                 class="hero-orb"
                 class:on={kernelRunning}
-                class:busy={(kernelBusy || starting) && !kernelRunning}
-                title={kernelRunning ? (proxyEngaged ? '停止内核' : '停止内核（当前直连未开代理）') : kernelBusy || starting ? '正在切换状态…' : '启动内核'}
+                class:busy={(kernelBusy) && !kernelRunning}
+                title={kernelRunning ? (proxyEngaged ? '停止内核' : '停止内核（当前直连未开代理）') : kernelBusy ? '正在切换状态…' : '启动内核'}
                 aria-label={kernelRunning ? '停止内核' : '启动内核'}
                 aria-pressed={kernelRunning}
-                disabled={!!store.busy || starting || kernelBusy || store.backendSwitching}
+                disabled={!!store.busy || kernelBusy || store.backendSwitching}
                 onclick={toggleKernel}
               >
                 <svg class="orb-svg" viewBox="0 0 100 100" aria-hidden="true">
                   <g class="orb-rot" class:spinning={orbSpinning}>
                     <path class="orb-shape" d={orbWavePath} />
                   </g>
-                  {#if kernelBusy || starting}
+                  {#if kernelBusy}
                     <circle class="orb-busy-arc" cx="50" cy="50" r="42" />
                   {/if}
                   <circle
@@ -1362,7 +1337,7 @@ import { DELAY_TIMEOUT_MS } from '../lib/ipc';
                 <span
                   class="orb-glyph"
                   class:core-active={orbCoreActive}
-                  class:busy={kernelBusy || starting}
+                  class:busy={kernelBusy}
                 >
                   <Icon name="power" size={23} stroke={2.15} />
                 </span>
@@ -1541,10 +1516,10 @@ import { DELAY_TIMEOUT_MS } from '../lib/ipc';
             <span class="muted small">
               {#if kernelBusy}
                 {stateLabel}…
+              {:else if sysProxyOn && !kernelRunning}
+                待启动内核
               {:else if sysProxyOn}
                 已开启 · 端口 {store.metrics?.mixed_port ?? '—'}
-              {:else if tunOn}
-                已让位虚拟网卡
               {:else}
                 已关闭
               {/if}
@@ -1554,7 +1529,7 @@ import { DELAY_TIMEOUT_MS } from '../lib/ipc';
             <input
               type="checkbox"
               checked={sysProxyOn}
-              disabled={!!store.busy || starting || kernelBusy || store.backendSwitching}
+              disabled={!!store.busy || kernelBusy || store.backendSwitching}
               aria-label="系统代理开关"
               onchange={(e) => toggleProxySwitch('system_proxy', e.currentTarget as HTMLInputElement)}
             />
@@ -1565,14 +1540,14 @@ import { DELAY_TIMEOUT_MS } from '../lib/ipc';
           <div class="compact-text">
             <strong>虚拟网卡</strong>
             <span class="muted small">
-              {kernelBusy ? `${stateLabel}…` : tunOn ? '已开启' : '已关闭'}
+              {kernelBusy ? `${stateLabel}…` : !tunOn ? '已关闭' : kernelRunning ? '已开启' : '待启动内核'}
             </span>
           </div>
           <label class="switch">
             <input
               type="checkbox"
               checked={tunOn}
-              disabled={!!store.busy || starting || kernelBusy || store.backendSwitching}
+              disabled={!!store.busy || kernelBusy || store.backendSwitching}
               aria-label="TUN 模式开关"
               onchange={(e) => toggleProxySwitch('tun', e.currentTarget as HTMLInputElement)}
             />

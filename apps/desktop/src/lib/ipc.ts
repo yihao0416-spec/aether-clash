@@ -21,7 +21,7 @@ export type KernelState =
   | 'rolling_back'
   | 'failed';
 
-export type ProxyMode = 'direct' | 'system_proxy' | 'tun';
+export type ProxyMode = 'direct' | 'system_proxy' | 'tun' | 'both';
 
 export type RuleMode = 'rule' | 'global' | 'direct';
 
@@ -38,6 +38,7 @@ export interface AppInfo {
 export interface CoreStatus {
   kernel_state: KernelState;
   mode: ProxyMode;
+  preferred_mode?: ProxyMode;
   proxy_allowed: boolean;
   last_good_valid: boolean;
   last_good: string | null;
@@ -91,6 +92,7 @@ export interface ProfileSummary {
   versions: string[];
   active_version: string | null;
   last_good: string | null;
+  queued_version?: string | null;
   /** Link to the VPN/local config file this profile was detected from. */
   local_source: LocalSourceLink | null;
 }
@@ -676,8 +678,8 @@ export function getRuleMode(): Promise<RuleMode> {
 // Proxy mode / system integration
 // ---------------------------------------------------------------------------
 
-export function setMode(mode: ProxyMode): Promise<ModeResult> {
-  return invoke<ModeResult>('set_mode', { mode });
+export function setMode(mode: ProxyMode, enabled: boolean): Promise<ModeResult> {
+  return invoke<ModeResult>('set_mode', { mode, enabled });
 }
 
 export function resetProxy(force: boolean): Promise<string> {

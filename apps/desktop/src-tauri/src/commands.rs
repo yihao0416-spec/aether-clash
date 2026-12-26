@@ -49,6 +49,7 @@ pub struct ProfileSummary {
     pub meta: ProfileMeta,
     pub versions: Vec<String>,
     pub active_version: Option<String>,
+    pub queued_version: Option<String>,
     pub last_good: Option<String>,
     /// Local-file link when the profile was imported from a file the user chose.
     pub local_source: Option<LocalSourceLink>,
@@ -143,7 +144,11 @@ pub fn app_info(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> App
 pub fn core_status(state: tauri::State<'_, AppState>) -> CoreStatus {
     let kernel = state.kernel_machine();
     let mode = state.mode_machine();
-    CoreStatus::from_machines(&kernel, &mode)
+    let mut status = CoreStatus::from_machines(&kernel, &mode);
+    drop(mode);
+    drop(kernel);
+    status.preferred_mode = state.prefs_snapshot().last_mode;
+    status
 }
 
 /// Which proxy mode a **background** switch is currently heading for, if any.
@@ -186,6 +191,7 @@ pub async fn list_profiles(app: tauri::AppHandle) -> Result<Vec<ProfileSummary>,
                 Err(_) => (None, None),
             };
             out.push(ProfileSummary {
+                queued_version: wf.queued_version(&meta.id).map(|version| version.to_string()),
                 meta,
                 versions,
                 active_version,
@@ -505,16 +511,41 @@ pub async fn reapply_profile(app: tauri::AppHandle, id: String) -> Result<Update
 // Kernel
 // ---------------------------------------------------------------------------
 
+pub(crate) fn start_with_preferences(state: &AppState, id: Option<&str>) -> Result<UpdateReport, String> {
+    let attempted_exe = state.workflow.kernel.kernel_exe();
+    let mut report = match id {
+        Some(id) => state.workflow.reapply_override_forced(id),
+        None => state.workflow.ensure_running(),
+    };
+    if !report.outcome.ok && crate::recover_failed_kernel_after_launch(state, &attempted_exe) {
+        report.outcome.ok = true;
+        report.outcome.error = None;
+        report.error = None;
+    }
+    attach_obs_after_locked(state, &report);
+    if report.outcome.ok {
+        let target = state.prefs_snapshot().last_mode;
+        if target != state.mode_machine().mode() {
+            if let Err(error) = crate::modes::switch_mode_with_lock_held(state, target) {
+                if target.system_proxy() && target.tun() {
+                    let _ = crate::modes::switch_mode_with_lock_held(state, aether_core::state::ProxyMode::SystemProxy);
+                }
+                return Err(format!("代理接入未完全生效：{error}"));
+            }
+        }
+    }
+    Ok(report)
+}
+
 #[tauri::command]
 pub async fn kernel_start(app: tauri::AppHandle, id: String) -> Result<UpdateReport, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<UpdateReport, String> {
         let state = app.state::<AppState>();
         let _op = begin_runtime_op(&state)?;
-        let report = state.workflow.reapply_override(&id);
-        attach_obs_after_locked(&state, &report);
+        let report = start_with_preferences(&state, Some(&id));
         crate::request_tray_sync(&app);
         notify_state_changed(&app);
-        Ok(report)
+        report
     })
     .await
     .map_err(|e| format!("后台任务失败：{e}"))?
@@ -677,7 +708,7 @@ pub async fn kernel_health_check(app: tauri::AppHandle) -> Result<Option<String>
         if crate::modes::kernel_health_problem(&state) {
             return Some("内核似乎已异常退出，正在自动恢复系统代理…".to_string());
         }
-        uninitialized_rule_provider_warning(state.inner())
+        uninitialized_rule_provider_warning(&app, state.inner())
     })
     .await
     .map_err(|e| format!("后台任务失败：{e}"))
@@ -692,7 +723,7 @@ const RULE_PROVIDER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// Read-only: never restarts the kernel, never changes network/proxy mode, and
 /// holds `mode_op` only non-blockingly so an in-flight mode/profile transition
 /// is never raced (and never waited on).
-fn uninitialized_rule_provider_warning(state: &AppState) -> Option<String> {
+fn uninitialized_rule_provider_warning(app: &tauri::AppHandle, state: &AppState) -> Option<String> {
     if !rule_provider_gate_ready(state) {
         return None;
     }
@@ -702,9 +733,37 @@ fn uninitialized_rule_provider_warning(state: &AppState) -> Option<String> {
     }
     let (port, secret) = state.workflow.kernel.controller_info()?;
     let client =
-        aether_core::controller::ControllerClient::new(port, secret, RULE_PROVIDER_PROBE_TIMEOUT)
+        aether_core::controller::ControllerClient::new(port, &secret, RULE_PROVIDER_PROBE_TIMEOUT)
             .ok()?;
-    probe_rule_provider_warning(&client)
+    let config = client.get_configs().ok()?;
+    if !is_rule_mode_config(&config) {
+        return None;
+    }
+    let providers = client.rule_providers().ok()?.providers;
+    let warning = uninitialized_rule_provider_message(&providers)?;
+    let mut retry = state.rule_retry.lock().unwrap_or_else(|error| error.into_inner());
+    if retry.is_some_and(|(previous, time)| previous == port && time.elapsed().as_secs() < 60) {
+        return Some(warning);
+    }
+    *retry = Some((port, std::time::Instant::now()));
+    drop(retry);
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Ok(repair) = aether_core::controller::ControllerClient::new(
+            port, secret, std::time::Duration::from_secs(12),
+        ) else { return };
+        for (name, _) in providers.iter().filter(|(_, entry)| is_uninitialized_http_rule_provider(entry)).take(4) {
+            let Some(state) = handle.try_state::<AppState>() else { break };
+            if !rule_provider_gate_ready(&state)
+                || state.workflow.kernel.controller_info().map(|info| info.0) != Some(port)
+                || state.workflow.kernel.desired_rule_mode() != "rule"
+            {
+                break;
+            }
+            let _ = repair.refresh_rule_provider(name);
+        }
+    });
+    Some(warning)
 }
 
 fn rule_provider_gate_ready(state: &AppState) -> bool {
@@ -736,6 +795,7 @@ fn rule_provider_probe_allowed(
         && kernel_state == aether_core::state::KernelState::Running
 }
 
+#[cfg(test)]
 fn probe_rule_provider_warning(
     client: &aether_core::controller::ControllerClient,
 ) -> Option<String> {
@@ -815,7 +875,7 @@ fn uninitialized_rule_provider_message(
     // Privacy: deliberately contains only the count — never provider names,
     // source URLs, or raw controller errors.
     Some(format!(
-        "有 {count} 个在线规则集未加载，部分流量可能直连或走错节点。请检查网络，恢复连接后在仪表盘点击电源键“停止内核”再“启动内核”（或退出应用后重新启动）以重新加载规则。"
+        "有 {count} 个在线规则集尚未加载，部分分流可能受影响。正在自动重试，请检查规则源和网络连接。"
     ))
 }
 
@@ -873,7 +933,7 @@ pub async fn get_rule_mode(app: tauri::AppHandle) -> Result<String, String> {
 /// `mode` in the reply is the mode that **actually** took effect (the machine
 /// converges to `direct` when the kernel lost the right to use a proxy).
 #[tauri::command]
-pub async fn set_mode(app: tauri::AppHandle, mode: String) -> ModeResult {
+pub async fn set_mode(app: tauri::AppHandle, mode: String, enabled: Option<bool>) -> ModeResult {
     let target = match mode.as_str() {
         "direct" => aether_core::state::ProxyMode::Direct,
         "system_proxy" => aether_core::state::ProxyMode::SystemProxy,
@@ -889,7 +949,7 @@ pub async fn set_mode(app: tauri::AppHandle, mode: String) -> ModeResult {
     let requested = mode.clone();
     let switched = tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let res = crate::modes::switch_mode(&state, target);
+        let res = crate::modes::switch_mode(&state, target, enabled.or(Some(true)));
         crate::request_tray_sync(&app);
         notify_state_changed(&app);
         res
@@ -2926,7 +2986,7 @@ mod tests {
         assert!(msg.contains('2'), "contains count: {msg}");
         assert!(msg.contains("规则集"));
         assert!(msg.contains("分流"));
-        assert!(msg.contains("停止内核") && msg.contains("启动内核"));
+        assert!(msg.contains("自动重试"));
         assert!(!msg.contains("更新订阅"));
         let lower = msg.to_ascii_lowercase();
         for forbidden in [

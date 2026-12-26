@@ -112,6 +112,7 @@ pub struct AppState {
     /// `mode_op`). Read by the `mode_switch_active` command so the UI can also
     /// see switches started from the tray or the launch-time restore.
     pub(crate) mode_switches: AtomicUsize,
+    pub(crate) rule_retry: Mutex<Option<(u16, std::time::Instant)>>,
     pub proxy: Box<dyn SystemProxyController>,
     pub tun: Box<dyn TunController>,
     /// Ring buffers fed by the current kernel session's collectors.
@@ -147,7 +148,7 @@ impl AppState {
         let km = KernelManager::new(data_root.clone(), kernel_exe);
         km.set_desired_rule_mode(&loaded_prefs.last_rule_mode);
         km.load_saved_selections(loaded_prefs.selected_proxies.clone());
-        let workflow = Arc::new(Workflow::new(data_root.clone(), km));
+        let workflow = Arc::new(Workflow::new(data_root.clone(), km).with_manual_start());
         let stats = Arc::new(traffic_stats::TrafficStats::open(&data_root));
         let install_dir = std::env::current_exe()
             .ok()
@@ -167,6 +168,7 @@ impl AppState {
             quit_exit_code: std::sync::atomic::AtomicI32::new(0),
             quit_worker_spawned: AtomicBool::new(false),
             mode_switches: AtomicUsize::new(0),
+            rule_retry: Mutex::new(None),
             proxy: aether_sys::default_proxy_controller(),
             tun: aether_sys::default_tun_controller(),
             obs: Arc::new(Mutex::new(rings)),
@@ -905,8 +907,8 @@ impl TrayMenuHandles {
     /// Re-apply check marks / enabled state from the live backend state.
     fn sync(&self, mode: ProxyMode, rule_mode: &str, kernel_up: bool, floating: bool) {
         let _ = self.proxy_direct.set_checked(mode == ProxyMode::Direct);
-        let _ = self.proxy_system.set_checked(mode == ProxyMode::SystemProxy);
-        let _ = self.proxy_tun.set_checked(mode == ProxyMode::Tun);
+        let _ = self.proxy_system.set_checked(mode.system_proxy());
+        let _ = self.proxy_tun.set_checked(mode.tun());
         let _ = self.rule_mode.set_checked(rule_mode == "rule");
         let _ = self.global_mode.set_checked(rule_mode == "global");
         let _ = self.direct_mode.set_checked(rule_mode == "direct");
@@ -947,7 +949,7 @@ pub(crate) fn request_tray_sync(app: &AppHandle) {
         if let Some(state) = handle.try_state::<AppState>() {
             let kernel_up = state.workflow.kernel.active_kernel() != kernel::ActiveKernel::None;
             if let Some(handles) = handle.try_state::<TrayMenuHandles>() {
-                let mode = state.mode_machine().mode();
+                let mode = if kernel_up { state.mode_machine().mode() } else { state.prefs_snapshot().last_mode };
                 let rule_mode = if kernel_up {
                     state
                         .workflow
@@ -1026,6 +1028,7 @@ fn mode_label(mode: ProxyMode) -> &'static str {
         ProxyMode::Direct => "直连",
         ProxyMode::SystemProxy => "系统代理",
         ProxyMode::Tun => "虚拟网卡",
+        ProxyMode::Both => "系统代理 + TUN",
     }
 }
 
@@ -1200,7 +1203,7 @@ fn tray_set_rule_mode(app: &AppHandle, mode: &'static str) {
 fn tray_switch_mode(app: &AppHandle, target: ProxyMode) {
     spawn_tray_action(app, move |handle| {
         let state = handle.state::<AppState>();
-        if let Err(e) = modes::switch_mode(&state, target) {
+        if let Err(e) = modes::switch_mode(&state, target, None) {
             eprintln!("tray mode switch to {} failed: {e}", target.as_str());
         }
         request_tray_sync(handle);
@@ -1248,9 +1251,12 @@ fn apply_outside_webview(
 fn tray_kernel_start(app: &AppHandle) {
     spawn_tray_action(app, |handle| {
         let state = handle.state::<AppState>();
-        apply_outside_webview(&state, "tray kernel start", || {
-            state.workflow.ensure_running()
-        });
+        let _op = state.begin_mode_op();
+        if !state.is_shutting_down() {
+            if let Err(error) = commands::start_with_preferences(&state, None) {
+                eprintln!("tray start: {error}");
+            }
+        }
         request_tray_sync(handle);
         commands::notify_state_changed(handle);
     });
@@ -1690,94 +1696,6 @@ fn recover_failed_kernel_after_launch(state: &AppState, failed_exe: &std::path::
     true
 }
 
-/// Launch-time auto start (runs on a background thread — never delays the
-/// first frame):
-///
-/// 1. `auto_start_kernel` — when a profile with a verified `last_good` exists,
-///    bring the kernel up (full staging pipeline, same path as the UI button);
-/// 2. `restore_last_mode` — once the kernel is running, re-apply the last
-///    successful proxy mode (`SystemProxy` / `Tun`). A failed restore degrades
-///    safely: the transition is aborted and the app stays in `Direct`.
-fn spawn_autostart(app: AppHandle) {
-    std::thread::spawn(move || {
-        // Give the event loop + window a brief moment to come up first.
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        let Some(state) = app.try_state::<AppState>() else {
-            return;
-        };
-        let prefs = state.prefs_snapshot();
-        if !prefs.auto_start_kernel {
-            request_tray_sync(&app);
-            return;
-        }
-        if !has_usable_profile(&state) {
-            request_tray_sync(&app);
-            return;
-        }
-        // Run the whole launch sequence (ensure_running + restore_last_mode)
-        // under ONE hold of mode_op so a manual stop/switch/exit from the user
-        // cannot interleave between "kernel started" and "restoring mode".
-        {
-            let _op = state.begin_mode_op();
-            if state.is_shutting_down() {
-                return;
-            }
-            if state.workflow.kernel.active_kernel() == kernel::ActiveKernel::None {
-                let attempted_exe = state.workflow.kernel.kernel_exe();
-                let report = state.workflow.ensure_running();
-                if !report.outcome.ok {
-                    eprintln!(
-                        "autostart: kernel start failed: {}",
-                        report.error.as_deref().unwrap_or("unknown error")
-                    );
-                    // Never quarantine on a start failure alone (config / port /
-                    // I/O errors also fail start). Only isolate a defective
-                    // updated binary once an older fallback actually runs.
-                    if recover_failed_kernel_after_launch(&state, &attempted_exe) {
-                        // `attach_collectors` prunes verified kernels itself
-                        // once the fallback controller is up.
-                        commands::attach_collectors(&state);
-                        commands::notify_state_changed(&app);
-                    } else {
-                        // The remembered mode must survive a transient failure (it is
-                        // retried on the next launch).
-                        request_tray_sync(&app);
-                        commands::notify_state_changed(&app);
-                        return;
-                    }
-                } else {
-                    // Attach traffic/log collectors to the kernel that just
-                    // passed G2–G4; `attach_obs_after_locked` delegates to
-                    // `attach_collectors`, which also prunes older binaries.
-                    commands::attach_obs_after_locked(&state, &report);
-                }
-                commands::notify_state_changed(&app);
-            }
-            if state.is_shutting_down() {
-                return;
-            }
-            if prefs.restore_last_mode
-                && prefs.last_mode != ProxyMode::Direct
-                && state.mode_machine().mode() == ProxyMode::Direct
-            {
-                if let Err(e) = modes::switch_mode_with_lock_held(&state, prefs.last_mode) {
-                    eprintln!(
-                        "autostart: restoring mode {} failed ({e}); staying in direct mode",
-                        prefs.last_mode.as_str()
-                    );
-                    // switch_mode aborts/cleans up on failure; the remembered
-                    // preference is left untouched so a transient helper failure
-                    // does not forget the user's choice.
-                }
-            }
-        }
-        // The tray menu was built before the kernel came up: bring its check
-        // marks and enabled items in line with what is running now.
-        request_tray_sync(&app);
-        commands::notify_state_changed(&app);
-    });
-}
-
 /// Unified, idempotent quit entry point used by tray quit, close-to-exit,
 /// the `app_quit` command and in-app updates.
 ///
@@ -1831,22 +1749,6 @@ fn spawn_subscription_metadata_refresh(app: AppHandle) {
             let _ = app.emit("aether://profiles-updated", ());
         }
     });
-}
-
-/// `true` when the active (or first) profile has a verified `last_good` that
-/// the kernel could actually start from.
-fn has_usable_profile(state: &AppState) -> bool {
-    let Ok(list) = state.workflow.profiles.list() else {
-        return false;
-    };
-    let Some(meta) = list.iter().find(|p| p.active).or_else(|| list.first()) else {
-        return false;
-    };
-    let store = state.workflow.store_for(&meta.id);
-    match store.read_state() {
-        Ok(pointer) => store.version_is_usable(pointer.last_good),
-        Err(_) => false,
-    }
 }
 
 /// Background traffic-statistics sampler (every 5 s):
@@ -2016,9 +1918,7 @@ pub fn run() {
             // keeps working after the window is closed (tray-resident) and also
             // covers the helper-owned TUN kernel.
             spawn_health_monitor(app.handle().clone());
-            // Launch-time auto start (kernel + last mode) on a background thread
-            // so the first window frame is never delayed.
-            spawn_autostart(app.handle().clone());
+            request_tray_sync(app.handle());
             // Startup TUN orphan sweep (worker thread, serialised by mode_op)
             // in case a previous session ended during Windows shutdown.
             spawn_startup_tun_cleanup(app.handle().clone());
@@ -2493,6 +2393,7 @@ mod obs_collector_attach_tests {
                 quit_exit_code: AtomicI32::new(0),
                 quit_worker_spawned: AtomicBool::new(false),
                 mode_switches: AtomicUsize::new(0),
+                rule_retry: Mutex::new(None),
                 proxy: Box::new(proxy.clone()),
                 tun: Box::new(NoTun),
                 obs: Arc::new(Mutex::new(rings)),
@@ -2528,6 +2429,20 @@ mod obs_collector_attach_tests {
             self.state.collectors.stop();
             self.state.workflow.kernel.clear_external_controller();
         }
+    }
+
+    #[test]
+    fn stopped_switches_persist_without_starting_or_installing() {
+        let state = SyntheticState::new("switch-memory");
+        modes::switch_mode(&state, ProxyMode::SystemProxy, Some(true)).unwrap();
+        modes::switch_mode(&state, ProxyMode::Tun, Some(true)).unwrap();
+        assert_eq!(prefs::load(&state.workflow.data_root).last_mode, ProxyMode::Both);
+        assert_eq!(state.mode_machine().mode(), ProxyMode::Direct);
+        assert_eq!(state.workflow.kernel.active_kernel(), kernel::ActiveKernel::None);
+        modes::stop_kernel_and_converge(&state, "power off").unwrap();
+        assert_eq!(state.prefs_snapshot().last_mode, ProxyMode::Both);
+        modes::switch_mode(&state, ProxyMode::Tun, Some(false)).unwrap();
+        assert_eq!(prefs::load(&state.workflow.data_root).last_mode, ProxyMode::SystemProxy);
     }
 
     struct FakeController {

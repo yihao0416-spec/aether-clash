@@ -672,7 +672,7 @@
   }
   // ---- actions -----------------------------------------------------------
   async function switchProxyMode(mode: 'direct' | 'system_proxy' | 'tun'): Promise<void> {
-    await store.setMode(mode);
+    await store.setMode(mode, mode === 'direct' || !proxySwitchActive(store.status, mode));
   }
 
   async function toggleKernel(): Promise<void> {
@@ -1071,8 +1071,8 @@
         {#each PROXY_MODES as m (m.id)}
           <button
             type="button"
-            class={m.id === 'direct' ? (status?.mode === 'direct' ? 'active' : '') : (proxySwitchActive(status, m.id) ? 'active' : '')}
-            disabled={!!store.busy || store.backendSwitching || kernelBusy || (m.id !== 'direct' && !kernelRunning)}
+            class={m.id === 'direct' ? (proxySwitchActive(status, 'system_proxy') || proxySwitchActive(status, 'tun') ? '' : 'active') : (proxySwitchActive(status, m.id) ? 'active' : '')}
+            disabled={!!store.busy || store.backendSwitching || kernelBusy}
             onclick={() => void switchProxyMode(m.id)}
           >
             {m.label}

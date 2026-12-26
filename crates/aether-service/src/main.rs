@@ -160,7 +160,7 @@ fn cmd_install(owner_sid: Option<&str>) -> i32 {
     if let Some(sid) = owner_sid {
         if let Err(e) = std::fs::write(owner_sid_path(&exe), sid) {
             eprintln!("failed to persist owner SID: {e}");
-            return 1;
+            return e.raw_os_error().unwrap_or(1);
         }
     }
 
@@ -170,8 +170,8 @@ fn cmd_install(owner_sid: Option<&str>) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("failed to install service: {e}");
-            1
+            eprintln!("failed to install service: {}", std::io::Error::from_raw_os_error(e as i32));
+            e.max(1) as i32
         }
     }
 }
@@ -601,8 +601,7 @@ mod platform {
         name: &[u16],
         display_name: &[u16],
         binary_path: &[u16],
-    ) -> Result<HANDLE, String> {
-        let mut tag_id: DWORD = 0;
+    ) -> Result<HANDLE, DWORD> {
         let service = unsafe {
             CreateServiceW(
                 scm,
@@ -614,7 +613,7 @@ mod platform {
                 SERVICE_ERROR_NORMAL,
                 binary_path.as_ptr(),
                 ptr::null(),
-                &mut tag_id,
+                ptr::null_mut(),
                 ptr::null(),
                 ptr::null(),
                 ptr::null(),
@@ -625,7 +624,7 @@ mod platform {
         }
         let err = last_error();
         if err != ERROR_SERVICE_EXISTS {
-            return Err(format!("CreateServiceW failed ({err})"));
+            return Err(err);
         }
 
         // Already registered: fix it in place. This is what repairs a service
@@ -633,7 +632,7 @@ mod platform {
         // with a leading space — the next click on 虚拟网卡 heals it.
         let existing = unsafe { OpenServiceW(scm, name.as_ptr(), SERVICE_CONFIG_ACCESS) };
         if existing.is_null() {
-            return Err(format!("OpenServiceW failed ({})", last_error()));
+            return Err(last_error());
         }
         let ok = unsafe {
             ChangeServiceConfigW(
@@ -655,13 +654,13 @@ mod platform {
             unsafe {
                 CloseServiceHandle(existing);
             }
-            return Err(format!("ChangeServiceConfigW failed ({e})"));
+            return Err(e);
         }
         Ok(existing)
     }
 
     /// Register (or repair) the service and start it.
-    pub fn install_service(binary_path: &str) -> Result<(), String> {
+    pub fn install_service(binary_path: &str) -> Result<(), DWORD> {
         let name = wide(SERVICE_NAME);
         let display_name = wide(SERVICE_DISPLAY_NAME);
         let description = wide(SERVICE_DESCRIPTION);
@@ -674,7 +673,7 @@ mod platform {
                 SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE,
             );
             if scm.is_null() {
-                return Err(format!("OpenSCManagerW failed ({})", last_error()));
+                return Err(last_error());
             }
             let service = match create_or_reconfigure(scm, &name, &display_name, &binary) {
                 Ok(service) => service,
@@ -706,7 +705,7 @@ mod platform {
                 if err != ERROR_SERVICE_ALREADY_RUNNING {
                     CloseServiceHandle(service);
                     CloseServiceHandle(scm);
-                    return Err(format!("StartServiceW failed ({err})"));
+                    return Err(err);
                 }
             }
 
@@ -724,14 +723,11 @@ mod platform {
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
-            let state = status.current_state;
             let exit_code = status.win32_exit_code;
             CloseServiceHandle(service);
             CloseServiceHandle(scm);
             if !running {
-                return Err(format!(
-                    "service did not reach RUNNING (state {state}, exit code {exit_code})"
-                ));
+                return Err(if exit_code == 0 { 1053 } else { exit_code });
             }
         }
         Ok(())
@@ -1557,8 +1553,8 @@ mod platform {
         eprintln!("aether-service is only supported on Windows");
         1
     }
-    pub fn install_service(_binary_path: &str) -> Result<(), String> {
-        Err("service installation is only supported on Windows".to_string())
+    pub fn install_service(_binary_path: &str) -> Result<(), u32> {
+        Err(50)
     }
     pub fn uninstall_service() -> Result<(), String> {
         Err("service removal is only supported on Windows".to_string())

@@ -108,18 +108,6 @@
     }
   }
 
-  async function toggleAutoStartKernel(ev: Event): Promise<void> {
-    const next = (ev.currentTarget as HTMLInputElement).checked;
-    const ok = await store.setPrefs({ autoStartKernel: next });
-    if (!ok) (ev.currentTarget as HTMLInputElement).checked = !next;
-  }
-
-  async function toggleRestoreMode(ev: Event): Promise<void> {
-    const next = (ev.currentTarget as HTMLInputElement).checked;
-    const ok = await store.setPrefs({ restoreLastMode: next });
-    if (!ok) (ev.currentTarget as HTMLInputElement).checked = !next;
-  }
-
   async function toggleAutoCheckUpdates(ev: Event): Promise<void> {
     const next = (ev.currentTarget as HTMLInputElement).checked;
     const ok = await store.setPrefs({ autoCheckUpdates: next });
@@ -328,7 +316,7 @@
   });
   let startupSummary = $derived(
     [
-      (prefs?.auto_start_kernel ?? true) ? '自启内核' : '手动启动',
+      '手动连接',
       CLOSE_ACTIONS.find((a) => a.id === (prefs?.close_action ?? 'ask'))?.label ?? '每次询问',
       prefs?.floating_enabled ? '悬浮球开' : '悬浮球关',
     ].join(' · '),
@@ -714,39 +702,7 @@
             </label>
           </div>
 
-          <div class="setting-row">
-            <div>
-              <strong>启动时自动运行内核</strong>
-              <p class="hint" style="margin:2px 0 0">打开应用后自动拉起已配置好的内核，无需手动点击</p>
-            </div>
-            <label class="switch">
-              <input
-                type="checkbox"
-                checked={prefs?.auto_start_kernel ?? true}
-                onchange={toggleAutoStartKernel}
-                aria-label="启动时自动运行内核"
-              />
-              <span class="track"></span>
-            </label>
-          </div>
-
-          <div class="setting-row">
-            <div>
-              <strong>恢复上次代理模式</strong>
-              <p class="hint" style="margin:2px 0 0">
-                内核就绪后自动恢复上次使用的系统代理 / TUN（失败时保持直连）
-              </p>
-            </div>
-            <label class="switch">
-              <input
-                type="checkbox"
-                checked={prefs?.restore_last_mode ?? true}
-                onchange={toggleRestoreMode}
-                aria-label="恢复上次代理模式"
-              />
-              <span class="track"></span>
-            </label>
-          </div>
+          <p class="hint">系统代理和虚拟网卡分别记忆。点击电源键连接后，已选开关才会生效。</p>
 
           <div class="setting-row">
             <div>

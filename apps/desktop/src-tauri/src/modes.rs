@@ -2,7 +2,6 @@
 //! kernel health monitoring and TUN service installation helpers.
 //!
 //! Mode invariants (proposal §3.5 ④):
-//! * `SystemProxy` and `Tun` are mutually exclusive;
 //! * enabling either requires the kernel machine to allow it
 //!   (`Running` + valid `last_good`);
 //! * a failed switch converges back to the previous mode (or `Direct`).
@@ -22,20 +21,25 @@ use aether_sys::ProxyEndpoint;
 use crate::kernel::ActiveKernel;
 use crate::AppState;
 
-/// Switch the proxy mode. Applies the ordered plan produced by
-/// `ModeMachine::begin_transition`.
-///
-/// Serialised against stop / helper install / uninstall through the mode-op
-/// lock, so a switch that is waiting for a UAC prompt can never be overtaken by
-/// a kernel stop (and vice versa). Returns the mode that **actually** took
-/// effect (the machine converges to `Direct` when the kernel lost the right to
-/// use a proxy while the plan was running).
-pub fn switch_mode(state: &AppState, target: ProxyMode) -> Result<ProxyMode, String> {
-    // Announce the switch before queueing for the lock: a caller that is
-    // waiting behind another operation must already be visible to the UI.
+pub fn switch_mode(state: &AppState, switch: ProxyMode, enabled: Option<bool>) -> Result<ProxyMode, String> {
     let _announce = ModeSwitchAnnouncement::begin(state);
     let _op = state.begin_mode_op();
-    switch_mode_locked(state, target)
+    if state.is_shutting_down() {
+        return Err("应用正在退出".to_string());
+    }
+    let idle = state.workflow.kernel.active_kernel() == ActiveKernel::None;
+    let current = if idle { state.prefs_snapshot().last_mode } else { state.mode_machine().mode() };
+    let target = match switch {
+        ProxyMode::Direct => ProxyMode::Direct,
+        ProxyMode::SystemProxy => current.with_switch(switch, enabled.unwrap_or(!current.system_proxy())),
+        ProxyMode::Tun => current.with_switch(switch, enabled.unwrap_or(!current.tun())),
+        ProxyMode::Both => ProxyMode::Both,
+    };
+    if !idle {
+        switch_mode_locked(state, target)?;
+    }
+    state.update_prefs(|prefs| prefs.last_mode = target)?;
+    Ok(target)
 }
 
 /// Marks "a mode switch is in progress" for the whole process, including the
@@ -123,7 +127,6 @@ fn switch_mode_locked(state: &AppState, target: ProxyMode) -> Result<ProxyMode, 
             drop(kernel_guard);
             match actual {
                 Ok(mode) if mode == target => {
-                    state.remember_mode(mode);
                     Ok(mode)
                 }
                 Ok(_) => {
@@ -153,7 +156,7 @@ fn switch_mode_locked(state: &AppState, target: ProxyMode) -> Result<ProxyMode, 
             if !state.is_shutting_down() {
                 // Never leave a helper-owned TUN kernel running behind a mode
                 // machine that converged back to SystemProxy or Direct.
-                if prev != ProxyMode::Tun && active == ActiveKernel::Tun {
+                if !prev.tun() && active == ActiveKernel::Tun {
                     let cleanup = stop_kernel_and_converge_locked(
                         state,
                         "cleaning up TUN left behind by a failed switch",
@@ -165,7 +168,7 @@ fn switch_mode_locked(state: &AppState, target: ProxyMode) -> Result<ProxyMode, 
                 }
                 match plan_after_switch_failure(prev, &plan, active) {
                     FailureRecovery::KeepPrevious => {
-                        if prev == ProxyMode::SystemProxy {
+                        if prev.system_proxy() {
                             // The plan may already have restored the system
                             // proxy before a later step failed: re-apply it so
                             // the registry matches what mode_machine claims.
@@ -184,7 +187,7 @@ fn switch_mode_locked(state: &AppState, target: ProxyMode) -> Result<ProxyMode, 
                     FailureRecovery::RestartTun => {
                         // Leaving Tun ran StopTun before the next step failed:
                         // rebuild TUN rather than claiming Tun with no kernel.
-                        if let Err(tun_err) = restart_tun_after_failure(state) {
+                        if let Err(tun_err) = restart_tun_after_failure(state, prev) {
                             let note = stop_kernel_and_converge_locked(
                                 state,
                                 "restoring previous TUN failed",
@@ -229,7 +232,7 @@ fn plan_after_switch_failure(
     plan: &[ModeAction],
     active: ActiveKernel,
 ) -> FailureRecovery {
-    if prev != ProxyMode::Tun {
+    if !prev.tun() {
         return FailureRecovery::KeepPrevious;
     }
     if active == ActiveKernel::Tun {
@@ -243,7 +246,7 @@ fn plan_after_switch_failure(
 
 /// Re-enter TUN after a failed switch aborted back to a Tun prev whose TUN
 /// kernel had already been stopped. Never called during shutdown.
-fn restart_tun_after_failure(state: &AppState) -> Result<(), String> {
+fn restart_tun_after_failure(state: &AppState, previous: ProxyMode) -> Result<(), String> {
     if !helper_answers(state) {
         return Err("内置 TUN 后台服务未响应".to_string());
     }
@@ -254,6 +257,9 @@ fn restart_tun_after_failure(state: &AppState) -> Result<(), String> {
         .or_else(|| active_profile_fallback(state))
         .ok_or_else(|| "no active profile for TUN".to_string())?;
     state.workflow.kernel.activate_tun(&profile)?;
+    if previous.system_proxy() {
+        enable_system_proxy(state)?;
+    }
     if let Some((port, secret)) = state.workflow.kernel.controller_info() {
         state
             .collectors
@@ -266,7 +272,7 @@ fn restart_tun_after_failure(state: &AppState) -> Result<(), String> {
     let mut mode_guard = state.mode_machine();
     mode_guard.abort_transition();
     mode_guard.force_direct();
-    let begin = mode_guard.begin_transition(ProxyMode::Tun, &kernel_guard);
+    let begin = mode_guard.begin_transition(previous, &kernel_guard);
     if let Err(e) = begin {
         return Err(e.to_string());
     }
@@ -310,31 +316,17 @@ fn plan_needs_tun_helper(plan: &[ModeAction]) -> bool {
 }
 
 fn enable_system_proxy(state: &AppState) -> Result<(), String> {
-    // Switching back from TUN: stop the helper-owned kernel first, so the
-    // re-apply below starts the *sidecar* (whose mixed port the system proxy
-    // points at) instead of restarting the TUN kernel again.
-    if state.workflow.kernel.active_kernel() == ActiveKernel::Tun {
-        state.workflow.kernel.deactivate_tun()?;
+    if state.workflow.kernel.active_kernel() == ActiveKernel::None {
+        return Err("内核未运行，无法应用系统代理".to_string());
     }
-    // The sidecar may not be running yet (first switch, or after TUN) — bring
-    // it back up first.
-    if state.workflow.kernel.active_kernel() != ActiveKernel::Sidecar {
-        if state.is_shutting_down() {
-            return Err("应用正在退出，已取消模式切换".to_string());
-        }
-        let report = state.workflow.ensure_running();
-        if let Some(err) = report.error {
-            return Err(format!("kernel not running and restart failed: {err}"));
-        }
-        // The sidecar has a new controller endpoint: move the collectors over so
-        // live traffic / cumulative statistics keep updating in this session.
-        if let Some((port, secret)) = state.workflow.kernel.controller_info() {
-            state
-                .collectors
-                .attach(port, secret, std::sync::Arc::clone(&state.obs));
-        }
-    }
-    let port = state.workflow.kernel.mixed_port();
+    let (controller, secret) = state.workflow.kernel.controller_info().ok_or("内核控制器尚未就绪")?;
+    let client = aether_core::controller::ControllerClient::new(controller, secret, Duration::from_secs(2))
+        .map_err(|error| error.to_string())?;
+    let config = client.get_configs().map_err(|error| error.to_string())?;
+    let port = config["mixed-port"].as_u64()
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|port| *port > 0)
+        .ok_or("内核未提供有效的混合端口")?;
     let ctl = state.proxy_controller();
     let endpoint = ProxyEndpoint::loopback(port);
     ctl.apply(&endpoint)
@@ -433,11 +425,17 @@ fn enable_tun(state: &AppState) -> Result<(), String> {
 }
 
 fn stop_tun(state: &AppState) -> Result<(), String> {
-    let result = state.workflow.kernel.deactivate_tun();
-    // No kernel is serving traffic any more: keep the lifecycle machine honest
-    // so the health monitor does not read a stale `Running`.
+    state.workflow.kernel.deactivate_tun()?;
     state.workflow.kernel.stop_main();
-    result
+    if state.is_shutting_down() {
+        return Err("应用正在退出".to_string());
+    }
+    let report = state.workflow.ensure_running();
+    if !report.outcome.ok {
+        return Err(report.error.unwrap_or_else(|| "恢复普通内核失败".to_string()));
+    }
+    crate::commands::attach_collectors(state);
+    Ok(())
 }
 
 /// What the Named Pipe probe found.
@@ -594,11 +592,9 @@ pub fn reset_proxy(state: &AppState, _force: bool) -> Result<String, String> {
 /// a `SystemProxy` mode whose snapshot has just been restored (or is already
 /// gone) is no longer active, so the machine converges to `Direct`.
 fn sync_mode_after_reset(state: &AppState) {
-    let mut m = state.mode_machine();
-    if m.mode() == ProxyMode::SystemProxy {
-        m.abort_transition();
-        m.force_direct();
-    }
+    state.mode_machine().clear_system_proxy();
+    let mode = state.prefs_snapshot().last_mode.with_switch(ProxyMode::SystemProxy, false);
+    state.remember_mode(mode);
 }
 
 /// Startup recovery: if a snapshot from a previous (crashed) session exists,
@@ -787,7 +783,6 @@ pub(crate) fn stop_kernel_and_converge_locked(
     }
     // The kernel is gone: a remembered SystemProxy/Tun must not be restored on
     // the next launch (there would be no kernel serving traffic yet).
-    state.remember_mode(ProxyMode::Direct);
     let summary = format!("{} ({reason})", notes.join("; "));
     match restore_err {
         Some(e) => Err(format!("{summary}; {e}")),
@@ -832,7 +827,7 @@ pub fn kernel_health_problem(state: &AppState) -> bool {
     let healthy = match mode {
         // The helper-owned TUN kernel has no child handle to poll: ask its
         // controller (`GET /version`) whether it is still alive.
-        ProxyMode::Tun => active == ActiveKernel::Tun && state.workflow.kernel.probe_controller(),
+        ProxyMode::Tun | ProxyMode::Both => active == ActiveKernel::Tun && state.workflow.kernel.probe_controller(),
         _ => active != ActiveKernel::None,
     };
     !healthy
@@ -906,9 +901,8 @@ fn run_service_install_locked(install: bool, state: &AppState) -> Result<String,
             }
             aether_sys::ElevatedRun::Exited(0) => {}
             aether_sys::ElevatedRun::Exited(code) => {
-                return Err(format!(
-                    "内置 TUN 后台服务安装失败（退出码 {code}），请以管理员身份运行安装程序"
-                ));
+                let reason = std::io::Error::from_raw_os_error(code as i32);
+                return Err(format!("TUN 服务安装失败（Windows {code}）：{reason}"));
             }
         }
         notes.push(format!("service installed and started for owner {sid}"));
@@ -953,7 +947,7 @@ fn run_service_install_locked(install: bool, state: &AppState) -> Result<String,
         // `deactivate_tun()` (its pipe STOP would fail with HelperUnavailable
         // and abort cleanup, leaving stale TUN controller + system proxy!).
         let was_tun = state.workflow.kernel.active_kernel() == ActiveKernel::Tun
-            || state.mode_machine().mode() == ProxyMode::Tun;
+            || state.mode_machine().mode().tun();
         if was_tun {
             // Helper is gone, so its on-exit stop_child already terminated the
             // TUN kernel; clear our endpoint tracking directly and restore the
