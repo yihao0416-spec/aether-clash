@@ -212,8 +212,13 @@ export interface ProxyEntry {
 export type ProxyMap = Record<string, ProxyEntry>;
 
 export interface ProxyPreview {
+  version: string;
   proxies: ProxyMap;
   missing_providers: boolean;
+}
+
+export function previewDelays(id: string, version: string, names: string[]): Promise<Record<string, number>> {
+  return invoke('preview_delays', { id, version, names });
 }
 
 export function previewProxies(id: string): Promise<ProxyPreview> {

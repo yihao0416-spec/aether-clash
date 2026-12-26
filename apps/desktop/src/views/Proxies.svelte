@@ -1,7 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount, tick, untrack } from 'svelte';
-  import * as api from '../lib/ipc';
-  import { DELAY_TIMEOUT_MS } from '../lib/ipc';
+  import { onMount, tick, untrack } from 'svelte';
   import { store } from '../lib/store.svelte';
   import { delayClass } from '../lib/format';
   import { GLOBAL_GROUP, SPECIAL_TYPES, isGroupEntry, orderedProxyGroups, resolveOutbound, selectedProxyMember, sortProxyMembers } from '../lib/outbound';
@@ -11,7 +9,6 @@
   import { detectCountryCode, stripFlagEmoji } from '../lib/flags';
   import type { ProxyEntry } from '../lib/ipc';
 
-  const TEST_URL = 'https://www.gstatic.com/generate_204';
   const SORT_OPTIONS = [
     { value: 'default', label: '默认排序' },
     { value: 'delay', label: '延迟优先' },
@@ -126,13 +123,9 @@
 
   async function testOne(name: string): Promise<void> {
     if (testingNodes[name]) return;
-    const session = store.sessionId;
     setNodeTesting(name, true);
     try {
-      const ms = await api.proxyDelay(name, TEST_URL, DELAY_TIMEOUT_MS);
-      if (session === store.sessionId && store.kernelIsRunning()) store.setProxyDelay(name, ms);
-    } catch {
-      if (session === store.sessionId && store.kernelIsRunning()) store.setProxyDelay(name, -1);
+      await store.testNodeDelays([name]);
     } finally {
       setNodeTesting(name, false);
     }
@@ -142,47 +135,18 @@
     await store.testProxyGroup(group);
   }
 
-  let disposed = false;
-  onDestroy(() => {
-    disposed = true;
-  });
-
   async function testAll(): Promise<void> {
-    if (testingAll) return;
-    const names = standaloneNodes.map((n) => n.name);
+    if (allTesting) return;
+    const names = standaloneNodes.map((node) => node.name);
     if (!names.length) return;
-    const session = store.sessionId;
     testingAll = true;
-    const CONCURRENCY = 8;
-    let nextIdx = 0;
-    const runWorker = async (): Promise<void> => {
-      while (!disposed && session === store.sessionId) {
-        const idx = nextIdx++;
-        if (idx >= names.length) break;
-        const name = names[idx];
-        setNodeTesting(name, true);
-        try {
-          const ms = await api.proxyDelay(name, TEST_URL, DELAY_TIMEOUT_MS);
-          if (!disposed && session === store.sessionId) {
-            store.setProxyDelay(name, ms);
-          }
-        } catch {
-          if (!disposed && session === store.sessionId) {
-            store.setProxyDelay(name, -1);
-          }
-        } finally {
-          if (!disposed) setNodeTesting(name, false);
-        }
-      }
-    };
+    testingNodes = Object.fromEntries(names.map((name) => [name, true]));
     try {
-      const workerCount = Math.min(CONCURRENCY, names.length);
-      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
-      if (!disposed && session === store.sessionId) {
-        store.notify('ok', `已测速 ${names.length} 个节点`);
-      }
+      const map = await store.testNodeDelays(names);
+      if (map) store.notify('ok', '已测速 ' + Object.keys(map).length + ' 个节点');
     } finally {
-      if (!disposed) testingAll = false;
+      testingNodes = {};
+      testingAll = false;
     }
   }
 
@@ -232,9 +196,9 @@
   });
 
   $effect(() => {
-    const up = kernelUp;
+    const ready = kernelUp || !!store.proxyPreview?.version;
     const sortMode = store.nodeSortMode;
-    if (!up || sortMode !== 'delay') return;
+    if (!ready || sortMode !== 'delay') return;
     const opened = visibleGroups.filter((g) => isGroupOpen(g.name));
     const target = opened.length ? opened : visibleGroups.slice(0, 1);
     untrack(() => {
@@ -328,7 +292,7 @@
           />
         </div>
       </div>
-      {#if !kernelUp && groups.length}<span class="badge">订阅预览</span>{/if}
+      {#if !kernelUp && groups.length}<span class="badge">订阅预览 · 可直接测速</span>{/if}
     </header>
     <div class="panel toolbar">
       <div class="search">
@@ -354,7 +318,7 @@
       <button type="button" onclick={() => reload()} disabled={loading}>
         <Icon name="refresh" size={14} class={loading ? 'spin' : ''} />{loading ? '刷新中…' : '刷新'}
       </button>
-      <button type="button" class="primary" onclick={testAll} disabled={!kernelUp || allTesting || !standaloneNodes.length}>
+      <button type="button" class="primary" onclick={testAll} disabled={allTesting || !standaloneNodes.length}>
         <Icon name="zap" size={14} class={testingAll ? 'spin' : ''} />{testingAll ? '测速中…' : '测速全部'}
       </button>
     </div>
@@ -419,7 +383,7 @@
               class="round-btn sm"
               title={store.testingProxyGroups[g.name] ? '测速中…' : '整组测速'}
               aria-label={`整组测速 ${g.name}`}
-              disabled={!kernelUp || !!store.testingProxyGroups[g.name] || testingAll}
+              disabled={!!store.testingProxyGroups[g.name] || testingAll}
               onclick={() => testGroup(g.name)}
             >
               <Icon name="zap" size={13} class={store.testingProxyGroups[g.name] ? 'spin' : ''} />
@@ -471,7 +435,7 @@
                       class="node-test {delayCls(member)}"
                       title={ms === undefined ? '单节点测速' : `${delayText(member)} · 点击重新测速`}
                       aria-label={ms === undefined ? `测速 ${member}` : `${member} 延迟 ${delayText(member)}，点击重新测速`}
-                      disabled={!kernelUp || testingThis || testingAll}
+                      disabled={testingThis || testingAll}
                       onclick={() => testOne(member)}
                     >
                       {#if testingThis}
@@ -525,7 +489,7 @@
                   class="node-test {delayCls(n.name)}"
                   title={ms === undefined ? '单节点测速' : `${delayText(n.name)} · 点击重新测速`}
                   aria-label={ms === undefined ? `测速 ${n.name}` : `${n.name} 延迟 ${delayText(n.name)}，点击重新测速`}
-                  disabled={!kernelUp || testingThis || testingAll}
+                  disabled={testingThis || testingAll}
                   onclick={() => testOne(n.name)}
                 >
                   {#if testingThis}

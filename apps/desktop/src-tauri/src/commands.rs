@@ -582,6 +582,20 @@ pub async fn preview_proxies(
 }
 
 #[tauri::command]
+pub async fn preview_delays(
+    app: tauri::AppHandle,
+    id: String,
+    version: String,
+    names: Vec<String>,
+) -> Result<std::collections::BTreeMap<String, i64>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::proxy_preview::measure(&app.state::<AppState>().workflow, &id, &version, names)
+    })
+    .await
+    .map_err(|error| format!("测速任务失败：{error}"))?
+}
+
+#[tauri::command]
 pub async fn select_proxy(
     app: tauri::AppHandle,
     group: String,

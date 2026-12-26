@@ -11,6 +11,7 @@ use crate::workflow::Workflow;
 
 #[derive(Serialize)]
 pub struct ProxyPreview {
+    pub version: String,
     pub proxies: BTreeMap<String, Entry>,
     pub missing_providers: bool,
 }
@@ -24,6 +25,13 @@ pub struct Entry {
 }
 
 pub fn load(workflow: &Workflow, id: &str) -> Result<ProxyPreview, String> {
+    let (version, config) = load_config(workflow, id)?;
+    let mut preview = build_preview(&config, &workflow.data_root);
+    preview.version = version;
+    Ok(preview)
+}
+
+fn load_config(workflow: &Workflow, id: &str) -> Result<(String, Value), String> {
     ProfileManager::validate_id(id).map_err(|error| error.to_string())?;
     let store = workflow.store_for(id);
     let pending = workflow.queued_version(id)
@@ -38,7 +46,7 @@ pub fn load(workflow: &Workflow, id: &str) -> Result<ProxyPreview, String> {
             }).flatten()
         });
     let Some((version, source)) = source else {
-        return Ok(ProxyPreview { proxies: BTreeMap::new(), missing_providers: false });
+        return Ok((String::new(), Value::Null));
     };
     let overlay = workflow.profiles.read_override(id).map_err(|_| "无法读取配置覆写")?;
     let rendered = render(&RenderInput {
@@ -51,9 +59,28 @@ pub fn load(workflow: &Workflow, id: &str) -> Result<ProxyPreview, String> {
     let mut config: Value = serde_yaml::from_slice(&rendered.final_yaml)
         .map_err(|_| "无法解析已保存的订阅配置")?;
     config.apply_merge().map_err(|_| "无法展开订阅中的 YAML 合并字段")?;
-    Ok(build_preview(&config, &workflow.data_root))
+    Ok((version.to_string(), config))
 }
 
+pub fn measure(workflow: &Workflow, id: &str, version: &str, names: Vec<String>) -> Result<BTreeMap<String, i64>, String> {
+    static PROBE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = PROBE.lock().unwrap_or_else(|error| error.into_inner());
+    let (current, config) = load_config(workflow, id)?;
+    if current.is_empty() || current != version {
+        return Err("订阅已变化，请刷新后重新测速".into());
+    }
+    let preview = build_preview(&config, &workflow.data_root);
+    let mut seen = std::collections::HashSet::new();
+    let targets: Vec<_> = names.into_iter().filter(|name| {
+        preview.proxies.get(name).is_some_and(|entry| entry.all.is_none()
+            && !matches!(name.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "PASS-RULE" | "COMPATIBLE" | "DNS"))
+            && seen.insert(name.clone())
+    }).collect();
+    if targets.is_empty() {
+        return Err("当前没有可测速的节点".into());
+    }
+    workflow.kernel.preview_delays(&config, &targets, "https://www.gstatic.com/generate_204")
+}
 
 
 fn strings(value: Option<&Value>) -> impl Iterator<Item = &str> {
@@ -69,7 +96,7 @@ fn nodes(config: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-fn cached_provider(root: Option<&Path>, provider: &Value) -> Option<Vec<(String, String)>> {
+pub(crate) fn provider_bytes(root: Option<&Path>, provider: &Value) -> Option<Vec<u8>> {
     let root = root?;
     let path = provider.get("path")?.as_str()?;
     let resolved = root.join(path).canonicalize().ok()?;
@@ -82,6 +109,11 @@ fn cached_provider(root: Option<&Path>, provider: &Value) -> Option<Vec<(String,
     if bytes.len() as u64 > MAX_LOCAL_CONFIG_BYTES {
         return None;
     }
+    Some(bytes)
+}
+
+fn cached_provider(root: Option<&Path>, provider: &Value) -> Option<Vec<(String, String)>> {
+    let bytes = provider_bytes(root, provider)?;
     if let Ok(mut yaml) = serde_yaml::from_slice::<Value>(&bytes) {
         if yaml.get("proxies").and_then(Value::as_sequence).is_some() {
             yaml.apply_merge().ok()?;
@@ -219,7 +251,7 @@ fn build_preview(config: &Value, data_root: &Path) -> ProxyPreview {
     // An explicit `GLOBAL` group from `proxy-groups` is a real group and must
     // not be overwritten by Mihomo's implicit GLOBAL selector.
     proxies.entry("GLOBAL".into()).or_insert_with(|| Entry { kind: "Selector".into(), all: Some(global) });
-    ProxyPreview { proxies, missing_providers }
+    ProxyPreview { version: String::new(), proxies, missing_providers }
 }
 
 #[cfg(test)]

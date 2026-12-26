@@ -970,11 +970,6 @@ impl Workflow {
         // are byte-identical to the stored `source.yaml` and `final.yaml`.
         // Because `render` normalises base64 into `source_yaml`, a base64
         // payload and its decoded YAML compare by their canonical source.
-        //
-        // Reusing a version only avoids writing a duplicate immutable version
-        // directory; it NEVER skips staging / G1-G5 / rollback below unless the
-        // exact `last_good` is already being served by a live sidecar on a
-        // non-forced restart. A pending local version is never short-circuited.
         let has_pending_local = read_local_source_link(&self.profiles.profile_dir(profile_id))
             .ok()
             .flatten()
@@ -1020,7 +1015,7 @@ impl Workflow {
         // `last_good` and this is a non-forced same-content re-apply (e.g.
         // background subscription refresh while already running). Never taken
         // for switch-back from another profile, stopped kernel, TUN, or forced
-        // restart; those all run the full pipeline below on `last_good`.
+        // restart.
         if let Some((last_good, rendered)) = &reused {
             let (running_profile, running_version) = self.kernel.running_target();
             if same_content_skip(
@@ -1077,21 +1072,21 @@ impl Workflow {
         // Reserve staging ports before writing a new immutable version so a
         // missing port never leaves an unreferenced version directory behind.
         let local_files = local_files_of(&rendered.final_yaml);
-        let staging_mixed = free_mixed_port();
-        let staging_ctrl = (0..16).find_map(|_| {
-            let p = free_port()?;
-            if Some(p) != staging_mixed {
-                Some(p)
-            } else {
-                None
+        let own_source = format!("./profiles/{profile_id}/versions/{version_id}/source.yaml");
+        let confirmed_restart = force_restart && self.offline() && !write_files
+            && previous_active.as_deref() == Some(profile_id)
+            && !has_pending_local && self.queued_version(profile_id).is_none()
+            && local_files.iter().all(|path| path == &own_source)
+            && store.read_state().is_ok_and(|state| state.is_settled() && state.last_good == version_id);
+        let staging_ports = if confirmed_restart || (!force_restart && self.offline()) {
+            None
+        } else {
+            let mixed = free_mixed_port();
+            let controller = (0..16).find_map(|_| free_port().filter(|port| Some(*port) != mixed));
+            match (mixed, controller) {
+                (Some(mixed_port), Some(controller_port)) => Some(StagingPorts { mixed_port, controller_port }),
+                _ => return fail(profile_id, "no free port for staging".to_string()),
             }
-        });
-        let staging_ports = match (staging_mixed, staging_ctrl) {
-            (Some(m), Some(c)) => StagingPorts {
-                mixed_port: m,
-                controller_port: c,
-            },
-            _ => return fail(profile_id, "no free port for staging".to_string()),
         };
 
         // Ensure active-profile metadata can actually be persisted before we
@@ -1151,8 +1146,6 @@ impl Workflow {
         }
         let _tg = self.kernel.begin_transition();
 
-        // Both new versions and reused `last_good` run the exact same staging +
-        // G1-G5 + rollback pipeline on the immutable version directory.
         let outcome = self.kernel.apply_candidate(
             profile_id,
             version_id,
@@ -2111,6 +2104,9 @@ mod tests {
     }
 
     fn real_mihomo_exe() -> Option<PathBuf> {
+        if let Some(path) = std::env::var_os("AETHER_TEST_MIHOMO") {
+            return Some(PathBuf::from(path));
+        }
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let candidates = [
             manifest.join("../../../data/cores/v1.19.35/mihomo.exe"),
@@ -2193,6 +2189,28 @@ mod tests {
                 outcome.gates
             );
         }
+    }
+
+    #[test]
+    fn manual_restart_only_skips_staging_after_confirmation() {
+        let Some((_tmp, workflow)) = real_workflow("manual-restart") else { return };
+        let workflow = workflow.with_manual_start();
+        workflow.profiles.upsert(url_meta("sub", "Sub")).unwrap();
+        let getter = StaticGetter { body: clash_with_node("test").into_bytes(), userinfo: None };
+        assert!(workflow.refresh_profile("sub", &getter, None).outcome.ok);
+        let start = std::time::Instant::now();
+        let initial = workflow.reapply_override_forced("sub");
+        assert_g1_to_g5_ran(&initial.outcome);
+        let first = start.elapsed();
+        workflow.kernel.stop_active();
+        let start = std::time::Instant::now();
+        let repeat = workflow.reapply_override_forced("sub");
+        eprintln!("full validation: {first:?}, confirmed restart: {:?}", start.elapsed());
+        assert!(repeat.outcome.ok, "{:?}", repeat.error);
+        assert_eq!(initial.version, repeat.version);
+        let passed: Vec<_> = repeat.outcome.gates.iter().filter(|gate| gate.ok).map(|gate| gate.gate).collect();
+        assert_eq!(passed, ["G1", "G2", "G3", "G4", "G5"]);
+        workflow.kernel.stop_active();
     }
 
     #[test]

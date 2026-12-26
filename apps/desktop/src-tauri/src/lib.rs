@@ -1837,6 +1837,7 @@ pub fn run() {
             commands::kernel_running,
             commands::list_proxies,
             commands::preview_proxies,
+            commands::preview_delays,
             commands::select_proxy,
             commands::proxy_delay,
             commands::group_delay,

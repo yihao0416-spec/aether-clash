@@ -39,6 +39,7 @@ export const SPECIAL_TYPES = new Set([
   'Reject',
   'RejectDrop',
   'Pass',
+  'PassRule',
   'Compatible',
   'Dns',
 ]);
@@ -98,6 +99,24 @@ export function isGroupEntry(entry: ProxyEntry | undefined): boolean {
   // types this build does not know yet (e.g. mihomo's `Smart`), which must
   // still be followed instead of being mistaken for a node.
   return (!!entry.type && GROUP_TYPES.has(entry.type)) || Array.isArray(entry.all);
+}
+
+export function groupProbeTargets(map: ProxyMap, group: string): string[] {
+  const visited = new Set<string>();
+  const targets: string[] = [];
+  const queue = [...(map[group]?.all ?? [])];
+  for (const name of queue) {
+    if (visited.has(name)) continue;
+    visited.add(name);
+    const entry = map[name];
+    if (!entry || SPECIAL_TYPES.has(entry.type ?? '')) continue;
+    if (isGroupEntry(entry)) {
+      if (group !== GLOBAL_GROUP) queue.push(...(entry.all ?? []));
+    } else {
+      targets.push(name);
+    }
+  }
+  return targets;
 }
 
 export function orderedProxyGroups(map: ProxyMap) {

@@ -15,9 +15,20 @@ const source = readFileSync(new URL('../src/lib/outbound.ts', import.meta.url), 
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 });
-const { resolveOutbound, MAX_DEPTH, orderedProxyGroups, selectedProxyMember, sortProxyMembers } = await import(
+const { groupProbeTargets, resolveOutbound, MAX_DEPTH, orderedProxyGroups, selectedProxyMember, sortProxyMembers } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 );
+
+test('preview probes deduplicate leaves, skip built-ins and avoid expanding groups inside GLOBAL', () => {
+  const map = {
+    GLOBAL: { type: 'Selector', all: ['DIRECT', 'A', 'Other', 'PASS-RULE'] },
+    Other: { type: 'Selector', all: ['B', 'Sub', 'missing'] },
+    Sub: { type: 'Fallback', all: ['A', 'B', 'Other'] },
+    A: { type: 'ss' }, B: { type: 'tuic' }, DIRECT: { type: 'Direct' }, 'PASS-RULE': { type: 'PassRule' },
+  };
+  assert.deepEqual(groupProbeTargets(map, 'GLOBAL'), ['A']);
+  assert.deepEqual(groupProbeTargets(map, 'Other'), ['B', 'A']);
+});
 
 test('GLOBAL remains first in the strategy-group picker', () => {
   const groups = orderedProxyGroups({

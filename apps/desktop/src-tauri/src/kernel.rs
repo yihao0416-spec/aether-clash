@@ -996,6 +996,16 @@ impl KernelManager {
         if data_dir != self.data_root {
             let _ = ensure_geo_databases_from(data_dir, &[self.data_root.clone()]);
         }
+        self.spawn_process(data_dir, config_path, controller_port, secret)
+    }
+
+    fn spawn_process(
+        &self,
+        data_dir: &Path,
+        config_path: &Path,
+        controller_port: u16,
+        secret: &str,
+    ) -> Result<KernelProcess, String> {
         let exe = self.kernel_exe();
         let mut cmd = Command::new(&exe);
         cmd.arg("-d")
@@ -1074,23 +1084,26 @@ impl KernelManager {
 
     /// G2: wait until `GET /version` succeeds (≤ 6 s).
     fn wait_version(&self, proc: &mut KernelProcess) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(6);
-        let client = ControllerClient::new(
-            proc.controller_port,
-            &proc.secret,
-            Duration::from_millis(800),
-        )
-        .map_err(|e| format!("controller client: {e}"))?;
+        let secret = proc.secret.clone();
+        Self::await_controller(proc.controller_port, &secret, || proc.is_alive())
+    }
+
+    fn await_controller(port: u16, secret: &str, mut alive: impl FnMut() -> bool) -> Result<(), String> {
+        let started = Instant::now();
         let mut last_err = String::new();
-        while Instant::now() < deadline {
-            if !proc.is_alive() {
+        while started.elapsed() < Duration::from_secs(6) {
+            if !alive() {
                 return Err("mihomo exited before answering /version".to_string());
             }
+            let early = started.elapsed() < Duration::from_millis(600);
+            let timeout = Duration::from_millis(if early { 40 } else { 800 });
+            let client = ControllerClient::new(port, secret, timeout)
+                .map_err(|error| format!("controller client: {error}"))?;
             match client.version() {
-                Ok(_version) => return Ok(()),
-                Err(e) => last_err = e.to_string(),
+                Ok(_) => return Ok(()),
+                Err(error) => last_err = error.to_string(),
             }
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(if early { 15 } else { 100 }));
         }
         Err(format!("G2 timeout waiting for /version: {last_err}"))
     }
@@ -1238,7 +1251,7 @@ impl KernelManager {
         candidate_version: VersionId,
         final_yaml: &[u8],
         local_files: &[String],
-        staging_ports: StagingPorts,
+        staging_ports: Option<StagingPorts>,
     ) -> ApplyOutcome {
         let mut gates = Vec::new();
         let store = self.store_for(profile_id);
@@ -1269,14 +1282,9 @@ impl KernelManager {
         }
 
         // ---- staging mirror + derived config ----
-        if let Err(e) = self.run_staging(
-            profile_id,
-            candidate_version,
-            final_yaml,
-            local_files,
-            staging_ports,
-            &mut gates,
-        ) {
+        if let Err(e) = staging_ports.map_or(Ok(()), |ports| {
+            self.run_staging(profile_id, candidate_version, final_yaml, local_files, ports, &mut gates)
+        }) {
             return ApplyOutcome {
                 ok: false,
                 version: None,
@@ -1607,18 +1615,7 @@ impl KernelManager {
 
     /// G2 for a controller endpoint (helper-owned TUN kernel).
     fn wait_controller(port: u16, secret: &str) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(6);
-        let client = ControllerClient::new(port, secret, Duration::from_millis(800))
-            .map_err(|e| format!("controller client: {e}"))?;
-        let mut last_err = String::new();
-        while Instant::now() < deadline {
-            match client.version() {
-                Ok(_) => return Ok(()),
-                Err(e) => last_err = e.to_string(),
-            }
-            std::thread::sleep(Duration::from_millis(150));
-        }
-        Err(format!("G2 timeout waiting for /version: {last_err}"))
+        Self::await_controller(port, secret, || true)
     }
 
     /// After a failed switch: restore the kernel that was actually serving
@@ -1869,7 +1866,7 @@ impl KernelManager {
             let src = self.data_root.join(geo);
             if src.is_file() {
                 let dst = staging_root.join(geo);
-                if std::fs::hard_link(&src, &dst).is_err() {
+                if !dst.exists() && std::fs::hard_link(&src, &dst).is_err() {
                     let _ = std::fs::copy(&src, &dst);
                 }
             }
@@ -2223,6 +2220,69 @@ impl KernelManager {
         client.select_proxy(group, name).map_err(|e| e.to_string())
     }
 
+    pub(crate) fn preview_delays(
+        &self,
+        source: &Yaml,
+        names: &[String],
+        url: &str,
+    ) -> Result<BTreeMap<String, i64>, String> {
+        let port = free_port().ok_or("没有可用的本地测速端口")?;
+        let secret = random_secret();
+        let dir = self.data_root.join("runtime").join(format!("staging-probe-{}", new_session_id()));
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let _cleanup = StagingCleanup(dir.clone());
+        aether_sys::restrict_dir_to_current_user(&dir)?;
+        let config = probe_config(source, &self.data_root, &dir, port, &secret)?;
+        let path = dir.join("config.yaml");
+        std::fs::write(&path, serde_yaml::to_string(&config).map_err(|_| "无法生成测速配置")?)
+            .map_err(|error| error.to_string())?;
+        let mut probe = self.spawn_process(&dir, &path, port, &secret)?;
+        self.wait_version(&mut probe).map_err(|_| "无法启动临时测速进程，请检查订阅和内核文件")?;
+        Self::wait_initialization(port, &secret, Duration::from_secs(5), || probe.is_alive())?;
+        let client = ControllerClient::new(port, &secret, Self::delay_budget(3000))
+            .map_err(|error| error.to_string())?;
+        let mut provider_for = BTreeMap::new();
+        if let Some(providers) = config.get("proxy-providers") {
+            let loaded = client.providers_proxies().map_err(|error| error.to_string())?;
+            for (provider, entry) in loaded.providers {
+                if providers.get(provider.as_str()).is_none() { continue; }
+                for node in entry["proxies"].as_array().into_iter().flatten() {
+                    if let Some(name) = node["name"].as_str() {
+                        provider_for.entry(name.to_owned()).or_insert_with(|| provider.clone());
+                    }
+                }
+            }
+            for node in source.get("proxies").and_then(Yaml::as_sequence).into_iter().flatten() {
+                if let Some(name) = node.get("name").and_then(Yaml::as_str) {
+                    provider_for.remove(name);
+                }
+            }
+        }
+        let cursor = AtomicUsize::new(0);
+        let results = Mutex::new(BTreeMap::new());
+        std::thread::scope(|scope| {
+            for _ in 0..names.len().min(8) {
+                scope.spawn(|| {
+                    while let Some(name) = names.get(cursor.fetch_add(1, Ordering::Relaxed)) {
+                        if self.in_transition() || self.active_kernel() != ActiveKernel::None {
+                            break;
+                        }
+                        let delay = match provider_for.get(name) {
+                            Some(provider) => client.provider_proxy_delay(provider, name, url, 3000),
+                            None => client.proxy_delay(name, url, 3000),
+                        }.map(|ms| ms as i64).unwrap_or(-1);
+                        results.lock().unwrap().insert(name.clone(), delay);
+                    }
+                });
+            }
+        });
+        let results = results.into_inner().unwrap();
+        if results.len() != names.len() {
+            return Err("连接状态已变化，测速已停止".into());
+        }
+        Ok(results)
+    }
+
     pub fn proxy_delay(&self, name: &str, url: &str, timeout_ms: u32) -> Result<u64, String> {
         let client = self.main_client_with(Some(Self::delay_budget(timeout_ms)))?;
         client.proxy_delay(name, url, timeout_ms).map_err(|e| e.to_string())
@@ -2270,6 +2330,47 @@ impl KernelManager {
 }
 
 /// Removes the staging root on drop (success or failure).
+fn probe_config(source: &Yaml, root: &Path, dir: &Path, port: u16, secret: &str) -> Result<Yaml, String> {
+    let mut config = serde_yaml::to_value(serde_json::json!({
+        "external-controller": format!("127.0.0.1:{port}"), "secret": secret,
+        "allow-lan": false, "mixed-port": 0, "log-level": "silent",
+        "tun": { "enable": false }, "dns": { "enable": false }, "geo-auto-update": false
+    })).map_err(|error| error.to_string())?;
+    for key in ["proxies", "hosts", "ipv6", "global-client-fingerprint"] {
+        if let Some(value) = source.get(key) {
+            config[key] = value.clone();
+        }
+    }
+    let root = root.canonicalize().ok();
+    let mut providers = serde_yaml::Mapping::new();
+    if let Some(entries) = source.get("proxy-providers").and_then(Yaml::as_mapping) {
+        for (index, (key, provider)) in entries.iter().enumerate() {
+            let mut local = serde_yaml::Mapping::new();
+            if let Some(bytes) = crate::proxy_preview::provider_bytes(root.as_deref(), provider) {
+                let cache = format!("provider-{index}.yaml");
+                std::fs::write(dir.join(&cache), bytes).map_err(|error| error.to_string())?;
+                local.insert("type".into(), "file".into());
+                local.insert("path".into(), cache.into());
+            } else if let Some(payload) = provider.get("payload").filter(|value| value.is_sequence()) {
+                local.insert("type".into(), "inline".into());
+                local.insert("payload".into(), payload.clone());
+            } else {
+                continue;
+            }
+            providers.insert(key.clone(), Yaml::Mapping(local));
+        }
+    }
+    if !providers.is_empty() {
+        let mut group = serde_yaml::Mapping::new();
+        group.insert("name".into(), format!("probe-{port}").into());
+        group.insert("type".into(), "select".into());
+        group.insert("use".into(), Yaml::Sequence(providers.keys().cloned().collect()));
+        config["proxy-providers"] = Yaml::Mapping(providers);
+        config["proxy-groups"] = Yaml::Sequence(vec![Yaml::Mapping(group)]);
+    }
+    Ok(config)
+}
+
 struct StagingCleanup(PathBuf);
 
 impl Drop for StagingCleanup {
@@ -2337,6 +2438,61 @@ pub fn payload_kind(source: &[u8]) -> SourceKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_probe_is_isolated_and_measures_local_nodes() {
+        use std::io::Read;
+        let root = temp_test_dir("probe");
+        std::fs::create_dir_all(&root).unwrap();
+        let _cleanup = StagingCleanup(root.clone());
+        let source: Yaml = serde_yaml::from_str(r#"
+mixed-port: 7890
+external-controller: 0.0.0.0:1234
+listeners: [{type: http, port: 8080}]
+tun: {enable: true}
+dns: {enable: true, listen: ':1053'}
+proxies: [{name: local, type: direct}]
+proxy-providers:
+  cache: {type: http, url: 'https://invalid.example', path: cached.yaml}
+rule-providers: {bad: {type: http}}
+"#).unwrap();
+        std::fs::write(root.join("cached.yaml"), "proxies: [{name: cached, type: direct}]").unwrap();
+        let config = probe_config(&source, &root, &root, 1234, "test").unwrap();
+        assert_eq!(config["external-controller"], "127.0.0.1:1234");
+        assert_eq!(config["mixed-port"], 0);
+        assert_eq!(config["tun"]["enable"], false);
+        assert_eq!(config["dns"]["enable"], false);
+        assert!(config.get("listeners").is_none() && config.get("rule-providers").is_none());
+        assert_eq!(config["proxy-providers"]["cache"]["type"], "file");
+        assert!(config["proxy-providers"]["cache"].get("url").is_none());
+        let Some(exe) = std::env::var_os("AETHER_TEST_MIHOMO") else { return };
+        let manager = KernelManager::new(root.clone(), exe.into());
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/generate_204", server.local_addr().unwrap());
+        server.set_nonblocking(true).unwrap();
+        let worker = std::thread::spawn(move || {
+            let start = Instant::now();
+            let mut count = 0;
+            while count < 2 && start.elapsed() < Duration::from_secs(6) {
+                if let Ok((mut stream, _)) = server.accept() {
+                    stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                    let mut buffer = [0; 1024];
+                    let _ = stream.read(&mut buffer);
+                    std::thread::sleep(Duration::from_millis(15));
+                    let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+                    count += 1;
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+        let delays = manager.preview_delays(&source, &["local".into(), "cached".into()], &url).unwrap();
+        assert_eq!(manager.active_kernel(), ActiveKernel::None);
+        assert!(manager.controller_info().is_none());
+        assert_eq!(std::fs::read_dir(root.join("runtime")).unwrap().count(), 0);
+        worker.join().unwrap();
+        assert!(delays["local"] > 0 && delays["cached"] > 0, "{delays:?}");
+    }
 
     #[test]
     fn count_real_proxies_ignores_groups_and_direct() {

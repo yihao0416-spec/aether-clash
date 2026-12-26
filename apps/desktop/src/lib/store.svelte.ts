@@ -1,7 +1,7 @@
 // Shared reactive app state + polling. Uses Svelte 5 runes (`.svelte.ts`).
 
 import * as api from './ipc';
-import { GLOBAL_GROUP, resolveOutbound } from './outbound';
+import { GLOBAL_GROUP, groupProbeTargets, resolveOutbound } from './outbound';
 import type { NodeSortMode } from './outbound';
 import { stripFlagEmoji } from './flags';
 import { ProxySwitchCoordinator } from './proxy-switch';
@@ -413,18 +413,41 @@ class AppStore {
     }
   }
 
+  private delayKey(): string {
+    const running = this.kernelIsRunning();
+    const id = running ? this.profiles.find((profile) => profile.meta.active)?.meta.id : this.proxyPreviewId;
+    const version = running ? this.status?.last_good : this.proxyPreview?.version;
+    return id && version ? JSON.stringify([id, version]) : '';
+  }
+
+  private delayContext = '';
+  private delayEpoch = 0;
+
+  private syncDelayContext(reset = false): void {
+    const key = this.delayKey();
+    if (!reset && key === this.delayContext) return;
+    this.delayEpoch++;
+    this.testingProxyGroups = {};
+    this.autoTestedGroups.clear();
+    if (key !== this.delayContext) {
+      this.delayContext = key;
+      this.proxyDelays = {};
+      this.readSharedDelays();
+    }
+  }
+
   private readSharedDelays(replace = false): void {
-    if (!this.kernelIsRunning()) return;
+    if (!this.delayContext) return;
     try {
-      const raw = localStorage.getItem(PROXY_DELAYS_KEY);
+      const raw = localStorage.getItem(PROXY_DELAYS_KEY + this.delayContext);
       if (!raw) return;
       const parsed = JSON.parse(raw) as {
-        lastGood?: string;
+        context?: string;
         ts?: number;
         delays?: Record<string, unknown>;
       };
       if (typeof parsed.ts !== 'number' || Date.now() - parsed.ts >= PROXY_DELAYS_TTL_MS) return;
-      if ((parsed.lastGood ?? '') !== (this.status?.last_good ?? '')) return;
+      if (parsed.context !== this.delayContext) return;
       if (!parsed.delays || typeof parsed.delays !== 'object') return;
       const valid: Record<string, number> = {};
       for (const [k, v] of Object.entries(parsed.delays)) {
@@ -437,11 +460,12 @@ class AppStore {
   }
 
   private persistSharedDelays(): void {
+    if (!this.delayContext) return;
     try {
       localStorage.setItem(
-        PROXY_DELAYS_KEY,
+        PROXY_DELAYS_KEY + this.delayContext,
         JSON.stringify({
-          lastGood: this.status?.last_good ?? '',
+          context: this.delayContext,
           ts: Date.now(),
           delays: this.proxyDelays,
         }),
@@ -468,7 +492,7 @@ class AppStore {
       this.storageHandler = (e: StorageEvent) => {
         if (e.key === NODE_SORT_KEY) {
           this.readSharedSortMode();
-        } else if (e.key === PROXY_DELAYS_KEY) {
+        } else if (e.key === PROXY_DELAYS_KEY + this.delayContext) {
           this.readSharedDelays(true);
         } else if (e.key === EGRESS_SYNC_KEY) {
           this.readSharedEgress();
@@ -822,9 +846,6 @@ class AppStore {
     if (this.totalUp !== 0) this.totalUp = 0;
     if (this.totalDown !== 0) this.totalDown = 0;
     if (Object.keys(this.proxies).length) this.proxies = {};
-    if (Object.keys(this.proxyDelays).length) this.proxyDelays = {};
-    if (Object.keys(this.testingProxyGroups).length) this.testingProxyGroups = {};
-    this.autoTestedGroups.clear();
     if (this.connections.length) this.connections = [];
     if (!isProxyEngaged(this.status)) {
       this.egress = null;
@@ -857,51 +878,91 @@ class AppStore {
   }
 
   mergeProxyDelays(map: Record<string, number>): void {
-    if (!this.kernelIsRunning() || !Object.keys(map).length) return;
+    if (!Object.keys(map).length) return;
     this.proxyDelays = { ...this.proxyDelays, ...map };
     this.persistSharedDelays();
+  }
+
+  async testNodeDelays(names: string[], silent = false): Promise<Record<string, number> | null> {
+    this.syncDelayContext();
+    const epoch = this.delayEpoch;
+    const current = () => epoch === this.delayEpoch && this.delayContext === this.delayKey();
+    if (!names.length) {
+      if (!silent) this.notify('info', '当前没有可测速的节点');
+      return null;
+    }
+    if (!this.kernelIsRunning()) {
+      const id = this.proxyPreviewId;
+      const version = this.proxyPreview?.version;
+      if (!id || !version) return null;
+      try {
+        const map = await api.previewDelays(id, version, names);
+        if (!current()) return null;
+        this.mergeProxyDelays(map);
+        return map;
+      } catch (error) {
+        if (current() && !silent) this.notify('err', '测速失败：' + String(error));
+        return null;
+      }
+    }
+    let cursor = 0;
+    const map: Record<string, number> = {};
+    const worker = async () => {
+      while (current() && cursor < names.length) {
+        const name = names[cursor++];
+        const delay = await api.proxyDelay(name, 'https://www.gstatic.com/generate_204', api.DELAY_TIMEOUT_MS)
+          .catch(() => -1);
+        if (!current()) return;
+        map[name] = delay;
+        this.setProxyDelay(name, delay);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(names.length, 8) }, worker));
+    return current() ? map : null;
   }
 
   async testProxyGroup(
     group: string,
     opts?: { silent?: boolean; auto?: boolean },
   ): Promise<Record<string, number> | null> {
-    if (!this.kernelIsRunning() || this.testingProxyGroups[group]) return null;
-    const session = this.sessionId;
+    this.syncDelayContext();
+    if (this.testingProxyGroups[group]) return null;
+    const epoch = this.delayEpoch;
     this.autoTestedGroups.add(group);
     this.testingProxyGroups = { ...this.testingProxyGroups, [group]: true };
     try {
-      const map = await api.groupDelay(
-        group,
-        'https://www.gstatic.com/generate_204',
-        api.DELAY_TIMEOUT_MS,
-      );
-      if (session !== this.sessionId || !this.kernelIsRunning()) return null;
-      this.mergeProxyDelays(map);
-      if (!opts?.silent) {
-        this.notify('ok', `已测速 ${group}（${Object.keys(map).length} 个节点）`);
-      }
+      const running = this.kernelIsRunning();
+      const map = running
+        ? await api.groupDelay(group, 'https://www.gstatic.com/generate_204', api.DELAY_TIMEOUT_MS)
+        : await this.testNodeDelays(groupProbeTargets(this.proxyCatalog, group), opts?.silent);
+      if (!map || epoch !== this.delayEpoch) return null;
+      if (running) this.mergeProxyDelays(map);
+      if (!opts?.silent) this.notify('ok', '已测速 ' + group + '（' + Object.keys(map).length + ' 个节点）');
       return map;
-    } catch (e) {
-      if (!opts?.silent && !opts?.auto) {
-        this.notify('err', `整组测速失败：${e instanceof Error ? e.message : String(e)}`);
-      }
+    } catch (error) {
+      if (epoch === this.delayEpoch && !opts?.silent) this.notify('err', '整组测速失败：' + String(error));
       return null;
     } finally {
-      const next = { ...this.testingProxyGroups };
-      delete next[group];
-      this.testingProxyGroups = next;
+      if (epoch === this.delayEpoch) {
+        const next = { ...this.testingProxyGroups };
+        delete next[group];
+        this.testingProxyGroups = next;
+      }
     }
   }
 
   ensureGroupDelaysForSort(group: string): void {
     if (
-      !this.kernelIsRunning() ||
+      (!this.kernelIsRunning() && !this.proxyPreview?.version) ||
       this.nodeSortMode !== 'delay' ||
       this.autoTestedGroups.has(group) ||
       this.testingProxyGroups[group]
     ) {
       return;
+    }
+    if (!this.kernelIsRunning()) {
+      const names = groupProbeTargets(this.proxyCatalog, group);
+      if (names.every((name) => this.proxyDelays[name] !== undefined)) return;
     }
     void this.testProxyGroup(group, { silent: true, auto: true });
   }
@@ -1055,6 +1116,7 @@ class AppStore {
       !wasRunning ||
       next.last_good !== prevLastGood ||
       (prevMode === 'tun' || prevMode === 'both') !== (next.mode === 'tun' || next.mode === 'both');
+    this.syncDelayContext(wasRunning !== running || (running && restarted));
     if (running && restarted) {
       this.sessionId += 1;
       // A new kernel process (not merely mode re-engage) may have new problems.
@@ -1126,6 +1188,7 @@ class AppStore {
       const prevActive = this.profiles.find((p) => p.meta.active)?.meta.id ?? null;
       const nextActive = profiles.find((p) => p.meta.active)?.meta.id ?? null;
       this.profiles = profiles;
+      this.syncDelayContext();
       if (prevActive !== nextActive) {
         // Switching the active profile invalidates any acknowledged warning.
         this.resetHealthContext(true);
@@ -1147,24 +1210,30 @@ class AppStore {
       this.proxyPreviewId = null;
       this.proxyPreview = null;
       this.proxyPreviewError = null;
+      this.syncDelayContext();
       return;
     }
     const key = JSON.stringify([profile.meta.id, profile.versions, profile.last_good,
-      profile.local_source?.pending_version, profile.meta.updated_at]);
+      profile.queued_version, profile.local_source?.pending_version, profile.meta.updated_at]);
     if (!force && key === this.previewKey) return;
     const sequence = ++this.previewSequence;
-    if (profile.meta.id !== this.proxyPreviewId) this.proxyPreview = null;
+    if (key !== this.previewKey) this.proxyPreview = null;
     this.proxyPreviewId = profile.meta.id;
     this.previewKey = key;
+    this.syncDelayContext();
     this.proxyPreviewError = null;
     try {
       const preview = await api.previewProxies(profile.meta.id);
-      if (sequence === this.previewSequence) this.proxyPreview = preview;
+      if (sequence === this.previewSequence) {
+        this.proxyPreview = preview;
+        this.syncDelayContext();
+      }
     } catch (error) {
       if (sequence !== this.previewSequence) return;
       this.previewKey = null;
       this.proxyPreview = null;
       this.proxyPreviewError = String(error);
+      this.syncDelayContext();
     }
   }
 
@@ -2126,8 +2195,6 @@ class AppStore {
     if (!report) return;
     this.lastReport = report;
     if (report.outcome.ok) {
-      this.lastReport = report;
-      await this.refreshStatus();
       if (this.proxyEngaged()) {
         this.notify('ok', `内核已启动，代理运行中（${report.version ?? '—'}）`);
       } else {

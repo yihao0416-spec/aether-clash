@@ -1,7 +1,5 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
-  import * as api from './ipc';
-  import { DELAY_TIMEOUT_MS } from './ipc';
   import { store } from './store.svelte';
   import { delayClass, initialOf } from './format';
   import { GLOBAL_GROUP, SPECIAL_TYPES, isGroupEntry, orderedProxyGroups, selectedProxyMember, sortProxyMembers } from './outbound';
@@ -18,7 +16,6 @@
   }
   let { focusGroup = null, onclose }: Props = $props();
 
-  const TEST_URL = 'https://www.gstatic.com/generate_204';
 
   let proxies = $derived(store.proxyCatalog);
   let kernelUp = $derived(store.kernelIsRunning());
@@ -122,10 +119,10 @@
   }
 
   $effect(() => {
-    const up = kernelUp;
+    const ready = kernelUp || !!store.proxyPreview?.version;
     const sortMode = store.nodeSortMode;
     const groupName = activeGroup?.name;
-    if (!up || sortMode !== 'delay' || !groupName) return;
+    if (!ready || sortMode !== 'delay' || !groupName) return;
     untrack(() => store.ensureGroupDelaysForSort(groupName));
   });
 
@@ -142,13 +139,9 @@
 
   async function testOne(name: string): Promise<void> {
     if (testingNodes[name]) return;
-    const session = store.sessionId;
     setNodeTesting(name, true);
     try {
-      const ms = await api.proxyDelay(name, TEST_URL, DELAY_TIMEOUT_MS);
-      if (session === store.sessionId && store.kernelIsRunning()) store.setProxyDelay(name, ms);
-    } catch {
-      if (session === store.sessionId && store.kernelIsRunning()) store.setProxyDelay(name, -1);
+      await store.testNodeDelays([name]);
     } finally {
       setNodeTesting(name, false);
     }
@@ -267,7 +260,7 @@
       </div>
     </div>
     {#if !kernelUp}
-      <p class="hint">{store.proxyPreview?.missing_providers ? '订阅预览 · 部分远程节点暂无本地缓存' : '订阅预览'}</p>
+      <p class="hint">{store.proxyPreview?.missing_providers ? '订阅预览 · 部分远程节点暂无本地缓存' : '订阅预览 · 可直接测速，无需连接'}</p>
     {:else if activeGroup.name === GLOBAL_GROUP && store.ruleMode !== 'global'}
       <p class="hint">GLOBAL 的选择在全局模式下生效，出站模式可单独切换。</p>
     {/if}
@@ -309,7 +302,7 @@
               class="round-btn"
               title={store.testingProxyGroups[g.name] ? '测速中…' : '整组测速'}
               aria-label={`整组测速 ${g.name}`}
-              disabled={!kernelUp || !!store.testingProxyGroups[g.name]}
+              disabled={!!store.testingProxyGroups[g.name]}
               onclick={() => testGroup(g.name)}
             >
               <Icon name="zap" size={14} class={store.testingProxyGroups[g.name] ? 'spin' : ''} />
@@ -360,7 +353,7 @@
                       class="node-test {delayCls(member)}"
                       title={ms === undefined ? '单节点测速' : `${delayText(member)} · 点击重新测速`}
                       aria-label={ms === undefined ? `测速 ${member}` : `${member} 延迟 ${delayText(member)}，点击重新测速`}
-                      disabled={!kernelUp || testingThis}
+                      disabled={testingThis}
                       onclick={() => testOne(member)}
                     >
                       {#if testingThis}

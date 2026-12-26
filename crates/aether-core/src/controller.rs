@@ -368,6 +368,15 @@ impl ControllerClient {
     }
 
     /// `GET /providers/proxies`.
+    pub fn provider_proxy_delay(&self, provider: &str, name: &str, url: &str, timeout_ms: u32) -> CoreResult<u64> {
+        let path = format!(
+            "/providers/proxies/{}/{}/healthcheck?url={}&timeout={}",
+            encode_path_segment(provider), encode_path_segment(name), encode_query_value(url), timeout_ms
+        );
+        let response: DelayResponse = self.send_json("GET", &path, None)?;
+        Ok(response.delay)
+    }
+
     pub fn providers_proxies(&self) -> CoreResult<ProviderListResponse> {
         self.send_json("GET", "/providers/proxies", None)
     }
