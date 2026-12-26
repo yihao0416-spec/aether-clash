@@ -101,6 +101,17 @@ export function isGroupEntry(entry: ProxyEntry | undefined): boolean {
   return (!!entry.type && GROUP_TYPES.has(entry.type)) || Array.isArray(entry.all);
 }
 
+export function acceptBallProbe(
+  result: number,
+  started: number,
+  shared: number | undefined,
+  measuredAt: number,
+  manual: boolean,
+): boolean {
+  if (measuredAt > started) return false;
+  return manual || result >= 0 || shared === undefined || shared < 0 || started - measuredAt >= 90_000;
+}
+
 export function groupProbeTargets(map: ProxyMap, group: string): string[] {
   const visited = new Set<string>();
   const targets: string[] = [];

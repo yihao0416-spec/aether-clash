@@ -2285,7 +2285,22 @@ impl KernelManager {
 
     pub fn proxy_delay(&self, name: &str, url: &str, timeout_ms: u32) -> Result<u64, String> {
         let client = self.main_client_with(Some(Self::delay_budget(timeout_ms)))?;
-        client.proxy_delay(name, url, timeout_ms).map_err(|e| e.to_string())
+        match client.proxy_delay(name, url, timeout_ms) {
+            Ok(delay) => Ok(delay),
+            Err(CoreError::InvalidInput(message)) if message.contains(" -> HTTP 404:") => {
+                let providers = client.providers_proxies().map_err(|error| error.to_string())?;
+                for (provider, entry) in providers.providers {
+                    if entry["proxies"].as_array().is_some_and(|nodes| {
+                        nodes.iter().any(|node| node["name"].as_str() == Some(name))
+                    }) {
+                        return client.provider_proxy_delay(&provider, name, url, timeout_ms)
+                            .map_err(|error| error.to_string());
+                    }
+                }
+                Err(message)
+            }
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     pub fn group_delay(&self, group: &str, url: &str, timeout_ms: u32) -> Result<BTreeMap<String, u64>, String> {

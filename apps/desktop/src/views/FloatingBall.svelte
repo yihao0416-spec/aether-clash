@@ -25,6 +25,7 @@
     isGroupEntry,
     orderedProxyGroups,
     resolveOutbound,
+    acceptBallProbe,
     selectedProxyMember,
     sortProxyMembers,
     SPECIAL_TYPES,
@@ -63,7 +64,6 @@
   let panelW = $state(PANEL_DEFAULT.w);
   let panelH = $state(PANEL_DEFAULT.h);
   let resizingKind = $state<'corner' | 'right' | 'bottom' | null>(null);
-  let delay = $state<number | null>(null);
   let delayTesting = $state(false);
   let testingNode = $state<string | null>(null);
   let copiedAddr = $state(false);
@@ -173,8 +173,6 @@
   let delaySeq = 0;
   /** Exit key of the probe in flight / last started (plain: no rendering). */
   let probeKey = '';
-  /** Exit key the displayed `delay` was measured through (reactive: rendered). */
-  let measuredKey = $state('');
   let disposed = false;
 
   let isCompactPanel = $derived(panelW <= 355);
@@ -423,6 +421,7 @@
     return [
       store.sessionId,
       store.ruleMode,
+      store.profiles.find((profile) => profile.meta.active)?.meta.id ?? '',
       outbound.entry ?? '',
       outbound.node ?? '',
       kernelRunning,
@@ -432,30 +431,21 @@
   /** Measure the delay of the node traffic currently leaves through. */
   async function measure(manual = false): Promise<void> {
     const target = probeTarget;
-    if (!kernelRunning || !target) {
-      delay = null;
-      return;
-    }
+    if (!kernelRunning || !target || !visible) return;
     const key = exitKey();
     const seq = ++delaySeq;
+    store.syncSharedProxyState();
+    const started = Date.now();
     delayTesting = true;
-    const minSpin = manual ? new Promise((resolve) => setTimeout(resolve, 560)) : Promise.resolve();
     try {
       const [ms] = await Promise.all([
-        api.proxyDelay(target, DELAY_URL, DELAY_TIMEOUT_MS),
-        minSpin,
+        api.proxyDelay(target, DELAY_URL, DELAY_TIMEOUT_MS).catch(() => -1),
+        manual ? new Promise((resolve) => setTimeout(resolve, 560)) : Promise.resolve(),
       ]);
-      if (seq === delaySeq && !disposed && key === exitKey()) {
-        delay = ms;
-        measuredKey = key;
+      if (seq !== delaySeq || disposed || !visible || key !== exitKey()) return;
+      store.syncSharedProxyState();
+      if (acceptBallProbe(ms, started, store.proxyDelays[target], store.delayMeasuredAt(target), manual)) {
         store.setProxyDelay(target, ms);
-      }
-    } catch {
-      await minSpin;
-      if (seq === delaySeq && !disposed && key === exitKey()) {
-        delay = -1;
-        measuredKey = key;
-        store.setProxyDelay(target, -1);
       }
     } finally {
       if (seq === delaySeq) delayTesting = false;
@@ -487,17 +477,7 @@
     return ms < 0 ? 'delay-bad' : delayClass(ms);
   }
 
-  /**
-   * Measured delay of the current exit, or `null` when it belongs to a
-   * previous one (the exit changed while the probe was in flight) — so a late
-   * answer is never shown under a node it was not measured on.
-   */
-  let shownDelay = $derived.by(() => {
-    if (!kernelRunning || !probeTarget) return null;
-    if (measuredKey === exitKey() && delay !== null) return delay;
-    const shared = store.proxyDelays[probeTarget];
-    return shared !== undefined ? shared : null;
-  });
+  let shownDelay = $derived(kernelRunning && probeTarget ? delays[probeTarget] ?? null : null);
 
   /** Outer ring colour: green / amber / coral by latency, grey when stopped. */
   let ringCls = $derived.by(() => {
@@ -720,18 +700,12 @@
 
   async function testOne(name: string): Promise<void> {
     if (testingNode === name) return;
-    const session = store.sessionId;
     testingNode = name;
-    let ms: number;
     try {
-      ms = await api.proxyDelay(name, DELAY_URL, DELAY_TIMEOUT_MS);
-    } catch {
-      ms = -1;
+      await store.testNodeDelays([name]);
     } finally {
       if (testingNode === name) testingNode = null;
     }
-    if (session !== store.sessionId) return; // measured on a previous kernel
-    store.setProxyDelay(name, ms);
   }
 
   async function copyAddress(): Promise<void> {
@@ -825,7 +799,7 @@
     const unlistenState = listen('aether://state-changed', () => {
       if (visible) {
         store.syncSharedProxyState();
-        void store.refreshStatus();
+        void Promise.all([store.refreshProfiles(), store.refreshStatus()]);
         if (expanded) void store.refreshConnections();
       }
     });

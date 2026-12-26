@@ -422,6 +422,11 @@ class AppStore {
 
   private delayContext = '';
   private delayEpoch = 0;
+  private delayTimes: Record<string, number> = {};
+
+  delayMeasuredAt(name: string): number {
+    return this.delayTimes[name] ?? 0;
+  }
 
   private syncDelayContext(reset = false): void {
     const key = this.delayKey();
@@ -432,17 +437,19 @@ class AppStore {
     if (key !== this.delayContext) {
       this.delayContext = key;
       this.proxyDelays = {};
+      this.delayTimes = {};
       this.readSharedDelays();
     }
   }
 
-  private readSharedDelays(replace = false): void {
+  private readSharedDelays(): void {
     if (!this.delayContext) return;
     try {
       const raw = localStorage.getItem(PROXY_DELAYS_KEY + this.delayContext);
       if (!raw) return;
       const parsed = JSON.parse(raw) as {
         context?: string;
+        times?: Record<string, number>;
         ts?: number;
         delays?: Record<string, unknown>;
       };
@@ -451,9 +458,13 @@ class AppStore {
       if (!parsed.delays || typeof parsed.delays !== 'object') return;
       const valid: Record<string, number> = {};
       for (const [k, v] of Object.entries(parsed.delays)) {
-        if (typeof v === 'number' && Number.isFinite(v)) valid[k] = v;
+        const time = parsed.times?.[k];
+        if (typeof time !== 'number' || !Number.isFinite(time) || time <= this.delayMeasuredAt(k)) continue;
+        if (Date.now() - time >= PROXY_DELAYS_TTL_MS || typeof v !== 'number' || !Number.isFinite(v)) continue;
+        valid[k] = v;
+        this.delayTimes[k] = time;
       }
-      this.proxyDelays = replace ? valid : { ...valid, ...this.proxyDelays };
+      if (Object.keys(valid).length) this.proxyDelays = { ...this.proxyDelays, ...valid };
     } catch {
       /* ignore malformed or unavailable storage */
     }
@@ -466,6 +477,7 @@ class AppStore {
         PROXY_DELAYS_KEY + this.delayContext,
         JSON.stringify({
           context: this.delayContext,
+          times: this.delayTimes,
           ts: Date.now(),
           delays: this.proxyDelays,
         }),
@@ -480,7 +492,7 @@ class AppStore {
     this.readSharedSortMode();
     theme.syncFromStorage();
     if (this.kernelIsRunning()) {
-      this.readSharedDelays(true);
+      this.readSharedDelays();
       this.readSharedEgress();
     }
   }
@@ -493,7 +505,7 @@ class AppStore {
         if (e.key === NODE_SORT_KEY) {
           this.readSharedSortMode();
         } else if (e.key === PROXY_DELAYS_KEY + this.delayContext) {
-          this.readSharedDelays(true);
+          this.readSharedDelays();
         } else if (e.key === EGRESS_SYNC_KEY) {
           this.readSharedEgress();
         }
@@ -873,12 +885,14 @@ class AppStore {
 
   setProxyDelay(name: string, ms: number): void {
     if (!this.kernelIsRunning()) return;
-    this.proxyDelays = { ...this.proxyDelays, [name]: ms };
-    this.persistSharedDelays();
+    this.mergeProxyDelays({ [name]: ms });
   }
 
   mergeProxyDelays(map: Record<string, number>): void {
     if (!Object.keys(map).length) return;
+    this.readSharedDelays();
+    const now = Date.now();
+    for (const name of Object.keys(map)) this.delayTimes[name] = now;
     this.proxyDelays = { ...this.proxyDelays, ...map };
     this.persistSharedDelays();
   }
@@ -1368,7 +1382,7 @@ class AppStore {
     this.seq.proxies += 1;
     this.proxies = map;
     if (Object.keys(this.proxyDelays).length === 0) {
-      this.readSharedDelays(false);
+      this.readSharedDelays();
     }
     this.seedDelaysFromProxies(map);
     this.syncEgressKey();
@@ -1386,7 +1400,7 @@ class AppStore {
       if (seq !== this.seq.proxies || !this.kernelIsRunning()) return;
       this.proxies = map;
       if (Object.keys(this.proxyDelays).length === 0) {
-        this.readSharedDelays(false);
+        this.readSharedDelays();
       }
       this.seedDelaysFromProxies(map);
       this.syncEgressKey();

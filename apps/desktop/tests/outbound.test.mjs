@@ -15,9 +15,18 @@ const source = readFileSync(new URL('../src/lib/outbound.ts', import.meta.url), 
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 });
-const { groupProbeTargets, resolveOutbound, MAX_DEPTH, orderedProxyGroups, selectedProxyMember, sortProxyMembers } = await import(
+const { acceptBallProbe, groupProbeTargets, resolveOutbound, MAX_DEPTH, orderedProxyGroups, selectedProxyMember, sortProxyMembers } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 );
+
+test('floating probes respect newer results and only tolerate transient background failures', () => {
+  assert.equal(acceptBallProbe(-1, 100_000, 27, 99_000, false), false);
+  assert.equal(acceptBallProbe(-1, 100_000, 27, 100_005, true), false);
+  assert.equal(acceptBallProbe(89, 100_000, 27, 100_005, false), false);
+  assert.equal(acceptBallProbe(-1, 100_000, 27, 99_000, true), true);
+  assert.equal(acceptBallProbe(-1, 100_000, 27, 10_000, false), true);
+  assert.equal(acceptBallProbe(27, 100_000, -1, 99_000, false), true);
+});
 
 test('preview probes deduplicate leaves, skip built-ins and avoid expanding groups inside GLOBAL', () => {
   const map = {
