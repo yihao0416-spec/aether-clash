@@ -511,7 +511,33 @@ pub async fn reapply_profile(app: tauri::AppHandle, id: String) -> Result<Update
 // Kernel
 // ---------------------------------------------------------------------------
 
+fn autostart_target_mode(
+    last_mode: aether_core::state::ProxyMode,
+    tun_ready: bool,
+) -> aether_core::state::ProxyMode {
+    if !last_mode.tun() || tun_ready {
+        return last_mode;
+    }
+    if last_mode.system_proxy() {
+        aether_core::state::ProxyMode::SystemProxy
+    } else {
+        aether_core::state::ProxyMode::Direct
+    }
+}
+
+pub(crate) fn start_on_launch(state: &AppState) -> Result<UpdateReport, String> {
+    start_with_preferences_inner(state, None, false)
+}
+
 pub(crate) fn start_with_preferences(state: &AppState, id: Option<&str>) -> Result<UpdateReport, String> {
+    start_with_preferences_inner(state, id, true)
+}
+
+fn start_with_preferences_inner(
+    state: &AppState,
+    id: Option<&str>,
+    allow_tun_uac: bool,
+) -> Result<UpdateReport, String> {
     let attempted_exe = state.workflow.kernel.kernel_exe();
     let mut report = match id {
         Some(id) => state.workflow.reapply_override_forced(id),
@@ -524,7 +550,10 @@ pub(crate) fn start_with_preferences(state: &AppState, id: Option<&str>) -> Resu
     }
     attach_obs_after_locked(state, &report);
     if report.outcome.ok {
-        let target = state.prefs_snapshot().last_mode;
+        let mut target = state.prefs_snapshot().last_mode;
+        if !allow_tun_uac && target.tun() {
+            target = autostart_target_mode(target, crate::modes::tun_helper_ready(state));
+        }
         if target != state.mode_machine().mode() {
             if let Err(error) = crate::modes::switch_mode_with_lock_held(state, target) {
                 if target.system_proxy() && target.tun() {
@@ -3060,5 +3089,19 @@ mod tests {
         let (empty, next_empty) = select_retry_batch(&[], 5, 4);
         assert!(empty.is_empty());
         assert_eq!(next_empty, 0);
+    }
+
+    #[test]
+    fn autostart_target_mode_avoids_uac_when_tun_helper_not_ready() {
+        use aether_core::state::ProxyMode;
+
+        assert_eq!(autostart_target_mode(ProxyMode::Direct, false), ProxyMode::Direct);
+        assert_eq!(autostart_target_mode(ProxyMode::Direct, true), ProxyMode::Direct);
+        assert_eq!(autostart_target_mode(ProxyMode::SystemProxy, false), ProxyMode::SystemProxy);
+        assert_eq!(autostart_target_mode(ProxyMode::SystemProxy, true), ProxyMode::SystemProxy);
+        assert_eq!(autostart_target_mode(ProxyMode::Tun, false), ProxyMode::Direct);
+        assert_eq!(autostart_target_mode(ProxyMode::Tun, true), ProxyMode::Tun);
+        assert_eq!(autostart_target_mode(ProxyMode::Both, false), ProxyMode::SystemProxy);
+        assert_eq!(autostart_target_mode(ProxyMode::Both, true), ProxyMode::Both);
     }
 }

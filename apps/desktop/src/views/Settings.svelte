@@ -114,6 +114,15 @@
     }
   }
 
+  async function toggleAutoStartKernel(ev: Event): Promise<void> {
+    const input = ev.currentTarget as HTMLInputElement;
+    const next = input.checked;
+    const ok = await store.setPrefs({ autoStartKernel: next });
+    if (!ok) {
+      input.checked = !next;
+    }
+  }
+
   async function toggleAutoCheckUpdates(ev: Event): Promise<void> {
     const next = (ev.currentTarget as HTMLInputElement).checked;
     const ok = await store.setPrefs({ autoCheckUpdates: next });
@@ -328,7 +337,7 @@
   });
   let startupSummary = $derived(
     [
-      '手动连接',
+      (prefs?.auto_start_kernel ?? true) ? '自启内核' : '手动连接',
       CLOSE_ACTIONS.find((a) => a.id === (prefs?.close_action ?? 'ask'))?.label ?? '每次询问',
       prefs?.floating_enabled
         ? floatingStyle === 'cat'
@@ -718,7 +727,25 @@
             </label>
           </div>
 
-          <p class="hint">系统代理和虚拟网卡分别记忆。点击电源键连接后，已选开关才会生效。</p>
+          <div class="setting-row">
+            <div>
+              <strong>启动时自动运行内核</strong>
+              <p class="hint" style="margin:2px 0 0">
+                打开程序后自动启动内核并连接上次的配置（默认开启）
+              </p>
+            </div>
+            <label class="switch">
+              <input
+                type="checkbox"
+                checked={prefs?.auto_start_kernel ?? true}
+                onchange={toggleAutoStartKernel}
+                aria-label="启动时自动运行内核"
+              />
+              <span class="track"></span>
+            </label>
+          </div>
+
+          <p class="hint">系统代理和虚拟网卡分别记忆；开启「启动时自动运行内核」时打开程序即自动连接，关闭后需手动点击电源键。</p>
 
           <div class="setting-row">
             <div>

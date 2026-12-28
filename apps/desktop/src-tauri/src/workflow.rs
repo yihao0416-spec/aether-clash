@@ -1313,6 +1313,17 @@ impl Workflow {
     /// Ensure the sidecar kernel is running: if not, re-apply the active
     /// profile's last_good (full staging + G1–G5). Used when switching back
     /// from TUN (whose kernel is owned by the privileged helper) to SystemProxy.
+    /// `true` when at least one active or adopted profile has a usable version/source
+    /// suitable for launch-time auto-start (never auto-connects an unadopted local discovery).
+    pub fn has_usable_profile_for_autostart(&self) -> bool {
+        let Ok(list) = self.profiles.list() else {
+            return false;
+        };
+        list.iter().any(|p| {
+            self.profile_has_usable_source(p) && (p.active || !self.is_unadopted_discovery(p))
+        })
+    }
+
     pub fn ensure_running(&self) -> UpdateReport {
         let _guard = self.lock();
         self.ensure_running_impl(false)
@@ -3222,6 +3233,27 @@ mod tests {
         assert!(!r.outcome.ok);
         assert!(r.error.as_deref().unwrap_or("").contains("url changed"), "{:?}", r.error);
         assert!(wf.store_for("sub").list_versions().unwrap().is_empty(), "old URL bytes must not be applied to new URL");
+    }
+
+    #[test]
+    fn has_usable_profile_for_autostart_ignores_empty_and_unadopted_discoveries() {
+        let (tmp, wf) = local_workflow("autostart-usable");
+        assert!(!wf.has_usable_profile_for_autostart());
+
+        let src = tmp.path().join("discovered.yaml");
+        fs::write(&src, clash_with_node("n1")).unwrap();
+        let imp = wf.import_local_file("disc", "Discovered", src.to_str().unwrap());
+        assert!(imp.error.is_none(), "{imp:?}");
+        assert!(
+            !wf.has_usable_profile_for_autostart(),
+            "unadopted local discovery must not trigger launch auto-start"
+        );
+
+        wf.adopt_local_profile("disc").unwrap();
+        assert!(
+            wf.has_usable_profile_for_autostart(),
+            "adopted profile with usable source should allow launch auto-start"
+        );
     }
 
 }

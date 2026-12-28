@@ -517,6 +517,12 @@ fn helper_answers(_state: &AppState) -> bool {
     false
 }
 
+/// Returns `true` when the privileged TUN helper answers on its Named Pipe
+/// without prompting for elevation.
+pub(crate) fn tun_helper_ready(state: &AppState) -> bool {
+    helper_answers(state)
+}
+
 /// Make sure the built-in privileged TUN helper answers on its Named Pipe.
 ///
 /// * already answering → nothing to do (the everyday case, no UAC);

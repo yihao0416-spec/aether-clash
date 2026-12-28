@@ -2152,6 +2152,24 @@ fn spawn_startup_tun_cleanup(app: AppHandle) {
         if let Err(e) = modes::stop_kernel_and_converge_locked_startup_check(&state) {
             eprintln!("startup: proxy consistency check: {e}");
         }
+        let should_autostart = !state.is_shutting_down()
+            && state.prefs_snapshot().auto_start_kernel
+            && state.workflow.kernel.active_kernel() == kernel::ActiveKernel::None
+            && state.workflow.has_usable_profile_for_autostart();
+        if should_autostart {
+            match commands::start_on_launch(&state) {
+                Ok(report) if !report.outcome.ok => {
+                    if let Some(err) = report.error.or(report.outcome.error) {
+                        eprintln!("startup autostart failed: {err}");
+                    }
+                }
+                Err(err) => eprintln!("startup autostart: {err}"),
+                Ok(_) => {}
+            }
+            drop(_op);
+            request_tray_sync(&app);
+            commands::notify_state_changed(&app);
+        }
     });
 }
 
