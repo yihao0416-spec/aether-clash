@@ -1214,6 +1214,7 @@ pub fn app_prefs_set(
     restore_last_mode: Option<bool>,
     close_action: Option<crate::prefs::CloseAction>,
     floating_enabled: Option<bool>,
+    floating_style: Option<crate::prefs::FloatingStyle>,
     floating_pos: Option<(i32, i32)>,
     auto_check_updates: Option<bool>,
     skipped_update_version: Option<String>,
@@ -1232,6 +1233,9 @@ pub fn app_prefs_set(
         }
         if let Some(v) = floating_enabled {
             next.floating_enabled = v;
+        }
+        if let Some(v) = floating_style {
+            next.floating_style = v;
         }
         if let Some(v) = floating_pos {
             next.floating_pos = Some(v);

@@ -14,7 +14,12 @@
   } from '../lib/theme.svelte';
   import Icon from '../lib/Icon.svelte';
   import BrandMark from '../lib/BrandMark.svelte';
-  import type { CloseAction, TunStatus } from '../lib/ipc';
+  import type { CloseAction, FloatingStyle, TunStatus } from '../lib/ipc';
+
+  const FLOATING_STYLES: { id: FloatingStyle; label: string; hint: string }[] = [
+    { id: 'orb', label: '水晶球', hint: '正圆液态水波（默认）' },
+    { id: 'cat', label: '猫耳胶囊', hint: '双速宽屏 · 脉动光效' },
+  ];
 
   const CLOSE_ACTIONS: { id: CloseAction; label: string; hint: string }[] = [
     { id: 'ask', label: '每次询问', hint: '点击关闭时弹出选择框' },
@@ -70,6 +75,7 @@
 
   let isWindows = $derived((store.info?.platform ?? 'unknown') === 'windows');
   let prefs = $derived(store.prefs);
+  let floatingStyle = $derived<FloatingStyle>(prefs?.floating_style ?? 'orb');
   let kernelRunning = $derived(store.kernelIsRunning());
 
   async function loadAutostart(): Promise<void> {
@@ -146,6 +152,12 @@
       input.checked = ok ?? !next;
     }
     await store.refreshPrefs();
+  }
+
+  /** Switch collapsed floating widget style (`orb` | `cat`). */
+  async function setFloatingStyle(style: FloatingStyle): Promise<void> {
+    if (floatingStyle === style) return;
+    await store.setFloatingStyle(style);
   }
 
   async function uninstallService(): Promise<void> {
@@ -318,7 +330,11 @@
     [
       '手动连接',
       CLOSE_ACTIONS.find((a) => a.id === (prefs?.close_action ?? 'ask'))?.label ?? '每次询问',
-      prefs?.floating_enabled ? '悬浮球开' : '悬浮球关',
+      prefs?.floating_enabled
+        ? floatingStyle === 'cat'
+          ? '悬浮球开（猫耳）'
+          : '悬浮球开'
+        : '悬浮球关',
     ].join(' · '),
   );
   let diagSummary = $derived(
@@ -747,7 +763,7 @@
             <div>
               <strong>桌面悬浮球</strong>
               <p class="hint" style="margin:2px 0 0">
-                桌面上常驻一颗正圆悬浮球，实时显示延迟与下载速度，点击即可换节点（关闭主窗口后依然保留）
+                桌面上常驻悬浮组件，实时显示延迟与上传/下载网速，点击即可换节点（关闭主窗口后依然保留）
               </p>
             </div>
             <label class="switch">
@@ -759,6 +775,86 @@
               />
               <span class="track"></span>
             </label>
+          </div>
+
+          <div class="setting-row style-row">
+            <div>
+              <strong>悬浮球样式</strong>
+              <p class="hint" style="margin:2px 0 0">
+                切换收起态外观，默认使用正圆液态水晶球；开启悬浮球时立即生效
+              </p>
+            </div>
+            <div class="float-style-grid" role="radiogroup" aria-label="悬浮球样式">
+              {#each FLOATING_STYLES as s (s.id)}
+                {@const active = floatingStyle === s.id}
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  class="float-style-card"
+                  class:active
+                  onclick={() => void setFloatingStyle(s.id)}
+                >
+                  <span class="style-preview" aria-hidden="true">
+                    {#if s.id === 'orb'}
+                      <span class="mini-orb">
+                        <span class="mini-orb-wave"></span>
+                        <span class="mini-orb-shine"></span>
+                      </span>
+                    {:else}
+                      <svg class="mini-cat" viewBox="0 0 88 48" width="66" height="36" fill="none">
+                        <defs>
+                          <linearGradient id="prev-cat-bg" x1="0" y1="6" x2="0" y2="44" gradientUnits="userSpaceOnUse">
+                            <stop offset="0%" stop-color="#0d3272" />
+                            <stop offset="55%" stop-color="#04163b" />
+                            <stop offset="100%" stop-color="#020818" />
+                          </linearGradient>
+                          <linearGradient id="prev-cat-ear" x1="0" y1="5" x2="0" y2="16" gradientUnits="userSpaceOnUse">
+                            <stop offset="0%" stop-color="#42ceff" />
+                            <stop offset="100%" stop-color="#0a63cc" />
+                          </linearGradient>
+                        </defs>
+                        <path
+                          d="M 26 11.5 C 35.5 9.6 52.5 9.6 62 11.5 C 65.5 7.4 69.5 3.8 72.5 4.1 C 75.5 4.4 76.8 9.2 77.6 15.2 C 83 18.5 84.5 23.8 84.5 29 C 84.5 37.5 77.5 43.2 64 44 C 52 44.6 36 44.6 24 44 C 10.5 43.2 3.5 37.5 3.5 29 C 3.5 23.8 5 18.5 10.4 15.2 C 11.2 9.2 12.5 4.4 15.5 4.1 C 18.5 3.8 22.5 7.4 26 11.5 Z"
+                          fill="url(#prev-cat-bg)"
+                          stroke="#18b8ff"
+                          stroke-width="2.2"
+                          stroke-linejoin="round"
+                        />
+                        <path
+                          d="M 12.8 14.4 C 13.6 9.8 14.8 6.6 16.6 6.6 C 18.4 6.6 21.4 9.1 23.6 11.9 C 19.8 12.5 16 13.4 12.8 14.4 Z"
+                          fill="url(#prev-cat-ear)"
+                        />
+                        <path
+                          d="M 75.2 14.4 C 74.4 9.8 73.2 6.6 71.4 6.6 C 69.6 6.6 66.6 9.1 64.4 11.9 C 68.2 12.5 72 13.4 75.2 14.4 Z"
+                          fill="url(#prev-cat-ear)"
+                        />
+                        <path
+                          d="M 26 11.5 C 35.5 9.6 52.5 9.6 62 11.5 C 65.5 7.4 69.5 3.8 72.5 4.1 C 75.5 4.4 76.8 9.2 77.6 15.2 C 83 18.5 84.5 23.8 84.5 29 C 84.5 37.5 77.5 43.2 64 44 C 52 44.6 36 44.6 24 44 C 10.5 43.2 3.5 37.5 3.5 29 C 3.5 23.8 5 18.5 10.4 15.2 C 11.2 9.2 12.5 4.4 15.5 4.1 C 18.5 3.8 22.5 7.4 26 11.5 Z"
+                          stroke="#7ce8ff"
+                          stroke-width="0.9"
+                          stroke-linejoin="round"
+                        />
+                        <line x1="44" y1="18" x2="44" y2="33" stroke="#7ce8ff" stroke-opacity="0.7" stroke-width="0.9" />
+                        <rect x="20" y="23" width="16" height="3.2" rx="1.6" fill="#f8fbff" fill-opacity="0.92" />
+                        <rect x="52" y="23" width="16" height="3.2" rx="1.6" fill="#f8fbff" fill-opacity="0.92" />
+                        <path d="M 19 36 H 25 L 27 37.5 L 29.5 33 L 31.8 39 L 33.8 35.5 L 35.5 36 H 39" stroke="#3be8ff" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+                        <rect x="54" y="34.5" width="12" height="2.6" rx="1.3" fill="#e0f7ff" fill-opacity="0.85" />
+                      </svg>
+                    {/if}
+                  </span>
+                  <span class="style-meta">
+                    <span class="style-name">{s.label}</span>
+                    <span class="style-hint">{s.hint}</span>
+                  </span>
+                  {#if active}
+                    <span class="style-check" aria-hidden="true">
+                      <Icon name="check" size={11} />
+                    </span>
+                  {/if}
+                </button>
+              {/each}
+            </div>
           </div>
 
           <div class="setting-row">
@@ -1115,6 +1211,123 @@
     max-width: 46%;
   }
 
+  .float-style-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    flex: 0 0 320px;
+    max-width: 52%;
+  }
+
+  .float-style-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 7px;
+    padding: 10px 10px 9px;
+    border-radius: var(--radius-inner);
+    border: 1px solid var(--line);
+    background: var(--card-2);
+    color: var(--text);
+    text-align: center;
+    transition: border-color 0.16s ease, background 0.16s ease;
+  }
+
+  .float-style-card:hover:not(:disabled) {
+    border-color: var(--primary-ring);
+    background: var(--card-hover);
+  }
+
+  .float-style-card:active:not(:disabled) {
+    transform: none;
+  }
+
+  .float-style-card.active,
+  .float-style-card.active:hover:not(:disabled) {
+    border-color: var(--primary);
+    background: color-mix(in srgb, var(--primary) 10%, var(--card-2));
+  }
+
+  .style-preview {
+    height: 40px;
+    display: grid;
+    place-items: center;
+    width: 100%;
+  }
+
+  .mini-orb {
+    position: relative;
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    overflow: hidden;
+    border: 1px solid rgba(255, 255, 255, 0.58);
+    background: radial-gradient(circle at 34% 26%, rgba(255, 255, 255, 0.62), rgba(18, 22, 34, 0.58) 58%, rgba(10, 12, 20, 0.78));
+    box-shadow: inset 0 1px 3px rgba(255, 255, 255, 0.55), inset 0 -4px 6px rgba(5, 150, 105, 0.45);
+  }
+
+  .mini-orb-wave {
+    position: absolute;
+    left: -10%;
+    right: -10%;
+    bottom: -2px;
+    height: 54%;
+    border-radius: 42% 46% 0 0;
+    background: linear-gradient(180deg, rgba(52, 211, 153, 0.68), rgba(4, 120, 87, 0.9));
+  }
+
+  .mini-orb-shine {
+    position: absolute;
+    left: 6px;
+    top: 4px;
+    width: 15px;
+    height: 7px;
+    border-radius: 50%;
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.8), transparent);
+    transform: rotate(-18deg);
+  }
+
+  .mini-cat {
+    display: block;
+    overflow: visible;
+  }
+
+  .style-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .style-name {
+    font-size: calc(12px * var(--ui-scale));
+    font-weight: 650;
+    color: var(--text-strong);
+    line-height: 1.25;
+  }
+
+  .style-hint {
+    font-size: calc(10.5px * var(--ui-scale));
+    color: var(--muted);
+    line-height: 1.25;
+    white-space: nowrap;
+  }
+
+  .style-check {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 18px;
+    height: 18px;
+    border-radius: 999px;
+    background: var(--primary);
+    color: var(--on-primary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
   .swatches {
     display: flex;
     flex-wrap: wrap;
@@ -1334,6 +1547,12 @@
     }
 
     .setting-row .seg {
+      flex: none;
+      max-width: none;
+      width: 100%;
+    }
+
+    .float-style-grid {
       flex: none;
       max-width: none;
       width: 100%;

@@ -54,6 +54,28 @@ export function formatCompactRate(bytesPerSec: number): string {
   return `${text}${units[i]}`;
 }
 
+/**
+ * Split rate for the cat-ear floating monitor (`{ value: "12.8", unit: "MB/s" }`).
+ * Keeps one decimal below 100 to avoid horizontal layout jitter.
+ */
+export function splitCompactRate(bytesPerSec: number): { value: string; unit: string } {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) {
+    return { value: '0', unit: 'B/s' };
+  }
+  if (bytesPerSec < 1024) {
+    return { value: String(Math.round(bytesPerSec)), unit: 'B/s' };
+  }
+  const units = ['KB/s', 'MB/s', 'GB/s', 'TB/s'];
+  let v = bytesPerSec / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
+  const value = v >= 100 ? String(Math.round(v)) : v.toFixed(1);
+  return { value, unit: units[i] };
+}
+
 /** `HH:MM:SS` wall-clock uptime (the status card shows a running clock). */
 export function formatClock(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) {

@@ -16,7 +16,7 @@
   import { cubicOut } from 'svelte/easing';
   import { listen } from '@tauri-apps/api/event';
   import * as api from '../lib/ipc';
-  import { DELAY_TIMEOUT_MS, type ProxyEntry, type RuleMode } from '../lib/ipc';
+  import { DELAY_TIMEOUT_MS, type FloatingStyle, type ProxyEntry, type RuleMode } from '../lib/ipc';
   import { store, modeLabel, ruleModeLabel } from '../lib/store.svelte';
   import { isKernelTransitioning, isProxyEngaged, kernelStatusText, proxySwitchActive } from '../lib/profile-lifecycle';
   import { formatBytes, formatRate, formatCompactRate, delayClass } from '../lib/format';
@@ -34,6 +34,7 @@
   import { ProxySwitchCoordinator } from '../lib/proxy-switch';
   import Icon from '../lib/Icon.svelte';
   import Flag from '../lib/Flag.svelte';
+  import FloatingCatWidget from '../lib/FloatingCatWidget.svelte';
   import { detectCountryCode, stripFlagEmoji } from '../lib/flags';
   import * as win from '../lib/window';
 
@@ -61,6 +62,10 @@
 
   let expanded = $state(false);
   let editingSize = $state(false);
+  let liveFloatingStyle = $state<FloatingStyle | null>(null);
+  let floatingStyle = $derived<FloatingStyle>(
+    liveFloatingStyle ?? store.prefs?.floating_style ?? 'orb',
+  );
   let panelW = $state(PANEL_DEFAULT.w);
   let panelH = $state(PANEL_DEFAULT.h);
   let resizingKind = $state<'corner' | 'right' | 'bottom' | null>(null);
@@ -480,7 +485,7 @@
   let shownDelay = $derived(kernelRunning && probeTarget ? delays[probeTarget] ?? null : null);
 
   /** Outer ring colour: green / amber / coral by latency, grey when stopped. */
-  let ringCls = $derived.by(() => {
+  let ringCls = $derived.by<'ok' | 'warn' | 'bad' | 'idle'>(() => {
     if (!kernelRunning) return 'idle';
     if (shownDelay !== null) {
       if (shownDelay < 0) return 'bad';
@@ -799,9 +804,13 @@
     const unlistenState = listen('aether://state-changed', () => {
       if (visible) {
         store.syncSharedProxyState();
-        void Promise.all([store.refreshProfiles(), store.refreshStatus()]);
+        void Promise.all([store.refreshPrefs(), store.refreshProfiles(), store.refreshStatus()]);
         if (expanded) void store.refreshConnections();
       }
+    });
+    const unlistenStyle = listen<FloatingStyle>('aether://floating-style', (event) => {
+      liveFloatingStyle = event.payload === 'cat' ? 'cat' : 'orb';
+      void store.refreshPrefs();
     });
     return () => {
       disposed = true;
@@ -813,64 +822,83 @@
       void unlistenExpanded.then((off) => off());
       void unlistenTraffic.then((off) => off());
       void unlistenState.then((off) => off());
+      void unlistenStyle.then((off) => off());
     };
   });
 </script>
 {#if !expanded}
-  <!-- Collapsed translucent liquid crystal orb: drag anywhere, click (travel < 4 px) to open. -->
+  <!-- Collapsed floating widget: circular liquid crystal orb (default) or cat-ear dual-speed monitor. -->
   <div class="ball-wrap">
-    <button
-      type="button"
-      class="ball {ringCls}"
-      class:dragging
-      style={`--level:${liquidLevel}%`}
-      aria-label={ballTitle}
-      title={ballTitle}
-      onpointerdown={onPointerDown}
-      onpointermove={onPointerMove}
-      onpointerup={onPointerUp}
-      onpointercancel={onPointerCancel}
-      onclick={() => toggleExpanded(true)}
-    >
-      <!-- Dual counter-scrolling translucent liquid waves clipped inside the glass orb -->
-      <span class="orb-liquid" aria-hidden="true">
-        <span class="wave-layer back">
-          <svg class="wave-svg back" viewBox="0 0 120 12" preserveAspectRatio="none">
-            <path d="M0 6 Q15 1 30 6 T60 6 T90 6 T120 6 V12 H0 Z" />
-          </svg>
-        </span>
-        <span class="wave-layer front">
-          <svg class="wave-svg front" viewBox="0 0 120 12" preserveAspectRatio="none">
-            <path d="M0 6 Q15 10.5 30 6 T60 6 T90 6 T120 6 V12 H0 Z" />
-          </svg>
-        </span>
-        <span class="bubble b1"></span>
-        <span class="bubble b2"></span>
-        <span class="bubble b3"></span>
-      </span>
-
-      <span class="orb-glint" aria-hidden="true"></span>
-
-      <span class="ball-top">
-        {#if kernelRunning && shownDelay !== null}
-          <span class="ball-delay num">
-            {#if shownDelay < 0}超时{:else}{shownDelay}<small>ms</small>{/if}
+    {#if floatingStyle === 'cat'}
+      <FloatingCatWidget
+        {ringCls}
+        {kernelRunning}
+        {dragging}
+        upBytes={latest?.up ?? 0}
+        downBytes={latest?.down ?? 0}
+        {shownDelay}
+        {delayTesting}
+        title={ballTitle}
+        onpointerdown={onPointerDown}
+        onpointermove={onPointerMove}
+        onpointerup={onPointerUp}
+        onpointercancel={onPointerCancel}
+        onclick={() => toggleExpanded(true)}
+      />
+    {:else}
+      <button
+        type="button"
+        class="ball {ringCls}"
+        class:dragging
+        style={`--level:${liquidLevel}%`}
+        aria-label={ballTitle}
+        title={ballTitle}
+        onpointerdown={onPointerDown}
+        onpointermove={onPointerMove}
+        onpointerup={onPointerUp}
+        onpointercancel={onPointerCancel}
+        onclick={() => toggleExpanded(true)}
+      >
+        <!-- Dual counter-scrolling translucent liquid waves clipped inside the glass orb -->
+        <span class="orb-liquid" aria-hidden="true">
+          <span class="wave-layer back">
+            <svg class="wave-svg back" viewBox="0 0 120 12" preserveAspectRatio="none">
+              <path d="M0 6 Q15 1 30 6 T60 6 T90 6 T120 6 V12 H0 Z" />
+            </svg>
           </span>
-        {:else}
-          <span class="ball-dot {kernelRunning ? ringCls : 'idle'}"></span>
-        {/if}
-      </span>
-      <span class="ball-rates num">
-        <span class="ball-rate down">
-          <Icon name="download" size={8} />
-          <span>{formatCompactRate(latest?.down ?? 0)}</span>
+          <span class="wave-layer front">
+            <svg class="wave-svg front" viewBox="0 0 120 12" preserveAspectRatio="none">
+              <path d="M0 6 Q15 10.5 30 6 T60 6 T90 6 T120 6 V12 H0 Z" />
+            </svg>
+          </span>
+          <span class="bubble b1"></span>
+          <span class="bubble b2"></span>
+          <span class="bubble b3"></span>
         </span>
-        <span class="ball-rate up">
-          <Icon name="upload" size={8} />
-          <span>{formatCompactRate(latest?.up ?? 0)}</span>
+
+        <span class="orb-glint" aria-hidden="true"></span>
+
+        <span class="ball-top">
+          {#if kernelRunning && shownDelay !== null}
+            <span class="ball-delay num">
+              {#if shownDelay < 0}超时{:else}{shownDelay}<small>ms</small>{/if}
+            </span>
+          {:else}
+            <span class="ball-dot {kernelRunning ? ringCls : 'idle'}"></span>
+          {/if}
         </span>
-      </span>
-    </button>
+        <span class="ball-rates num">
+          <span class="ball-rate down">
+            <Icon name="download" size={8} />
+            <span>{formatCompactRate(latest?.down ?? 0)}</span>
+          </span>
+          <span class="ball-rate up">
+            <Icon name="upload" size={8} />
+            <span>{formatCompactRate(latest?.up ?? 0)}</span>
+          </span>
+        </span>
+      </button>
+    {/if}
   </div>
 {:else}
   <!-- The panel is a drag surface: pointer handlers on a box that carries

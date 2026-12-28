@@ -321,12 +321,15 @@ export function egressIpInfo(): Promise<EgressInfo | null> {
 // Launch preferences (auto start kernel / restore last mode)
 // ---------------------------------------------------------------------------
 
+export type FloatingStyle = 'orb' | 'cat';
+
 export interface AppPrefs {
   auto_start_kernel: boolean;
   restore_last_mode: boolean;
   last_mode: ProxyMode;
   close_action: CloseAction;
   floating_enabled: boolean;
+  floating_style: FloatingStyle;
   floating_pos: [number, number] | null;
   floating_size: [number, number] | null;
   auto_check_updates: boolean;
@@ -348,6 +351,7 @@ export function appPrefsSet(patch: {
   restoreLastMode?: boolean;
   closeAction?: CloseAction;
   floatingEnabled?: boolean;
+  floatingStyle?: FloatingStyle;
   floatingPos?: [number, number];
   autoCheckUpdates?: boolean;
   skippedUpdateVersion?: string;
@@ -359,6 +363,7 @@ export function appPrefsSet(patch: {
     restoreLastMode: patch.restoreLastMode ?? null,
     closeAction: patch.closeAction ?? null,
     floatingEnabled: patch.floatingEnabled ?? null,
+    floatingStyle: patch.floatingStyle ?? null,
     floatingPos: patch.floatingPos ?? null,
     autoCheckUpdates: patch.autoCheckUpdates ?? null,
     skippedUpdateVersion: patch.skippedUpdateVersion ?? null,
@@ -407,6 +412,11 @@ export function floatingSetSize(
     height: Math.round(height),
     persist,
   });
+}
+
+/** Switch the collapsed floating widget style (`orb` | `cat`) and resize live. */
+export function floatingSetStyle(style: FloatingStyle): Promise<AppPrefs> {
+  return invoke<AppPrefs>('floating_set_style', { style });
 }
 
 /** Bring the main window up (from the floating ball). */

@@ -1995,6 +1995,7 @@ class AppStore {
     restoreLastMode?: boolean;
     closeAction?: api.CloseAction;
     floatingEnabled?: boolean;
+    floatingStyle?: api.FloatingStyle;
     floatingPos?: [number, number];
     autoCheckUpdates?: boolean;
     skippedUpdateVersion?: string;
@@ -2003,6 +2004,17 @@ class AppStore {
   }): Promise<boolean> {
     const seq = ++this.seq.prefs;
     const next = await this.run('保存设置', () => api.appPrefsSet(patch));
+    if (next && seq === this.seq.prefs) {
+      this.prefs = next;
+      return true;
+    }
+    return next !== null;
+  }
+
+  /** Switch the collapsed floating widget style and resize any live window. */
+  async setFloatingStyle(style: api.FloatingStyle): Promise<boolean> {
+    const seq = ++this.seq.prefs;
+    const next = await this.run('切换悬浮球样式', () => api.floatingSetStyle(style));
     if (next && seq === this.seq.prefs) {
       this.prefs = next;
       return true;

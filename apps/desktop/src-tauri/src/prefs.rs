@@ -33,6 +33,22 @@ impl Default for CloseAction {
     }
 }
 
+/// Visual style of the collapsed desktop floating widget.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FloatingStyle {
+    /// Default circular translucent liquid crystal sphere (76×76).
+    Orb,
+    /// Horizontal glowing cat-ear dual-speed monitor capsule (174×94).
+    Cat,
+}
+
+impl Default for FloatingStyle {
+    fn default() -> Self {
+        FloatingStyle::Orb
+    }
+}
+
 /// Persisted position and size of the main window (physical pixels).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WindowBounds {
@@ -77,6 +93,8 @@ pub struct AppPrefs {
     pub close_action: CloseAction,
     /// Whether the floating ball is enabled.
     pub floating_enabled: bool,
+    /// Visual style of the collapsed floating widget (`orb` | `cat`).
+    pub floating_style: FloatingStyle,
     /// Last known position of the floating ball (x, y).
     pub floating_pos: Option<(i32, i32)>,
     /// Last known logical size (width, height) of the expanded floating panel.
@@ -103,6 +121,7 @@ impl Default for AppPrefs {
             selected_proxies: std::collections::BTreeMap::new(),
             close_action: CloseAction::Ask,
             floating_enabled: false,
+            floating_style: FloatingStyle::Orb,
             floating_pos: None,
             floating_size: None,
             main_window_bounds: None,
@@ -205,6 +224,7 @@ mod tests {
             selected_proxies: sel.clone(),
             close_action: CloseAction::Tray,
             floating_enabled: true,
+            floating_style: FloatingStyle::Cat,
             floating_pos: Some((100, 200)),
             floating_size: Some((480, 640)),
             main_window_bounds: Some(bounds),
@@ -222,6 +242,7 @@ mod tests {
         assert_eq!(back.selected_proxies, sel);
         assert_eq!(back.close_action, CloseAction::Tray);
         assert!(back.floating_enabled);
+        assert_eq!(back.floating_style, FloatingStyle::Cat);
         assert_eq!(back.floating_pos, Some((100, 200)));
         assert_eq!(back.floating_size, Some((480, 640)));
         assert_eq!(back.main_window_bounds, Some(bounds));
@@ -272,6 +293,7 @@ mod tests {
             selected_proxies: std::collections::BTreeMap::new(),
             close_action: CloseAction::Ask,
             floating_enabled: false,
+            floating_style: FloatingStyle::Orb,
             floating_pos: None,
             floating_size: None,
             main_window_bounds: None,
@@ -306,6 +328,7 @@ mod tests {
         assert_eq!(prefs.last_mode, ProxyMode::SystemProxy);
         assert_eq!(prefs.close_action, CloseAction::Ask);
         assert!(!prefs.floating_enabled);
+        assert_eq!(prefs.floating_style, FloatingStyle::Orb);
         assert_eq!(prefs.floating_pos, None);
         assert_eq!(prefs.main_window_bounds, None);
         assert!(prefs.auto_check_updates);

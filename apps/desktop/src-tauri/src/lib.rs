@@ -55,9 +55,17 @@ const TRAY_ID: &str = "aether-tray";
 const MAIN_WINDOW_LABEL: &str = "main";
 const FLOATING_WINDOW_LABEL: &str = "floating";
 
-/// Logical size of the collapsed floating ball: a 68 px sphere centred in a
-/// 76 px transparent window (4 px on every side lets the soft shadow breathe).
-const FLOATING_COLLAPSED: (f64, f64) = (76.0, 76.0);
+/// Logical size of the collapsed circular liquid crystal orb (76×76).
+const FLOATING_COLLAPSED_ORB: (f64, f64) = (76.0, 76.0);
+/// Logical size of the collapsed glowing cat-ear capsule (174×94).
+const FLOATING_COLLAPSED_CAT: (f64, f64) = (174.0, 94.0);
+
+fn floating_collapsed_size(style: prefs::FloatingStyle) -> (f64, f64) {
+    match style {
+        prefs::FloatingStyle::Orb => FLOATING_COLLAPSED_ORB,
+        prefs::FloatingStyle::Cat => FLOATING_COLLAPSED_CAT,
+    }
+}
 /// Logical size of the expanded floating panel (default / min / max bounds).
 const FLOATING_DEFAULT_SIZE: (u32, u32) = (400, 560);
 const FLOATING_MIN_SIZE: (u32, u32) = (320, 420);
@@ -77,6 +85,8 @@ const FLOATING_EXPANDED_EVENT: &str = "aether://floating-expanded";
 const FLOATING_VIEW_SCRIPT: &str = "window.__AETHER_VIEW__ = 'floating';";
 /// Emitted to the floating window when it is shown / hidden (`bool` payload).
 const FLOATING_VISIBILITY_EVENT: &str = "aether://floating-visibility";
+/// Emitted to the floating window when its collapsed visual style changes.
+const FLOATING_STYLE_EVENT: &str = "aether://floating-style";
 /// Emitted to the main window when the user closes it while `close_action` is
 /// `ask` (payload: none).
 const CLOSE_REQUESTED_EVENT: &str = "aether://close-requested";
@@ -131,6 +141,8 @@ pub struct AppState {
     bounds_flushing: AtomicBool,
     /// `false` until the main window has restored its saved bounds and been shown.
     main_window_ready: AtomicBool,
+    /// Whether the floating widget window is currently expanded into its panel.
+    floating_expanded: AtomicBool,
 }
 
 impl AppState {
@@ -180,6 +192,7 @@ impl AppState {
             bounds_seq: AtomicU64::new(0),
             bounds_flushing: AtomicBool::new(false),
             main_window_ready: AtomicBool::new(false),
+            floating_expanded: AtomicBool::new(false),
         }
     }
 
@@ -634,7 +647,13 @@ fn request_show_main_window(app: &AppHandle) {
 /// that contains it, falling back to the primary one — so a ball that was
 /// dragged off-screen or left on a monitor that no longer exists (or has a
 /// different resolution) is still reachable.
-fn clamp_floating_position(window: &WebviewWindow, x: i32, y: i32) -> (i32, i32) {
+fn clamp_floating_position(
+    window: &WebviewWindow,
+    x: i32,
+    y: i32,
+    logical_w: f64,
+    logical_h: f64,
+) -> (i32, i32) {
     let on_monitor = window.available_monitors().unwrap_or_default().into_iter().find(|m| {
         let pos = m.position();
         let size = m.size();
@@ -652,8 +671,8 @@ fn clamp_floating_position(window: &WebviewWindow, x: i32, y: i32) -> (i32, i32)
     };
     let size = monitor.size();
     let scale = monitor.scale_factor();
-    let w = (FLOATING_COLLAPSED.0 * scale) as i32;
-    let h = (FLOATING_COLLAPSED.1 * scale) as i32;
+    let w = (logical_w * scale) as i32;
+    let h = (logical_h * scale) as i32;
     let pos = monitor.position();
     let max_x = pos.x + size.width as i32 - w;
     let max_y = pos.y + size.height as i32 - h;
@@ -665,12 +684,22 @@ fn clamp_floating_position(window: &WebviewWindow, x: i32, y: i32) -> (i32, i32)
 
 /// Create the floating-ball window (collapsed) or show the existing one.
 fn show_floating_window(app: &AppHandle) {
+    let prefs = app.state::<AppState>().prefs_snapshot();
+    let (cw, ch) = floating_collapsed_size(prefs.floating_style);
     if let Some(window) = app.get_webview_window(FLOATING_WINDOW_LABEL) {
+        let is_expanded = app
+            .state::<AppState>()
+            .floating_expanded
+            .load(Ordering::SeqCst);
+        if !is_expanded {
+            let _ = window.set_size(LogicalSize::new(cw, ch));
+            clamp_floating_window_to_monitor(&window, cw, ch);
+        }
         let _ = window.show();
+        let _ = window.emit(FLOATING_STYLE_EVENT, prefs.floating_style);
         let _ = window.emit(FLOATING_VISIBILITY_EVENT, true);
         return;
     }
-    let prefs = app.state::<AppState>().prefs_snapshot();
     let builder = WebviewWindowBuilder::new(
         app,
         FLOATING_WINDOW_LABEL,
@@ -680,13 +709,13 @@ fn show_floating_window(app: &AppHandle) {
     .decorations(false)
     .transparent(true)
     // No native frame / drop shadow: a native shadow would paint a dark
-    // rectangle around the transparent window — the sphere draws its own.
+    // rectangle around the transparent window — the widget draws its own.
     .shadow(false)
     .always_on_top(true)
     .skip_taskbar(true)
     .resizable(false)
     .focused(false)
-    .inner_size(FLOATING_COLLAPSED.0, FLOATING_COLLAPSED.1)
+    .inner_size(cw, ch)
     .initialization_script(FLOATING_VIEW_SCRIPT);
     match builder.build() {
         Ok(window) => {
@@ -695,7 +724,7 @@ fn show_floating_window(app: &AppHandle) {
             // the same coordinate space — and clamped, because the monitor it
             // was saved on may be gone or have a different resolution.
             let (x, y) = prefs.floating_pos.unwrap_or((96, 160));
-            let (cx, cy) = clamp_floating_position(&window, x, y);
+            let (cx, cy) = clamp_floating_position(&window, x, y, cw, ch);
             let _ = window.set_position(PhysicalPosition::new(cx, cy));
         }
         Err(err) => eprintln!("failed to create floating window: {err}"),
@@ -792,16 +821,16 @@ fn apply_floating_panel_size(window: &WebviewWindow, width: u32, height: u32) ->
 /// ball usually sits near the right / bottom edge, and the panel is much
 /// bigger than the sphere), and tell its frontend which shape is showing.
 fn set_floating_expanded(window: &WebviewWindow, expanded: bool) {
+    let app = window.app_handle();
+    app.state::<AppState>()
+        .floating_expanded
+        .store(expanded, Ordering::SeqCst);
+    let prefs = app.state::<AppState>().prefs_snapshot();
     if expanded {
-        let (w, h) = window
-            .app_handle()
-            .state::<AppState>()
-            .prefs_snapshot()
-            .floating_size
-            .unwrap_or(FLOATING_DEFAULT_SIZE);
+        let (w, h) = prefs.floating_size.unwrap_or(FLOATING_DEFAULT_SIZE);
         apply_floating_panel_size(window, w, h);
     } else {
-        let (w, h) = FLOATING_COLLAPSED;
+        let (w, h) = floating_collapsed_size(prefs.floating_style);
         let _ = window.set_size(LogicalSize::new(w, h));
         clamp_floating_window_to_monitor(window, w, h);
     }
@@ -873,6 +902,46 @@ fn floating_set_size(
         state.update_prefs(|p| p.floating_size = Some((w, h)))?;
     }
     Ok((w, h))
+}
+
+/// Switch the collapsed floating widget style (`orb` | `cat`), persist it, and
+/// live-resize the collapsed window around its center point without disturbing
+/// an expanded panel.
+#[tauri::command]
+fn floating_set_style(
+    app: AppHandle,
+    style: prefs::FloatingStyle,
+) -> Result<prefs::AppPrefs, String> {
+    let state = app.state::<AppState>();
+    let prev_style = state.prefs_snapshot().floating_style;
+    let saved = state.update_prefs(|p| p.floating_style = style)?;
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let actor = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            if let Some(window) = actor.get_webview_window(FLOATING_WINDOW_LABEL) {
+                let is_expanded = actor
+                    .state::<AppState>()
+                    .floating_expanded
+                    .load(Ordering::SeqCst);
+                if !is_expanded {
+                    let (old_w, old_h) = floating_collapsed_size(prev_style);
+                    let (new_w, new_h) = floating_collapsed_size(style);
+                    let scale = window.scale_factor().unwrap_or(1.0);
+                    if let Ok(pos) = window.outer_position() {
+                        let dx = ((old_w - new_w) * scale / 2.0).round() as i32;
+                        let dy = ((old_h - new_h) * scale / 2.0).round() as i32;
+                        let _ = window.set_position(PhysicalPosition::new(pos.x + dx, pos.y + dy));
+                    }
+                    let _ = window.set_size(LogicalSize::new(new_w, new_h));
+                    clamp_floating_window_to_monitor(&window, new_w, new_h);
+                }
+                let _ = window.emit(FLOATING_STYLE_EVENT, style);
+            }
+        });
+        commands::notify_state_changed(&handle);
+    });
+    Ok(saved)
 }
 
 /// Show the main window from the floating ball / tray.
@@ -1869,6 +1938,7 @@ pub fn run() {
             floating_set_expanded,
             floating_save_pos,
             floating_set_size,
+            floating_set_style,
             floating_show_main,
             commands::kernel_version_info,
             commands::kernel_check_update,
@@ -2266,6 +2336,12 @@ mod floating_size_tests {
         assert_eq!(clamp_floating_size(480, 640), (480, 640));
         assert_eq!(clamp_floating_size(1200, 1400), FLOATING_MAX_SIZE);
     }
+
+    #[test]
+    fn floating_collapsed_size_matches_styles() {
+        assert_eq!(floating_collapsed_size(prefs::FloatingStyle::Orb), (76.0, 76.0));
+        assert_eq!(floating_collapsed_size(prefs::FloatingStyle::Cat), (174.0, 94.0));
+    }
 }
 
 #[cfg(test)]
@@ -2409,6 +2485,7 @@ mod obs_collector_attach_tests {
                 bounds_seq: AtomicU64::new(0),
                 bounds_flushing: AtomicBool::new(false),
                 main_window_ready: AtomicBool::new(false),
+                floating_expanded: AtomicBool::new(false),
             };
             Self { state, root, proxy }
         }

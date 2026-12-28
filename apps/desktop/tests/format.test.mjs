@@ -15,6 +15,7 @@ const { outputText } = ts.transpileModule(source, {
 });
 const {
   formatCompactRate,
+  splitCompactRate,
   splitBytes,
   formatBytes,
   delayClass,
@@ -74,6 +75,20 @@ test('formatCompactRate never exceeds five characters for realistic rates', () =
     assert.match(text, /^\d+(\.\d)?[BKMGT]$/);
     assert.ok(text.length <= 5, `${bytes} -> ${text}`);
   }
+});
+
+test('splitCompactRate formats split numeric and unit parts for the cat-ear widget', () => {
+  for (const bad of [0, -1, -1024, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    assert.deepEqual(splitCompactRate(bad), { value: '0', unit: 'B/s' });
+  }
+  assert.deepEqual(splitCompactRate(128), { value: '128', unit: 'B/s' });
+  assert.deepEqual(splitCompactRate(1024), { value: '1.0', unit: 'KB/s' });
+  assert.deepEqual(splitCompactRate(1.5 * 1024), { value: '1.5', unit: 'KB/s' });
+  assert.deepEqual(splitCompactRate(388 * 1024), { value: '388', unit: 'KB/s' });
+  assert.deepEqual(splitCompactRate(12.8 * 1024 ** 2), { value: '12.8', unit: 'MB/s' });
+  assert.deepEqual(splitCompactRate(86.4 * 1024 ** 2), { value: '86.4', unit: 'MB/s' });
+  assert.deepEqual(splitCompactRate(1.2 * 1024 ** 3), { value: '1.2', unit: 'GB/s' });
+  assert.deepEqual(splitCompactRate(2.5 * 1024 ** 4), { value: '2.5', unit: 'TB/s' });
 });
 
 test('formatBytes / splitBytes keep their existing contracts', () => {
