@@ -418,6 +418,10 @@
     gap: 6px;
   }
 
+  .kum-foot-right {
+    margin-left: auto;
+  }
+
   .pill-cancel,
   .pill-primary {
     height: 34px;

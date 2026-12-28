@@ -351,6 +351,8 @@
   .um-titles p {
     margin: 0;
     line-height: 1.4;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
 
   .um-details {
@@ -445,6 +447,10 @@
     display: flex;
     align-items: center;
     gap: 6px;
+  }
+
+  .um-foot-right {
+    margin-left: auto;
   }
 
   .pill-cancel,

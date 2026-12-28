@@ -532,6 +532,12 @@
     gap: 6px;
     color: var(--muted);
     font-size: calc(11.5px * var(--ui-scale));
+    white-space: nowrap;
+    flex: none;
+  }
+
+  .sort-control > span {
+    white-space: nowrap;
   }
 
   .sort-select {

@@ -333,7 +333,7 @@
         <div class="info-row">
           <span class="info-k">当前版本</span>
           <span class="info-v num">
-            {active.active_version ?? active.last_good ?? '—'} · 共 {active.versions.length} 个版本
+            <span class="nowrap">{active.active_version ?? active.last_good ?? '—'} · 共 {active.versions.length} 个版本</span>
             {#if active.local_source?.pending_version}
               <span class="badge soft-warn pending-pill">待应用 {active.local_source.pending_version}</span>
             {/if}
@@ -417,20 +417,21 @@
             if (e.key === 'Enter') void importUrl();
           }}
         />
-        <div class="row">
+        <div class="import-foot">
           <span class="muted small">拉取校验后应用（直连模式需开启系统代理）</span>
-          <span class="spacer"></span>
-          {#if importOpen && myProfiles.length}
-            <button type="button" class="ghost sm" onclick={() => (importOpen = false)}>取消</button>
-          {/if}
-          <button
-            type="button"
-            class="pill-primary sm-pill"
-            disabled={submitting || !!store.busy || !urlValue.trim()}
-            onclick={() => void importUrl()}
-          >
-            <Icon name="download" size={13} />{submitting ? '导入中…' : '导入并应用'}
-          </button>
+          <div class="import-btns">
+            {#if importOpen && myProfiles.length}
+              <button type="button" class="ghost sm" onclick={() => (importOpen = false)}>取消</button>
+            {/if}
+            <button
+              type="button"
+              class="pill-primary sm-pill"
+              disabled={submitting || !!store.busy || !urlValue.trim()}
+              onclick={() => void importUrl()}
+            >
+              <Icon name="download" size={13} />{submitting ? '导入中…' : '导入并应用'}
+            </button>
+          </div>
         </div>
       </section>
     {/if}
@@ -614,6 +615,9 @@
   .sw-sub {
     font-size: calc(11.5px * var(--ui-scale));
     color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .sw-err {
@@ -684,6 +688,24 @@
     font-size: calc(12.5px * var(--ui-scale));
     font-weight: 650;
     color: var(--text-strong);
+  }
+
+  .import-foot {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .import-btns {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .import-btns > button {
+    flex: none;
+    white-space: nowrap;
   }
 
   /* ---- discovered local configs ---- */
@@ -802,6 +824,10 @@
     min-width: 0;
   }
 
+  .info-usage-main > * {
+    white-space: nowrap;
+  }
+
   .info-usage-main strong {
     font-size: calc(18px * var(--ui-scale));
     font-weight: 700;
@@ -856,6 +882,7 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+    min-width: 0;
     padding: 8px 10px;
     border-radius: 12px;
     background: var(--card);
@@ -865,6 +892,9 @@
     font-size: calc(12.5px * var(--ui-scale));
     font-weight: 650;
     color: var(--text-strong);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .info-stats {
@@ -877,14 +907,15 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
-    padding: 11px 12px;
+    min-width: 0;
+    padding: 10px 10px;
     border-radius: 16px;
     background: var(--card-2);
     border: 1px solid var(--line);
   }
 
   .stat-tile strong {
-    font-size: calc(14px * var(--ui-scale));
+    font-size: calc(13px * var(--ui-scale));
     font-weight: 650;
     color: var(--text-strong);
     white-space: nowrap;
@@ -928,6 +959,14 @@
     justify-content: flex-end;
     flex-wrap: wrap;
     gap: 6px;
+  }
+
+  .info-v.ellipsis {
+    display: block;
+  }
+
+  .nowrap {
+    white-space: nowrap;
   }
 
   .info-v-copy {

@@ -289,12 +289,12 @@
                   <td class="host mono">{connection.remoteIp.includes(':') ? '[' + connection.remoteIp + ']' : connection.remoteIp}:{connection.remotePort}</td>
                   <td><span class="badge small">{connection.protocol ?? 'TCP'}</span></td>
                   <td class="host mono">{connection.localIp.includes(':') ? '[' + connection.localIp + ']' : connection.localIp}:{connection.localPort}</td>
-                  <td>
+                  <td class="rule-cell">
                     {#if matched?.rule}<span class="badge small">{matched.rule}</span>{/if}
-                    <span class="muted small">{formatChainText(matched?.chains) || (matched ? '内核连接' : '未进入内核')}</span>
+                    <span class="muted small ellipsis" title={formatChainText(matched?.chains) || (matched ? '内核连接' : '未进入内核')}>{formatChainText(matched?.chains) || (matched ? '内核连接' : '未进入内核')}</span>
                   </td>
                   <td class="num">{matched ? formatBytes((matched.upload ?? 0) + (matched.download ?? 0)) : '—'}</td>
-                  <td class="muted small">{matched ? 'mihomo / Windows TCP' : (connection.source ?? 'Windows TCP')}</td>
+                  <td class="muted small source-cell">{matched ? 'mihomo / Windows TCP' : (connection.source ?? 'Windows TCP')}</td>
                 </tr>
               {/each}
             </tbody>
@@ -324,9 +324,9 @@
                     <span class="host-name">{c.metadata?.host || c.metadata?.destinationIP || '—'}</span>
                     <span class="muted mono">:{c.metadata?.destinationPort ?? ''}</span>
                   </td>
-                  <td>
+                  <td class="rule-cell" title={`${c.rule ?? ''}${c.rulePayload ? ' ' + c.rulePayload : ''}`}>
                     {#if c.rule}<span class="badge small">{c.rule}</span>{/if}
-                    {#if c.rulePayload}<span class="muted small"> {c.rulePayload}</span>{/if}
+                    {#if c.rulePayload}<span class="muted small ellipsis">{c.rulePayload}</span>{/if}
                   </td>
                   <td class="chain mono">
                     {#if c.chains?.length}
@@ -467,6 +467,10 @@
   .proc-cell strong {
     font-weight: 600;
     color: var(--text-strong);
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .table-wrap {
@@ -483,6 +487,30 @@
     padding: 9px 12px;
   }
 
+  .table-wrap :global(th),
+  .table-wrap :global(td.num),
+  .source-cell {
+    white-space: nowrap;
+  }
+
+  .rule-cell {
+    max-width: 220px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .rule-cell .badge {
+    margin-right: 4px;
+    vertical-align: middle;
+  }
+
+  .rule-cell .ellipsis {
+    display: inline-block;
+    max-width: 150px;
+    vertical-align: middle;
+  }
+
   .exit-chain {
     display: inline-flex;
     align-items: center;
@@ -493,6 +521,7 @@
 
   .host {
     max-width: 240px;
+    white-space: nowrap;
   }
 
   .host-name {

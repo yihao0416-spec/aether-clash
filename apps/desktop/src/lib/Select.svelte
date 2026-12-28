@@ -55,14 +55,13 @@
     };
   }
 
-  function updatePosition(): void {
+  function updatePosition(measuredWidth?: number): void {
     if (!triggerEl) return;
     const rect = triggerEl.getBoundingClientRect();
     const gap = 6;
     const edgePad = 8;
     const maxW = Math.min(360, window.innerWidth - edgePad * 2);
-    const desiredW = Math.max(rect.width, Math.min(maxW, rect.width));
-    const width = Math.min(desiredW, maxW);
+    const width = Math.min(maxW, Math.max(rect.width, measuredWidth ?? rect.width));
     const left = Math.max(edgePad, Math.min(rect.left, window.innerWidth - width - edgePad));
 
     const estHeight = Math.min(260, options.length * 36 + 10);
@@ -96,6 +95,8 @@
     updatePosition();
     open = true;
     await tick();
+    const measuredW = menuEl?.getBoundingClientRect().width;
+    if (measuredW) updatePosition(measuredW);
     scrollActiveIntoView();
   }
 

@@ -67,12 +67,11 @@
         <Icon name="close" size={17} />
       </button>
       <div class="drawer-title">
-        <h2>{title}</h2>
+        <h2 {title}>{title}</h2>
         {#if subtitle}
-          <span class="muted small ellipsis">{subtitle}</span>
+          <span class="muted small ellipsis" title={subtitle}>{subtitle}</span>
         {/if}
       </div>
-      <span class="spacer"></span>
       {#if actions}
         <div class="drawer-actions">{@render actions()}</div>
       {/if}
@@ -175,6 +174,7 @@
   }
 
   .drawer-title {
+    flex: 1;
     display: flex;
     flex-direction: column;
     gap: 1px;
@@ -186,10 +186,12 @@
     font-weight: 650;
     color: var(--text-strong);
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .drawer-title .small {
-    max-width: 240px;
+    max-width: 100%;
   }
 
   .drawer-actions {

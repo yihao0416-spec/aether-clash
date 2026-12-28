@@ -159,9 +159,9 @@
                 <span class="svc-pin-tag">卡片</span>
               {/if}
             </span>
-            <span class="svc-sub ellipsis">
+            <span class="svc-sub">
               {#if st.testing}
-                <span class="muted">正在检测 {serviceHost(svc.url)}…</span>
+                <span class="muted ellipsis">正在检测 {serviceHost(svc.url)}…</span>
               {:else if st.ms !== null && st.ms >= 0}
                 <span class="svc-exit">
                   {#if exitFlagCode}
@@ -170,9 +170,9 @@
                   <span class="exit-text num ellipsis">{exitText}</span>
                 </span>
               {:else if st.ms !== null && st.ms < 0}
-                <span class="muted">{serviceHost(svc.url)} · 连接超时</span>
+                <span class="muted ellipsis">{serviceHost(svc.url)} · 连接超时</span>
               {:else}
-                <span class="muted">{serviceHost(svc.url)}</span>
+                <span class="muted ellipsis">{serviceHost(svc.url)}</span>
               {/if}
             </span>
           </span>
@@ -472,6 +472,7 @@
     min-width: 58px;
     font-size: calc(12.5px * var(--ui-scale));
     font-weight: 600;
+    white-space: nowrap;
   }
 
   .svc-fail {

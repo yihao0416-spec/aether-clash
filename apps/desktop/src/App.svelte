@@ -877,6 +877,7 @@
     background: transparent;
     color: var(--muted);
     border-radius: 7px;
+    flex: none;
   }
 
   .tb-btn:hover:not(:disabled) {
@@ -939,8 +940,21 @@
     color: #fff;
   }
 
-  @media (max-width: 900px) {
-    .tb-ver,
+  @media (max-width: 1140px) {
+    .tb-ver {
+      display: none;
+    }
+
+    .tb-status {
+      padding: 0 7px;
+    }
+
+    .tb-update {
+      padding: 0 8px;
+    }
+  }
+
+  @media (max-width: 1040px) {
     .tb-mode {
       display: none;
     }

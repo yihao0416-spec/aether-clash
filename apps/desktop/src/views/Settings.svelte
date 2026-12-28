@@ -653,8 +653,8 @@
                   {/if}
                 </p>
                 {#if updateInfo.asset_name}
-                  <p class="muted small" style="margin:4px 0 0">
-                    {updateInfo.asset_name} · {sizeText(updateInfo.asset_size)}
+                  <p class="muted small wrap-anywhere" style="margin:4px 0 0">
+                    {updateInfo.asset_name} · <span class="nowrap">{sizeText(updateInfo.asset_size)}</span>
                     {#if updateInfo.sha256} · SHA-256 校验可用{/if}
                   </p>
                 {:else}
@@ -875,7 +875,7 @@
                   </span>
                   <span class="style-meta">
                     <span class="style-name">{s.label}</span>
-                    <span class="style-hint">{s.hint}</span>
+                    <span class="style-hint" title={s.hint}>{s.hint}</span>
                   </span>
                   {#if active}
                     <span class="style-check" aria-hidden="true">
@@ -999,7 +999,7 @@
               <p class="muted small" style="margin:4px 0 0">
                 轻量的开源代理客户端 · 内核 mihomo {kernelInfo?.current_version ?? store.info?.kernel_version ?? '—'}
               </p>
-              <p class="muted small mono" style="margin:4px 0 0">{store.info?.data_root ?? '—'}</p>
+              <p class="muted small mono wrap-anywhere" style="margin:4px 0 0">{store.info?.data_root ?? '—'}</p>
               <p class="hint">
                 以 GPL-3.0 发布（<a href="https://www.gnu.org/licenses/gpl-3.0.html" target="_blank" rel="noreferrer">许可证全文</a>），内核为 mihomo（GPL-3.0）。
                 本软件为客户端工具，不内置任何订阅或节点。
@@ -1206,6 +1206,20 @@
     padding-top: 0;
   }
 
+  .kv > :global(.mono) {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .wrap-anywhere {
+    overflow-wrap: anywhere;
+    word-break: break-all;
+  }
+
+  .nowrap {
+    white-space: nowrap;
+  }
+
   .setting-row {
     display: flex;
     align-items: center;
@@ -1327,6 +1341,7 @@
     display: flex;
     flex-direction: column;
     gap: 1px;
+    width: 100%;
     min-width: 0;
   }
 
@@ -1342,6 +1357,9 @@
     color: var(--muted);
     line-height: 1.25;
     white-space: nowrap;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .style-check {
@@ -1505,12 +1523,18 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+    flex: 1 1 240px;
     min-width: 0;
   }
 
   .app-upd-meta strong {
     font-size: calc(12.5px * var(--ui-scale));
     color: var(--text-strong);
+  }
+
+  .app-upd-meta > span {
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
 
   .upd-inline-progress {

@@ -201,15 +201,19 @@
         </svg>
 
         {#if activeHover}
-          <div class="scrub-line" style={`left:${(activeHover.x / W) * 100}%`}></div>
+          {@const hoverPct = (activeHover.x / W) * 100}
+          {@const tipStyle =
+            hoverPct < 30
+              ? 'left:0;transform:none;'
+              : hoverPct > 70
+                ? 'right:0;transform:none;'
+                : `left:${hoverPct}%;transform:translateX(-50%);`}
+          <div class="scrub-line" style={`left:${hoverPct}%`}></div>
           <div
             class="scrub-dot"
-            style={`left:${(activeHover.x / W) * 100}%;top:${(activeHover.y / H) * 100}%`}
+            style={`left:${hoverPct}%;top:${(activeHover.y / H) * 100}%`}
           ></div>
-          <div
-            class="scrub-tip num"
-            style={`left:${Math.min(82, Math.max(18, (activeHover.x / W) * 100))}%`}
-          >
+          <div class="scrub-tip num" style={tipStyle}>
             {formatBytes(activeHover.sample.total)} · 应用 {formatBytes(activeHover.sample.app)} · 内核 {formatBytes(activeHover.sample.kernel)} · {timeAgoLabel(activeHover.sample.ts)}
           </div>
         {:else if lastPt}
@@ -452,7 +456,9 @@
   .scrub-tip {
     position: absolute;
     top: 2px;
-    transform: translateX(-50%);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
     padding: 3px 8px;
     border-radius: 999px;
     background: var(--card);
@@ -633,6 +639,13 @@
   .diag-kv {
     grid-template-columns: 72px minmax(0, 1fr);
     gap: 6px 10px;
+  }
+
+  .diag-kv > span:nth-child(even) {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
   }
 
   .diag-actions {

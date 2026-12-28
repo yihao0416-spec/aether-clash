@@ -1653,6 +1653,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    min-width: 0;
     cursor: grab;
     touch-action: none;
   }
@@ -1661,11 +1662,18 @@
     font-size: calc(13.5px * var(--ui-scale));
     color: var(--text-strong);
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
   }
 
   .head .badge {
     padding: 1.5px 8px;
     font-size: calc(10px * var(--ui-scale));
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
   }
 
   .head-power {
@@ -1679,6 +1687,7 @@
     font-weight: 650;
     gap: 4px;
     white-space: nowrap;
+    flex: none;
   }
 
   .head-power:hover:not(:disabled) {
@@ -1726,6 +1735,14 @@
     gap: 4px;
   }
 
+  .panel.compact-panel .head .badge {
+    display: none;
+  }
+
+  .panel.compact-panel .head-power {
+    padding: 0 8px;
+  }
+
   .panel.compact-panel .telemetry-strip {
     font-size: calc(10.5px * var(--ui-scale));
     gap: 5px;
@@ -1762,6 +1779,8 @@
   .size-preset-row {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
+    row-gap: 4px;
     gap: 6px;
     min-width: 0;
   }
@@ -2031,7 +2050,9 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    flex-wrap: wrap;
+    row-gap: 3px;
+    column-gap: 8px;
     padding-top: 7px;
     border-top: 1px solid var(--line);
     font-size: calc(11px * var(--ui-scale));
@@ -2043,6 +2064,7 @@
     display: inline-flex;
     align-items: center;
     gap: 3px;
+    white-space: nowrap;
   }
 
   .tel.down {
@@ -2346,6 +2368,7 @@
     flex: none;
     padding-right: 6px;
     font-size: calc(10.5px * var(--ui-scale));
+    white-space: nowrap;
   }
 
   .float-note {

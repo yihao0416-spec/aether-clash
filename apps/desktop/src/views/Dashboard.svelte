@@ -1028,7 +1028,7 @@ import { exitNodeName } from '../lib/outbound-chain';
       >
         {#if store.dashEditing}
           <div class="card-tools">
-            <span class="muted small">{labelOf(id)}</span>
+            <span class="muted small ellipsis">{labelOf(id)}</span>
             <span class="spacer"></span>
             {#if store.dashSizes[id]}
               <button
@@ -1126,7 +1126,7 @@ import { exitNodeName } from '../lib/outbound-chain';
                       <button
                         type="button"
                         class="hero-ip-btn"
-                        title="点击复制出口 IP"
+                        title={`${heroValue} · 点击复制出口 IP`}
                         onclick={() => void copyHeroIp()}
                       >
                         <strong class="hero-ip num ellipsis">{heroValue}</strong>
@@ -1261,11 +1261,11 @@ import { exitNodeName } from '../lib/outbound-chain';
             <Icon name="upload" size={13} />
             <span class="label">上传</span>
             <span class="spacer"></span>
-            <span class="muted small num">峰值 {formatRate(peakUp)}</span>
+            <span class="muted small num nowrap">峰值 {formatRate(peakUp)}</span>
           </div>
           <div class="rate-stat">
             <div class="figure num rate-up">{upNow.value}<span class="unit">{upNow.unit}/s</span></div>
-            <span class="muted small num">累计 {store.stats ? formatBytes(store.stats.total.up) : '—'}</span>
+            <span class="muted small num nowrap">累计 {store.stats ? formatBytes(store.stats.total.up) : '—'}</span>
           </div>
           <div
             class="spark-wrap interactive"
@@ -1290,7 +1290,7 @@ import { exitNodeName } from '../lib/outbound-chain';
                 {@const pt = upSeries.coords[hoverUp]}
                 <span class="scrub-line" style={`left:${pt.x}%`}></span>
                 <span class="scrub-dot up" style={`left:${pt.x}%;top:${(pt.y / 40) * 100}%`}></span>
-                <span class="scrub-tip num" style={`left:${clamp(pt.x, 18, 82)}%`}>↑ {formatRate(pt.raw)}</span>
+                <span class="scrub-tip num" style={`left:${clamp(pt.x, 24, 76)}%`}>↑ {formatRate(pt.raw)}</span>
               {:else if kernelRunning && upTip}
                 <span class="live-beacon up" style={`left:${upTip.x}%;top:${(upTip.y / 40) * 100}%`}></span>
               {/if}
@@ -1303,11 +1303,11 @@ import { exitNodeName } from '../lib/outbound-chain';
             <Icon name="download" size={13} />
             <span class="label">下载</span>
             <span class="spacer"></span>
-            <span class="muted small num">峰值 {formatRate(peakDown)}</span>
+            <span class="muted small num nowrap">峰值 {formatRate(peakDown)}</span>
           </div>
           <div class="rate-stat">
             <div class="figure num rate-down">{downNow.value}<span class="unit">{downNow.unit}/s</span></div>
-            <span class="muted small num">累计 {store.stats ? formatBytes(store.stats.total.down) : '—'}</span>
+            <span class="muted small num nowrap">累计 {store.stats ? formatBytes(store.stats.total.down) : '—'}</span>
           </div>
           <div
             class="spark-wrap interactive"
@@ -1332,7 +1332,7 @@ import { exitNodeName } from '../lib/outbound-chain';
                 {@const pt = downSeries.coords[hoverDown]}
                 <span class="scrub-line" style={`left:${pt.x}%`}></span>
                 <span class="scrub-dot down" style={`left:${pt.x}%;top:${(pt.y / 40) * 100}%`}></span>
-                <span class="scrub-tip num" style={`left:${clamp(pt.x, 18, 82)}%`}>↓ {formatRate(pt.raw)}</span>
+                <span class="scrub-tip num" style={`left:${clamp(pt.x, 24, 76)}%`}>↓ {formatRate(pt.raw)}</span>
               {:else if kernelRunning && downTip}
                 <span class="live-beacon down" style={`left:${downTip.x}%;top:${(downTip.y / 40) * 100}%`}></span>
               {/if}
@@ -1365,18 +1365,18 @@ import { exitNodeName } from '../lib/outbound-chain';
             <Icon name="zap" size={13} />
             <span class="label">实时流量</span>
             <span class="spacer"></span>
-            <span class="muted small num">峰值 ↑ {formatRate(peakUp)} · ↓ {formatRate(peakDown)}</span>
+            <span class="muted small num ellipsis" title={`峰值 ↑ ${formatRate(peakUp)} · ↓ ${formatRate(peakDown)}`}>峰值 ↑ {formatRate(peakUp)} · ↓ {formatRate(peakDown)}</span>
           </div>
           <div class="tracks">
             <div class="lane">
               <span class="lane-label muted small"><Icon name="upload" size={12} />上传</span>
               <div class="figure num up">{upNow.value}<span class="unit">{upNow.unit}/s</span></div>
-              <span class="muted small num">累计 {store.stats ? formatBytes(store.stats.total.up) : '—'}</span>
+              <span class="muted small num nowrap">累计 {store.stats ? formatBytes(store.stats.total.up) : '—'}</span>
             </div>
             <div class="lane">
               <span class="lane-label muted small"><Icon name="download" size={12} />下载</span>
               <div class="figure num down">{downNow.value}<span class="unit">{downNow.unit}/s</span></div>
-              <span class="muted small num">累计 {store.stats ? formatBytes(store.stats.total.down) : '—'}</span>
+              <span class="muted small num nowrap">累计 {store.stats ? formatBytes(store.stats.total.down) : '—'}</span>
             </div>
           </div>
           <div
@@ -1410,7 +1410,7 @@ import { exitNodeName } from '../lib/outbound-chain';
                 <span class="scrub-line" style={`left:${u.x}%`}></span>
                 <span class="scrub-dot up" style={`left:${u.x}%;top:${(u.y / 40) * 100}%`}></span>
                 <span class="scrub-dot down" style={`left:${d.x}%;top:${(d.y / 40) * 100}%`}></span>
-                <span class="scrub-tip num" style={`left:${clamp(u.x, 22, 78)}%`}>↑ {formatRate(u.raw)} · ↓ {formatRate(d.raw)}</span>
+                <span class="scrub-tip num" style={`left:${clamp(u.x, 30, 70)}%`}>↑ {formatRate(u.raw)} · ↓ {formatRate(d.raw)}</span>
               {:else if kernelRunning && upTip && downTip}
                 <span class="live-beacon up" style={`left:${upTip.x}%;top:${(upTip.y / 40) * 100}%`}></span>
                 <span class="live-beacon down" style={`left:${downTip.x}%;top:${(downTip.y / 40) * 100}%`}></span>
@@ -1422,20 +1422,17 @@ import { exitNodeName } from '../lib/outbound-chain';
             {/if}
           </div>
         {:else if id === 'sysproxy'}
+          {@const sysProxySub = kernelBusy
+            ? `${stateLabel}…`
+            : sysProxyOn && !kernelRunning
+              ? '待启动内核'
+              : sysProxyOn
+                ? `已开启 · 端口 ${store.metrics?.mixed_port ?? '—'}`
+                : '已关闭'}
           <span class="ibadge" class:on={sysProxyOn}><Icon name="monitor" size={15} /></span>
           <div class="compact-text">
             <strong>系统代理</strong>
-            <span class="muted small">
-              {#if kernelBusy}
-                {stateLabel}…
-              {:else if sysProxyOn && !kernelRunning}
-                待启动内核
-              {:else if sysProxyOn}
-                已开启 · 端口 {store.metrics?.mixed_port ?? '—'}
-              {:else}
-                已关闭
-              {/if}
-            </span>
+            <span class="muted small ellipsis" title={sysProxySub}>{sysProxySub}</span>
           </div>
           <label class="switch">
             <input
@@ -1448,12 +1445,11 @@ import { exitNodeName } from '../lib/outbound-chain';
             <span class="track"></span>
           </label>
         {:else if id === 'tun'}
+          {@const tunSub = kernelBusy ? `${stateLabel}…` : !tunOn ? '已关闭' : kernelRunning ? '已开启' : '待启动内核'}
           <span class="ibadge" class:on={tunOn}><Icon name="shield" size={15} /></span>
           <div class="compact-text">
             <strong>虚拟网卡</strong>
-            <span class="muted small">
-              {kernelBusy ? `${stateLabel}…` : !tunOn ? '已关闭' : kernelRunning ? '已开启' : '待启动内核'}
-            </span>
+            <span class="muted small ellipsis" title={tunSub}>{tunSub}</span>
           </div>
           <label class="switch">
             <input
@@ -1600,11 +1596,10 @@ import { exitNodeName } from '../lib/outbound-chain';
                 <Icon name="swap" size={14} />
               </button>
             </div>
-            <div class="row small muted">
-              <span>更新于 {formatAgo(activeProfile.meta.updated_at)}</span>
-              <span class="spacer"></span>
+            <div class="cfg-meta-row small muted">
+              <span class="ellipsis">更新于 {formatAgo(activeProfile.meta.updated_at)}</span>
               {#if expireDays !== null}
-                <span class={expireDays <= 3 ? 'err' : ''}>{expireDays === 0 ? '已到期' : `剩余 ${expireDays} 天`}</span>
+                <span class="nowrap" class:err={expireDays <= 3}>{expireDays === 0 ? '已到期' : `剩余 ${expireDays} 天`}</span>
               {/if}
             </div>
             {#if total > 0}
@@ -1621,10 +1616,9 @@ import { exitNodeName } from '../lib/outbound-chain';
                     <span class="wave-tip" style={`left:${waveEnd}%;top:${(waveEndY / 8) * 100}%`} aria-hidden="true"></span>
                   {/if}
                 </div>
-                <div class="row small muted num">
-                  <span>{usedText} 已用</span>
-                  <span class="spacer"></span>
-                  <span>{formatBytes(used)} / {formatBytes(total)}</span>
+                <div class="cfg-meta-row small muted num">
+                  <span class="ellipsis">{usedText} 已用</span>
+                  <span class="nowrap">{formatBytes(used)} / {formatBytes(total)}</span>
                 </div>
               </div>
             {:else}
@@ -1658,8 +1652,8 @@ import { exitNodeName } from '../lib/outbound-chain';
               </button>
             </div>
             <span class="spacer"></span>
-            <span class="badge num">TCP {tcpCount}</span>
-            <span class="badge num">UDP {udpCount}</span>
+            <span class="badge num conn-proto">TCP {tcpCount}</span>
+            <span class="badge num conn-proto">UDP {udpCount}</span>
           </div>
           {#if connTab === 'live'}
             {#if !rows.length}
@@ -1857,9 +1851,9 @@ import { exitNodeName } from '../lib/outbound-chain';
             <span class="spacer"></span>
             {#if hoverWeekDay !== null && weekDays[hoverWeekDay]}
               {@const hd = weekDays[hoverWeekDay]}
-              <span class="week-tip num">{hd.date.slice(5)} · ↑ {formatBytes(hd.up)} · ↓ {formatBytes(hd.down)}</span>
+              <span class="week-tip num ellipsis" title={`${hd.date.slice(5)} · ↑ ${formatBytes(hd.up)} · ↓ ${formatBytes(hd.down)}`}>{hd.date.slice(5)} · ↑ {formatBytes(hd.up)} · ↓ {formatBytes(hd.down)}</span>
             {:else if weekDays.length}
-              <span class="muted small num">峰值 {formatBytes(weekMax)}</span>
+              <span class="muted small num nowrap">峰值 {formatBytes(weekMax)}</span>
             {/if}
           </div>
           {#if weekDays.length}
@@ -2020,9 +2014,10 @@ import { exitNodeName } from '../lib/outbound-chain';
               type="button"
               class="btn-tonal sm full-w"
               onclick={() => store.openKernelUpdateModal()}
+              title={store.kernelUpdating ? '正在更新内核…' : `更新内核到 ${store.kernelUpdate?.latest_version}`}
             >
               <Icon name={store.kernelUpdating ? 'refresh' : 'download'} size={13} class={store.kernelUpdating ? 'spin' : ''} />
-              {store.kernelUpdating ? '正在更新内核…' : `更新内核到 ${store.kernelUpdate?.latest_version}`}
+              <span class="ellipsis">{store.kernelUpdating ? '正在更新内核…' : `更新内核到 ${store.kernelUpdate?.latest_version}`}</span>
             </button>
           {:else}
             <button type="button" class="btn-tonal sm full-w" onclick={() => store.go('settings')}>
@@ -2443,8 +2438,13 @@ import { exitNodeName } from '../lib/outbound-chain';
     flex: none;
   }
 
+  .nowrap {
+    white-space: nowrap;
+    flex: none;
+  }
+
   .hero-ip {
-    font-size: calc(22px * var(--ui-scale));
+    font-size: clamp(15px, 4.4cqi, calc(22px * var(--ui-scale)));
     font-weight: 700;
     line-height: 1.15;
     color: var(--text-strong);
@@ -2559,6 +2559,10 @@ import { exitNodeName } from '../lib/outbound-chain';
     flex-direction: column;
     gap: 1px;
     min-width: 0;
+  }
+
+  .hero-meta .small {
+    white-space: nowrap;
   }
 
   .hero-meta strong {
@@ -3020,7 +3024,9 @@ import { exitNodeName } from '../lib/outbound-chain';
   }
 
   .compact-text .small {
-    text-wrap: pretty; /* no lone character on the second line when narrow */
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   /* Switch tiles pick up a soft accent wash while ON, so the state reads at a
@@ -3071,6 +3077,14 @@ import { exitNodeName } from '../lib/outbound-chain';
 
   .cfg-swap-btn :global(.icon) {
     transition: transform 0.22s var(--ease-bounce);
+  }
+
+  .cfg-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-width: 0;
   }
 
   .quota {
@@ -3194,12 +3208,21 @@ import { exitNodeName } from '../lib/outbound-chain';
     min-width: 0;
   }
 
+  .sys-mem {
+    flex: none;
+  }
+
   .sys-net {
     text-align: right;
     align-items: flex-end;
   }
 
+  .sys-net > span {
+    white-space: nowrap;
+  }
+
   .ip {
+    max-width: 100%;
     font-size: calc(14px * var(--ui-scale));
     font-weight: 700;
     font-family: var(--font-mono);
@@ -3235,8 +3258,14 @@ import { exitNodeName } from '../lib/outbound-chain';
 
   .legend {
     display: flex;
-    gap: 12px;
+    gap: 3px 10px;
     flex-wrap: wrap;
+  }
+
+  .legend > span {
+    display: inline-flex;
+    align-items: center;
+    white-space: nowrap;
   }
 
   .legend .sw {
@@ -3388,7 +3417,12 @@ import { exitNodeName } from '../lib/outbound-chain';
     }
 
     .hero-ip {
-      font-size: calc(17px * var(--ui-scale));
+      font-size: clamp(15px, 5.2cqi, calc(18px * var(--ui-scale)));
+    }
+
+    .hero-tags {
+      flex-wrap: wrap;
+      row-gap: 4px;
     }
 
     .hero-meta {
@@ -3399,6 +3433,85 @@ import { exitNodeName } from '../lib/outbound-chain';
     .modes > button {
       padding: 6px 4px;
       font-size: calc(11px * var(--ui-scale));
+    }
+  }
+
+  @container (max-width: 360px) {
+    .conn-proto {
+      display: none;
+    }
+  }
+
+  @container (max-width: 300px) {
+    .outbound-row {
+      gap: 8px;
+    }
+
+    .tile.outbound-tile .modes > button {
+      padding: 6px 4px;
+      font-size: calc(11px * var(--ui-scale));
+    }
+
+    .week-bar:nth-child(even) .week-label {
+      visibility: hidden;
+    }
+  }
+
+  @container (max-width: 290px) {
+    .sys-row {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
+    }
+
+    .sys-net {
+      text-align: left;
+      align-items: flex-start;
+    }
+  }
+
+  @container (max-width: 260px) {
+    .rate-stat .figure {
+      font-size: clamp(17px, 10cqi, calc(26px * var(--ui-scale)));
+    }
+
+    .tracks .figure {
+      font-size: clamp(15px, 6.2cqi, calc(23px * var(--ui-scale)));
+    }
+
+    .tile.outbound-tile .modes > button :global(.icon) {
+      display: none;
+    }
+  }
+
+  @container (max-width: 250px) {
+    .k-cell {
+      padding: 8px 8px;
+    }
+  }
+
+  @container (max-width: 245px) {
+    .cell {
+      padding: 7px 7px;
+      gap: 4px;
+      font-size: calc(11px * var(--ui-scale));
+    }
+  }
+
+  @container (max-width: 240px) {
+    .cfg-meta-row {
+      font-size: calc(10.5px * var(--ui-scale));
+    }
+
+    .today-cell {
+      padding: 7px 8px;
+    }
+  }
+
+  @container (max-width: 235px) {
+    .legend {
+      gap: 2px 8px;
+      font-size: calc(10.5px * var(--ui-scale));
     }
   }
 
@@ -3587,12 +3700,23 @@ import { exitNodeName } from '../lib/outbound-chain';
     color: var(--text-strong);
   }
 
-  .group-now {
-    display: inline-flex;
+  .group-text > .group-head-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .group-text > .group-now {
+    display: flex;
     align-items: center;
     gap: 5px;
     min-width: 0;
     max-width: 100%;
+  }
+
+  .group-now :global(svg) {
+    flex: none;
   }
 
   :global(.rot) {
@@ -3964,6 +4088,9 @@ import { exitNodeName } from '../lib/outbound-chain';
   .today-cell strong {
     font-size: calc(13.5px * var(--ui-scale));
     font-weight: 650;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .today-cell strong.up { color: var(--up); }
@@ -3978,6 +4105,8 @@ import { exitNodeName } from '../lib/outbound-chain';
     padding: 1px 8px;
     border-radius: 999px;
     white-space: nowrap;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .week-chart {
@@ -4072,6 +4201,13 @@ import { exitNodeName } from '../lib/outbound-chain';
     display: flex;
     align-items: center;
     gap: 10px;
+    white-space: nowrap;
+  }
+
+  .week-foot > span:not(.spacer) {
+    display: inline-flex;
+    align-items: center;
+    white-space: nowrap;
   }
 
   /* Ranking card */
@@ -4157,12 +4293,15 @@ import { exitNodeName } from '../lib/outbound-chain';
     font-size: calc(11.5px * var(--ui-scale));
     font-weight: 650;
     color: var(--text-strong);
+    white-space: nowrap;
     flex: none;
   }
 
   .rank-share {
-    width: 28px;
+    min-width: 34px;
+    width: auto;
     text-align: right;
+    white-space: nowrap;
     flex: none;
   }
 
@@ -4239,9 +4378,10 @@ import { exitNodeName } from '../lib/outbound-chain';
   }
 
   .gauge-center strong {
-    font-size: calc(18px * var(--ui-scale));
+    font-size: calc(15px * var(--ui-scale));
     font-weight: 700;
     line-height: 1;
+    white-space: nowrap;
   }
 
   .gauge-center small {

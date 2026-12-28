@@ -518,8 +518,8 @@
   /* ---- Foreground telemetry overlay ------------------------------------ */
   .cat-face {
     position: absolute;
-    left: 12px;
-    right: 12px;
+    left: 10px;
+    right: 10px;
     top: 21px;
     bottom: 8px;
     display: flex;
@@ -533,7 +533,7 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr) 1px minmax(0, 1fr);
     align-items: center;
-    gap: 5px;
+    gap: 4px;
   }
 
   .speed-col {
@@ -594,7 +594,7 @@
   }
 
   .speed-num {
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 750;
     letter-spacing: -0.028em;
     color: var(--cat-ink);

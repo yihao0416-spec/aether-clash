@@ -524,6 +524,8 @@ a:hover { text-decoration: underline; }
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  white-space: nowrap;
+  flex: none;
 }
 
 /* ---------- Layout helpers ---------- */
@@ -831,6 +833,8 @@ tbody tr:hover {
   font-size: calc(19px * var(--ui-scale));
   font-weight: 650;
   letter-spacing: -0.02em;
+  white-space: nowrap;
+  flex: none;
 }
 
 /* 32×32 circular icon button (header actions, card corner actions). */
@@ -1029,6 +1033,7 @@ tbody tr:hover {
   color: var(--text-strong);
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.02em;
+  white-space: nowrap;
 }
 
 .figure .unit {

@@ -228,6 +228,10 @@
     color: var(--muted);
     font-size: calc(12px * var(--ui-scale));
     line-height: 1.5;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    max-height: 40vh;
+    overflow-y: auto;
   }
 
   .cm-foot {

@@ -52,6 +52,16 @@
   let latest = $derived(store.traffic.length ? store.traffic[store.traffic.length - 1] : null);
   let peakDown = $derived(store.traffic.length ? Math.max(...store.traffic.map((p) => p.down)) : 0);
 
+  function splitRate(bps: number): { val: string; unit: string } {
+    const text = formatRate(bps);
+    const idx = text.indexOf(' ');
+    if (idx === -1) return { val: text, unit: '' };
+    return { val: text.slice(0, idx), unit: text.slice(idx + 1) };
+  }
+
+  let upRate = $derived(splitRate(latest?.up ?? 0));
+  let downRate = $derived(splitRate(latest?.down ?? 0));
+
   function scrubIndex(e: PointerEvent, count: number): number | null {
     if (count < 2) return null;
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
@@ -200,10 +210,10 @@
     </div>
     <div class="kpi">
       <span class="muted small">当前速率</span>
-      <strong class="num">
-        <span class="up">{formatRate(latest?.up ?? 0)}</span>
+      <strong class="num kpi-rate" title={`↑ ${formatRate(latest?.up ?? 0)} / ↓ ${formatRate(latest?.down ?? 0)}`}>
+        <span class="rate-part up">{upRate.val}<span class="unit">{upRate.unit}</span></span>
         <span class="sep">/</span>
-        <span class="down">{formatRate(latest?.down ?? 0)}</span>
+        <span class="rate-part down">{downRate.val}<span class="unit">{downRate.unit}</span></span>
       </strong>
       <span class="kpi-sub muted small">下行峰值 {formatRate(peakDown)}</span>
     </div>
@@ -383,6 +393,7 @@
   }
 
   .kpi {
+    container-type: inline-size;
     background: var(--card);
     border: var(--border-width) solid var(--border-color);
     border-radius: var(--radius-card);
@@ -411,16 +422,52 @@
     font-weight: 650;
     letter-spacing: -0.02em;
     color: var(--text-strong);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
-  .kpi strong .up { color: var(--up); }
-  .kpi strong .down { color: var(--down); }
-  .kpi strong .sep { color: var(--faint); margin: 0 2px; }
+  .kpi strong.kpi-rate {
+    display: inline-flex;
+    align-items: baseline;
+    flex-wrap: nowrap;
+    white-space: nowrap;
+    font-size: clamp(13px, 9.2cqi, calc(19.5px * var(--ui-scale)));
+  }
+
+  .kpi-rate .rate-part {
+    display: inline-flex;
+    align-items: baseline;
+    white-space: nowrap;
+  }
+
+  .kpi-rate .unit {
+    font-size: 0.62em;
+    font-weight: 600;
+    opacity: 0.8;
+    margin-left: 2px;
+  }
+
+  .kpi-rate .up { color: var(--up); }
+  .kpi-rate .down { color: var(--down); }
+  .kpi-rate .sep {
+    color: var(--faint);
+    margin: 0 4px;
+    font-weight: 400;
+  }
 
   .kpi-sub {
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .kpi-sub :global(.icon) {
+    flex: none;
   }
 
   .grid2 {
@@ -512,6 +559,9 @@
     font-weight: 600;
     color: var(--text-strong);
     white-space: nowrap;
+    max-width: calc(100% - 16px);
+    overflow: hidden;
+    text-overflow: ellipsis;
     pointer-events: none;
   }
 
@@ -566,6 +616,10 @@
     padding: 2px 9px;
     border-radius: 999px;
     white-space: nowrap;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   /* ---- 7-day bars ---- */
@@ -660,7 +714,7 @@
 
   .rank-row {
     display: grid;
-    grid-template-columns: 22px minmax(80px, 1.6fr) 56px 76px minmax(60px, 1fr) auto;
+    grid-template-columns: 22px minmax(80px, 1.6fr) minmax(52px, auto) minmax(68px, auto) minmax(60px, 1fr) auto;
     align-items: center;
     gap: 10px;
     padding: 7px 6px;
@@ -687,10 +741,16 @@
     vertical-align: -1.5px;
   }
 
+  .rank-row .count {
+    white-space: nowrap;
+    text-align: right;
+  }
+
   .rank-row .tot {
     text-align: right;
     color: var(--text-strong);
     font-weight: 600;
+    white-space: nowrap;
   }
 
   .rank-row .track {

@@ -631,7 +631,6 @@
             {:else if !hasVersion}
               <span class="badge soft-bad tiny" title="尚未生成可用配置版本，请刷新订阅或同步本地文件">无可用配置</span>
             {/if}
-            <span class="spacer"></span>
             <span class="faint ago num" title={formatUnixTime(p.meta.updated_at)}>{formatAgo(p.meta.updated_at)}</span>
             {#if isServing}
               <span class="active-check" title={isProxyEngaged(store.status) ? '代理运行中' : '内核运行中（当前直连）'} aria-hidden="true">
@@ -731,13 +730,13 @@
               {#if p.last_good}
                 <div class="detail-line">
                   <span class="faint">当前版</span>
-                  <span class="mono">{p.last_good}</span>
+                  <span class="mono ellipsis" title={p.last_good}>{p.last_good}</span>
                 </div>
               {/if}
               {#if link?.pending_version}
                 <div class="detail-line">
                   <span class="faint">待应用</span>
-                  <span class="mono">{link.pending_version}</span>
+                  <span class="mono ellipsis" title={link.pending_version}>{link.pending_version}</span>
                 </div>
               {/if}
               {#if link}
@@ -772,10 +771,10 @@
       </button>
       <span class="badge num {discoveredProfiles.length ? 'soft-warn' : ''}">{discoveredProfiles.length}</span>
       {#if vpnReport?.detected_clients.length}
-        <span class="badge soft-ok"><Icon name="check" size={11} />已识别 {vpnReport.detected_clients.join('、')}</span>
+        <span class="badge soft-ok clients-badge" title={`已识别 ${vpnReport.detected_clients.join('、')}`}><Icon name="check" size={11} /><span class="ellipsis">已识别 {vpnReport.detected_clients.join('、')}</span></span>
       {/if}
       <span class="spacer"></span>
-      <button type="button" class="sm ghost" onclick={() => scanVpn()} disabled={vpnScanning || !!store.busy}>
+      <button type="button" class="sm ghost rescan-btn" onclick={() => scanVpn()} disabled={vpnScanning || !!store.busy}>
         <Icon name="refresh" size={13} class={vpnScanning ? 'spin' : ''} />{vpnScanning ? '扫描中…' : vpnReport ? '重新扫描' : '扫描'}
       </button>
     </div>
@@ -823,7 +822,6 @@
                 {#if expDate}
                   <span class="exp-pill num">{expDate}</span>
                 {/if}
-                <span class="spacer"></span>
                 <span class="faint ago num" title={formatUnixTime(p.meta.updated_at)}>{formatAgo(p.meta.updated_at)}</span>
               </div>
 
@@ -884,7 +882,7 @@
                   {#if link.pending_version}
                     <div class="detail-line">
                       <span class="faint">版本</span>
-                      <span class="mono">{link.pending_version}</span>
+                      <span class="mono ellipsis" title={link.pending_version}>{link.pending_version}</span>
                     </div>
                   {/if}
                 </div>
@@ -1198,17 +1196,19 @@
   }
 
   .name {
+    flex: 1 1 72px;
     font-size: calc(13.5px * var(--ui-scale));
     font-weight: 650;
     color: var(--text-strong);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    min-width: 0;
+    min-width: 56px;
   }
 
   .exp-pill {
     flex: none;
+    white-space: nowrap;
     font-size: calc(10px * var(--ui-scale));
     font-weight: 600;
     padding: 1px 7px;
@@ -1229,12 +1229,15 @@
   }
 
   .badge.tiny {
+    flex: none;
+    white-space: nowrap;
     padding: 1px 6px;
     font-size: calc(10px * var(--ui-scale));
   }
 
   .ago {
     flex: none;
+    margin-left: auto;
     font-size: calc(10.5px * var(--ui-scale));
     white-space: nowrap;
   }
@@ -1396,8 +1399,23 @@
   .discovered-head {
     display: flex;
     align-items: center;
-    gap: 8px;
+    flex-wrap: wrap;
+    gap: 6px 8px;
     min-height: 28px;
+  }
+
+  .clients-badge {
+    min-width: 0;
+    max-width: 280px;
+  }
+
+  .clients-badge :global(.icon) {
+    flex: none;
+  }
+
+  .rescan-btn {
+    flex: none;
+    white-space: nowrap;
   }
 
   .section-toggle {
