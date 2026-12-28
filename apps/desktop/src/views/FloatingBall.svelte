@@ -520,6 +520,8 @@
 
   async function setExpanded(next: boolean): Promise<void> {
     if (expanded === next) return;
+    onPointerCancel();
+    resizeQueued = null;
     expanded = next;
     store.setPollSurface(next ? 'floating-expanded' : 'floating-collapsed');
     if (!next) {
@@ -630,7 +632,7 @@
     }
     // Without a start position (the drag began before the window position
     // came back) there is nothing to save: the window never moved.
-    if (!p.origin) return;
+    if (expanded || !p.origin) return;
     const scale = window.devicePixelRatio || 1;
     const x = Math.round(p.origin.x + (e.screenX - p.startX) * scale);
     const y = Math.round(p.origin.y + (e.screenY - p.startY) * scale);
@@ -779,6 +781,8 @@
     const unlistenExpanded = listen<boolean>('aether://floating-expanded', (event) => {
       const next = !!event.payload;
       if (expanded === next) return;
+      onPointerCancel();
+      resizeQueued = null;
       expanded = next;
       store.setPollSurface(next ? 'floating-expanded' : 'floating-collapsed');
       if (!next) {

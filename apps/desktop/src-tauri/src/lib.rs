@@ -141,11 +141,14 @@ pub struct AppState {
     bounds_flushing: AtomicBool,
     /// `false` until the main window has restored its saved bounds and been shown.
     main_window_ready: AtomicBool,
-    /// Whether the floating widget window is currently expanded into its panel.
-    floating_expanded: AtomicBool,
+    floating_placement: Mutex<FloatingPlacement>,
 }
 
 impl AppState {
+    fn floating_placement(&self) -> std::sync::MutexGuard<'_, FloatingPlacement> {
+        self.floating_placement.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
     pub fn new() -> Self {
         let data_root = paths::resolve_data_root();
         let _ = kernel::ensure_geo_databases(&data_root);
@@ -192,7 +195,7 @@ impl AppState {
             bounds_seq: AtomicU64::new(0),
             bounds_flushing: AtomicBool::new(false),
             main_window_ready: AtomicBool::new(false),
-            floating_expanded: AtomicBool::new(false),
+            floating_placement: Mutex::default(),
         }
     }
 
@@ -643,6 +646,46 @@ fn request_show_main_window(app: &AppHandle) {
 // Floating ball (independent, always-on-top, transparent window)
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct FloatingPlacement {
+    return_position: Option<(i32, i32)>,
+}
+
+impl FloatingPlacement {
+    fn is_expanded(&self) -> bool {
+        self.return_position.is_some()
+    }
+
+    fn expand(&mut self, position: (i32, i32)) -> bool {
+        if self.is_expanded() {
+            return false;
+        }
+        self.return_position = Some(position);
+        true
+    }
+
+    fn collapse(&mut self) -> Option<(i32, i32)> {
+        self.return_position.take()
+    }
+}
+
+fn fit_floating_position(
+    position: (i32, i32),
+    origin: (i32, i32),
+    monitor_size: (u32, u32),
+    logical_size: (f64, f64),
+    scale: f64,
+) -> (i32, i32) {
+    let fit = |value: i32, start: i32, length: u32, logical: f64| {
+        let pixels = (logical * scale).round() as u32;
+        value.clamp(start, start.saturating_add_unsigned(length.saturating_sub(pixels)))
+    };
+    (
+        fit(position.0, origin.0, monitor_size.0, logical_size.0),
+        fit(position.1, origin.1, monitor_size.1, logical_size.1),
+    )
+}
+
 /// Clamp a remembered floating-ball position (physical pixels) onto the monitor
 /// that contains it, falling back to the primary one — so a ball that was
 /// dragged off-screen or left on a monitor that no longer exists (or has a
@@ -670,15 +713,10 @@ fn clamp_floating_position(
         return (x, y);
     };
     let size = monitor.size();
-    let scale = monitor.scale_factor();
-    let w = (logical_w * scale) as i32;
-    let h = (logical_h * scale) as i32;
     let pos = monitor.position();
-    let max_x = pos.x + size.width as i32 - w;
-    let max_y = pos.y + size.height as i32 - h;
-    (
-        x.clamp(pos.x.min(max_x), max_x.max(pos.x)),
-        y.clamp(pos.y.min(max_y), max_y.max(pos.y)),
+    fit_floating_position(
+        (x, y), (pos.x, pos.y), (size.width, size.height),
+        (logical_w, logical_h), monitor.scale_factor(),
     )
 }
 
@@ -687,10 +725,7 @@ fn show_floating_window(app: &AppHandle) {
     let prefs = app.state::<AppState>().prefs_snapshot();
     let (cw, ch) = floating_collapsed_size(prefs.floating_style);
     if let Some(window) = app.get_webview_window(FLOATING_WINDOW_LABEL) {
-        let is_expanded = app
-            .state::<AppState>()
-            .floating_expanded
-            .load(Ordering::SeqCst);
+        let is_expanded = app.state::<AppState>().floating_placement().is_expanded();
         if !is_expanded {
             let _ = window.set_size(LogicalSize::new(cw, ch));
             clamp_floating_window_to_monitor(&window, cw, ch);
@@ -736,6 +771,7 @@ fn hide_floating_window(app: &AppHandle) {
         // Tell the frontend first: a hidden ball must stop collecting (status,
         // traffic, proxies, connections, delay probes) until it is shown again.
         let _ = window.emit(FLOATING_VISIBILITY_EVENT, false);
+        set_floating_expanded(&window, false);
         let _ = window.hide();
     }
 }
@@ -774,18 +810,13 @@ fn clamp_floating_window_to_monitor(window: &WebviewWindow, w: f64, h: f64) {
         if let Some(monitor) = monitor {
             // The window size above is logical; the monitor and the window
             // position are physical, so convert before comparing.
-            let scale = window.scale_factor().unwrap_or(1.0);
-            let (pw, ph) = ((w * scale) as i32, (h * scale) as i32);
             let mon_pos = monitor.position();
             let mon_size = monitor.size();
-            let (max_x, max_y) = (
-                mon_pos.x + mon_size.width as i32 - pw,
-                mon_pos.y + mon_size.height as i32 - ph,
+            let (left, top) = fit_floating_position(
+                (pos.x, pos.y), (mon_pos.x, mon_pos.y), (mon_size.width, mon_size.height),
+                (w, h), monitor.scale_factor(),
             );
-            let _ = window.set_position(PhysicalPosition::new(
-                pos.x.clamp(mon_pos.x, max_x.max(mon_pos.x)),
-                pos.y.clamp(mon_pos.y, max_y.max(mon_pos.y)),
-            ));
+            let _ = window.set_position(PhysicalPosition::new(left, top));
         }
     }
 }
@@ -821,18 +852,23 @@ fn apply_floating_panel_size(window: &WebviewWindow, width: u32, height: u32) ->
 /// ball usually sits near the right / bottom edge, and the panel is much
 /// bigger than the sphere), and tell its frontend which shape is showing.
 fn set_floating_expanded(window: &WebviewWindow, expanded: bool) {
-    let app = window.app_handle();
-    app.state::<AppState>()
-        .floating_expanded
-        .store(expanded, Ordering::SeqCst);
-    let prefs = app.state::<AppState>().prefs_snapshot();
+    let state = window.state::<AppState>();
+    let prefs = state.prefs_snapshot();
     if expanded {
+        let position = window.outer_position().ok().map(|pos| (pos.x, pos.y))
+            .or(prefs.floating_pos).unwrap_or((96, 160));
+        if !state.floating_placement().expand(position) {
+            return;
+        }
         let (w, h) = prefs.floating_size.unwrap_or(FLOATING_DEFAULT_SIZE);
         apply_floating_panel_size(window, w, h);
     } else {
+        let position = state.floating_placement().collapse();
+        let Some((left, top)) = position else { return };
         let (w, h) = floating_collapsed_size(prefs.floating_style);
+        let (left, top) = clamp_floating_position(window, left, top, w, h);
         let _ = window.set_size(LogicalSize::new(w, h));
-        clamp_floating_window_to_monitor(window, w, h);
+        let _ = window.set_position(PhysicalPosition::new(left, top));
     }
     let _ = window.emit(FLOATING_EXPANDED_EVENT, expanded);
 }
@@ -880,6 +916,9 @@ fn floating_set_expanded(window: WebviewWindow, expanded: bool) -> Result<(), St
 /// space `outer_position` reports). Called once per drag, on release.
 #[tauri::command]
 fn floating_save_pos(state: tauri::State<'_, AppState>, x: i32, y: i32) -> Result<(), String> {
+    if state.floating_placement().is_expanded() {
+        return Ok(());
+    }
     state.update_prefs(|p| p.floating_pos = Some((x, y))).map(|_| ())
 }
 
@@ -896,9 +935,12 @@ fn floating_set_size(
     if window.label() != FLOATING_WINDOW_LABEL {
         return Err("not the floating window".to_string());
     }
+    let state = app.state::<AppState>();
+    if !state.floating_placement().is_expanded() {
+        return Ok(state.prefs_snapshot().floating_size.unwrap_or(FLOATING_DEFAULT_SIZE));
+    }
     let (w, h) = apply_floating_panel_size(&window, width, height);
     if persist {
-        let state = app.state::<AppState>();
         state.update_prefs(|p| p.floating_size = Some((w, h)))?;
     }
     Ok((w, h))
@@ -920,10 +962,7 @@ fn floating_set_style(
         let actor = handle.clone();
         let _ = handle.run_on_main_thread(move || {
             if let Some(window) = actor.get_webview_window(FLOATING_WINDOW_LABEL) {
-                let is_expanded = actor
-                    .state::<AppState>()
-                    .floating_expanded
-                    .load(Ordering::SeqCst);
+                let is_expanded = actor.state::<AppState>().floating_placement().is_expanded();
                 if !is_expanded {
                     let (old_w, old_h) = floating_collapsed_size(prev_style);
                     let (new_w, new_h) = floating_collapsed_size(style);
@@ -2356,6 +2395,38 @@ mod floating_size_tests {
     }
 
     #[test]
+    fn floating_panel_clamping_and_repeated_events_never_replace_the_anchor() {
+        let mut placement = FloatingPlacement::default();
+        let bounds = (1920, 1080);
+        for size in [FLOATING_COLLAPSED_ORB, FLOATING_COLLAPSED_CAT] {
+            let start = fit_floating_position((1919, 1079), (0, 0), bounds, size, 1.25);
+            for _ in 0..5 {
+                assert!(placement.expand(start));
+                let panel = fit_floating_position(start, (0, 0), bounds, (400.0, 560.0), 1.25);
+                assert_eq!(panel, (1420, 380));
+                assert!(!placement.expand(panel));
+                assert!(!placement.expand((150, 100)));
+                let restored = placement.collapse().unwrap();
+                assert_eq!(fit_floating_position(restored, (0, 0), bounds, size, 1.25), start);
+                assert_eq!(placement.collapse(), None);
+                assert!(!placement.is_expanded());
+            }
+        }
+    }
+
+    #[test]
+    fn floating_position_follows_new_drags_and_handles_removed_monitors() {
+        let mut placement = FloatingPlacement::default();
+        assert!(placement.expand((112, 220)));
+        assert_eq!(placement.collapse(), Some((112, 220)));
+        assert!(placement.expand((-156, 966)));
+        let saved = placement.collapse().unwrap();
+        let orb = FLOATING_COLLAPSED_ORB;
+        assert_eq!(fit_floating_position(saved, (-1920, 0), (1920, 1080), orb, 1.5), saved);
+        assert_eq!(fit_floating_position(saved, (0, 0), (1280, 720), orb, 1.0), (0, 644));
+    }
+
+    #[test]
     fn floating_collapsed_size_matches_styles() {
         assert_eq!(floating_collapsed_size(prefs::FloatingStyle::Orb), (76.0, 76.0));
         assert_eq!(floating_collapsed_size(prefs::FloatingStyle::Cat), (146.0, 80.0));
@@ -2503,7 +2574,7 @@ mod obs_collector_attach_tests {
                 bounds_seq: AtomicU64::new(0),
                 bounds_flushing: AtomicBool::new(false),
                 main_window_ready: AtomicBool::new(false),
-                floating_expanded: AtomicBool::new(false),
+                floating_placement: Mutex::default(),
             };
             Self { state, root, proxy }
         }
