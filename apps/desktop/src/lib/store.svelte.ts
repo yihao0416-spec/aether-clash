@@ -19,8 +19,11 @@ import {
   applyStatusPoll,
   beginHealthCheck,
   dismissHealthAlert,
+  healthWarningKey,
+  hydrateRuleWarningAck,
   initialHealthAlertState,
   resetHealthContext as resetHealthAlertContext,
+  RULE_PROVIDER_WARNING_KEY,
 } from './health-banner';
 import type { HealthAlertState } from './health-banner';
 import {
@@ -1250,6 +1253,12 @@ class AppStore {
         // Switching the active profile invalidates any acknowledged warning.
         this.resetHealthContext(true);
       }
+      if (nextActive) {
+        this.healthAlert = hydrateRuleWarningAck(
+          this.healthAlert,
+          this.readRuleWarningAcked(nextActive),
+        );
+      }
       await this.refreshProxyPreview(prevActive !== nextActive ? nextActive : this.proxyPreviewId);
     } catch {
       /* handled by caller when needed */
@@ -1838,6 +1847,32 @@ class AppStore {
     ].join('|');
   }
 
+  private activeProfileId(): string | null {
+    return this.profiles.find((p) => p.meta.active)?.meta.id ?? null;
+  }
+
+  private ruleWarningAckStorageKey(profileId: string): string {
+    return `aether-clash:rule-warn-acked:${profileId}`;
+  }
+
+  private readRuleWarningAcked(profileId: string): boolean {
+    try {
+      return localStorage.getItem(this.ruleWarningAckStorageKey(profileId)) === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  private writeRuleWarningAcked(profileId: string, acked: boolean): void {
+    try {
+      const key = this.ruleWarningAckStorageKey(profileId);
+      if (acked) localStorage.setItem(key, '1');
+      else localStorage.removeItem(key);
+    } catch {
+      /* ignore environments without localStorage */
+    }
+  }
+
   async checkHealth(): Promise<void> {
     const { state, req } = beginHealthCheck(this.healthAlert);
     this.healthAlert = state;
@@ -1845,6 +1880,10 @@ class AppStore {
       const msg = await api.kernelHealthCheck();
       // Read-only probe: the Rust background monitor performs recovery.
       const res = applyHealthCheckResult(this.healthAlert, req, msg);
+      if (msg === null) {
+        const activeId = this.activeProfileId();
+        if (activeId) this.writeRuleWarningAcked(activeId, false);
+      }
       if (res.state === this.healthAlert) return; // stale / superseded response
       this.healthAlert = res.state;
       this.health = res.state.visible;
@@ -1860,6 +1899,14 @@ class AppStore {
 
   /** User clicked 「知道了」 on the health banner: remember it until recovery, a new alert, or a switch. */
   dismissHealth(): void {
+    if (
+      this.healthAlert.source === 'check' &&
+      this.healthAlert.visible !== null &&
+      healthWarningKey(this.healthAlert.visible) === RULE_PROVIDER_WARNING_KEY
+    ) {
+      const activeId = this.activeProfileId();
+      if (activeId) this.writeRuleWarningAcked(activeId, true);
+    }
     this.healthAlert = dismissHealthAlert(this.healthAlert);
     this.health = this.healthAlert.visible;
   }
@@ -1874,6 +1921,15 @@ class AppStore {
       clearAcked: true,
       clearVisible: clearBanner,
     });
+    if (!clearBanner) {
+      const activeId = this.activeProfileId();
+      if (activeId) {
+        this.healthAlert = hydrateRuleWarningAck(
+          this.healthAlert,
+          this.readRuleWarningAcked(activeId),
+        );
+      }
+    }
     this.health = this.healthAlert.visible;
   }
 

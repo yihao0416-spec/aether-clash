@@ -514,7 +514,10 @@ fn bundled_geo_rule(file: &str, behavior: &str, root: &Path) -> Option<&'static 
             "geosite-geolocation-not-cn.txt" | "geosite-geolocation-!cn.txt" => {
                 Some("GEOSITE,geolocation-!cn")
             }
-            "geosite-category-ads-all.txt" => Some("GEOSITE,category-ads-all"),
+            "geosite-category-ads-all.txt"
+            | "adrules.txt"
+            | "adrules-domainset.txt"
+            | "adrules_domainset.txt" => Some("GEOSITE,category-ads-all"),
             "geosite-category-games-at-cn.txt" | "geosite-category-games@cn.txt" => {
                 Some("GEOSITE,category-games@cn")
             }
@@ -2957,7 +2960,9 @@ rule-providers:
   ms: {type: http, behavior: domain, url: https://example.org/geosite-microsoft-at-cn.txt}
   gemini: {type: http, behavior: domain, url: https://example.org/geosite-google-gemini.txt}
   aiall: {type: http, behavior: domain, url: https://example.org/geosite-category-ai-not-cn.txt}
-  custom: {type: http, behavior: domain, url: https://example.org/adrules.txt}
+  adrules: {type: http, behavior: domain, url: https://example.org/adrules.txt}
+  adrules_ds: {type: http, behavior: domain, url: https://example.org/adrules_domainset.txt}
+  custom: {type: http, behavior: domain, url: https://example.org/my-custom-list.txt}
   saved: {type: http, behavior: domain, url: https://example.org/geosite-openai.txt, path: ./cached.txt}
 "#).unwrap();
         use_bundled_rules(&mut doc, &root);
@@ -2971,6 +2976,8 @@ rule-providers:
         assert_eq!(providers["ms"]["payload"][0], "GEOSITE,microsoft@cn");
         assert_eq!(providers["gemini"]["payload"][0], "GEOSITE,google-gemini");
         assert_eq!(providers["aiall"]["payload"][0], "GEOSITE,category-ai-!cn");
+        assert_eq!(providers["adrules"]["payload"][0], "GEOSITE,category-ads-all");
+        assert_eq!(providers["adrules_ds"]["payload"][0], "GEOSITE,category-ads-all");
         assert_eq!(providers["custom"]["type"], "http");
         assert_eq!(providers["saved"]["type"], "http");
         std::fs::remove_dir_all(root).unwrap();

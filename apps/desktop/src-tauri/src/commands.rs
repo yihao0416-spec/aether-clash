@@ -783,16 +783,19 @@ fn uninitialized_rule_provider_warning(app: &tauri::AppHandle, state: &AppState)
         return None;
     }
     let providers = client.rule_providers().ok()?.providers;
-    let warning = uninitialized_rule_provider_message(&providers)?;
     let pending_names: Vec<String> = providers
         .iter()
         .filter(|(_, entry)| is_uninitialized_http_rule_provider(entry))
         .map(|(name, _)| name.clone())
         .collect();
+    if pending_names.is_empty() {
+        return None;
+    }
+    let warning = uninitialized_rule_provider_message(&providers);
     let mut retry = state.rule_retry.lock().unwrap_or_else(|error| error.into_inner());
     let offset = match *retry {
         Some((previous, time, _)) if previous == port && time.elapsed().as_secs() < 60 => {
-            return Some(warning);
+            return warning;
         }
         Some((previous, _, cursor)) if previous == port => cursor,
         _ => 0,
@@ -816,7 +819,7 @@ fn uninitialized_rule_provider_warning(app: &tauri::AppHandle, state: &AppState)
             let _ = repair.refresh_rule_provider(&name);
         }
     });
-    Some(warning)
+    warning
 }
 
 fn select_retry_batch(names: &[String], offset: usize, limit: usize) -> (Vec<String>, usize) {
@@ -888,6 +891,7 @@ fn is_rule_mode_config(cfg: &serde_json::Value) -> bool {
 /// (`0001-01-01T00:00:00Z`) until a fetch (or cache read) succeeds. A legitimately
 /// loaded empty rule set has `ruleCount == 0` with a non-zero `updatedAt`.
 /// File/Inline providers and entries with rules already in memory are skipped.
+#[cfg(test)]
 fn count_uninitialized_http_rule_providers(
     providers: &std::collections::BTreeMap<String, serde_json::Value>,
 ) -> usize {
@@ -931,10 +935,54 @@ fn is_uninitialized_http_rule_provider(entry: &serde_json::Value) -> bool {
     }
 }
 
+fn is_ad_block_rule_provider_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "ad" | "ads"
+            | "adrules"
+            | "adblock"
+            | "adguard"
+            | "anti-ad"
+            | "antiad"
+            | "banad"
+            | "banprogramad"
+            | "advertising"
+            | "reject"
+    ) {
+        return true;
+    }
+    [
+        "-ads",
+        "_ads",
+        "-adrules",
+        "_adrules",
+        "-adblock",
+        "_adblock",
+        "-adguard",
+        "_adguard",
+        "-advertising",
+        "_advertising",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
+}
+
+fn count_uninitialized_core_http_rule_providers(
+    providers: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> usize {
+    providers
+        .iter()
+        .filter(|(name, entry)| {
+            !is_ad_block_rule_provider_name(name) && is_uninitialized_http_rule_provider(entry)
+        })
+        .count()
+}
+
 fn uninitialized_rule_provider_message(
     providers: &std::collections::BTreeMap<String, serde_json::Value>,
 ) -> Option<String> {
-    let count = count_uninitialized_http_rule_providers(providers);
+    let count = count_uninitialized_core_http_rule_providers(providers);
     if count == 0 {
         return None;
     }
@@ -3089,6 +3137,66 @@ mod tests {
         let (empty, next_empty) = select_retry_batch(&[], 5, 4);
         assert!(empty.is_empty());
         assert_eq!(next_empty, 0);
+    }
+
+    #[test]
+    fn ad_block_only_rule_providers_do_not_trigger_banner_while_core_providers_do() {
+        let ad_only = providers_map(vec![
+            (
+                "adrules".into(),
+                serde_json::json!({
+                    "type": "Rule",
+                    "vehicleType": "HTTP",
+                    "ruleCount": 0,
+                    "updatedAt": "0001-01-01T00:00:00Z"
+                }),
+            ),
+            (
+                "BanAD".into(),
+                serde_json::json!({
+                    "type": "Rule",
+                    "vehicleType": "HTTP",
+                    "ruleCount": 0,
+                    "updatedAt": ""
+                }),
+            ),
+            (
+                "yn-ads".into(),
+                serde_json::json!({
+                    "type": "Rule",
+                    "vehicleType": "HTTP",
+                    "ruleCount": 0,
+                    "updatedAt": "0001-01-01T00:00:00Z"
+                }),
+            ),
+        ]);
+        assert_eq!(count_uninitialized_http_rule_providers(&ad_only), 3);
+        assert_eq!(uninitialized_rule_provider_message(&ad_only), None);
+
+        let mixed = providers_map(vec![
+            (
+                "adrules".into(),
+                serde_json::json!({
+                    "type": "Rule",
+                    "vehicleType": "HTTP",
+                    "ruleCount": 0,
+                    "updatedAt": "0001-01-01T00:00:00Z"
+                }),
+            ),
+            (
+                "non-cn".into(),
+                serde_json::json!({
+                    "type": "Rule",
+                    "vehicleType": "HTTP",
+                    "ruleCount": 0,
+                    "updatedAt": "0001-01-01T00:00:00Z"
+                }),
+            ),
+        ]);
+        let msg = uninitialized_rule_provider_message(&mixed).expect("core provider warns");
+        assert!(msg.contains("1 个"), "expected only core count 1, got: {msg}");
+        assert!(!msg.contains("2 个"), "must not count adrules: {msg}");
+        assert!(!msg.contains("adrules") && !msg.contains("non-cn"), "must not leak names: {msg}");
     }
 
     #[test]

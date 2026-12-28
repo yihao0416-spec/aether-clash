@@ -14,12 +14,20 @@
  * - Stale / out-of-order responses and responses arriving after dismiss or a
  *   context switch are ignored via monotonic request tokens.
  */
+export const RULE_PROVIDER_WARNING_KEY = 'rule-providers-uninitialized';
+
+export function healthWarningKey(msg: string): string {
+  return /^有\s*\d+\s*个在线规则集尚未加载/.test(msg)
+    ? RULE_PROVIDER_WARNING_KEY
+    : msg;
+}
+
 export interface HealthAlertState {
   visible: string | null;
   source: 'check' | 'status' | null;
   /** Monotonic id of the latest health-check request / invalidation event. */
   req: number;
-  /** Message acknowledged by the user in the current continuous problem episode. */
+  /** Message (or category key) acknowledged by the user in the current continuous problem episode. */
   acked: string | null;
   /** True while the latest applied health-check response reported a problem. */
   probeActive: boolean;
@@ -67,11 +75,16 @@ export function applyHealthCheckResult(
   if (req !== state.req) return { state, refresh: false };
 
   if (msg !== null) {
-    const ackedInEpisode = state.probeActive && state.acked === msg;
+    const key = healthWarningKey(msg);
+    const ackedInEpisode =
+      state.acked === key && (state.probeActive || key === RULE_PROVIDER_WARNING_KEY);
     if (ackedInEpisode) {
       return { state: { ...state, probeActive: true }, refresh: false };
     }
-    const alreadyShown = state.source === 'check' && state.visible === msg;
+    const alreadyShownSameKey =
+      state.source === 'check' &&
+      state.visible !== null &&
+      healthWarningKey(state.visible) === key;
     return {
       state: {
         ...state,
@@ -80,7 +93,7 @@ export function applyHealthCheckResult(
         acked: null,
         probeActive: true,
       },
-      refresh: !alreadyShown,
+      refresh: !alreadyShownSameKey,
     };
   }
 
@@ -100,9 +113,26 @@ export function dismissHealthAlert(state: HealthAlertState): HealthAlertState {
     visible: null,
     source: null,
     req: state.req + 1, // invalidate any in-flight health check
-    acked: isCheckBanner ? state.visible : state.acked,
+    acked:
+      isCheckBanner && state.visible !== null
+        ? healthWarningKey(state.visible)
+        : state.acked,
     probeActive: isCheckBanner && state.visible !== null ? true : state.probeActive,
   };
+}
+
+/** Sync persisted rule-provider warning acknowledgement for the active profile. */
+export function hydrateRuleWarningAck(
+  state: HealthAlertState,
+  dismissed: boolean,
+): HealthAlertState {
+  if (dismissed && state.visible === null) {
+    return { ...state, acked: RULE_PROVIDER_WARNING_KEY };
+  }
+  if (!dismissed && state.acked === RULE_PROVIDER_WARNING_KEY) {
+    return { ...state, acked: null };
+  }
+  return state;
 }
 
 /**
