@@ -38,32 +38,18 @@ import { exitNodeName } from '../lib/outbound-chain';
   import { detectCountryCode, stripFlagEmoji } from '../lib/flags';
   import ProxyDrawer from '../lib/ProxyDrawer.svelte';
   import ProfileDrawer from '../lib/ProfileDrawer.svelte';
+  import ServicesDrawer from '../lib/ServicesDrawer.svelte';
+  import MemoryDrawer from '../lib/MemoryDrawer.svelte';
+  import ServiceIcon from '../lib/ServiceIcon.svelte';
   import * as api from '../lib/ipc';
-import { DELAY_TIMEOUT_MS } from '../lib/ipc';
   import type { RuleMode, ConnectionEntry } from '../lib/ipc';
 
   const RULE_MODES: RuleMode[] = ['rule', 'global', 'direct'];
 
-  /** Connectivity matrix: four sites probed through the selected node. */
-  const SERVICES = [
-    { id: 'google', label: 'Google', url: 'https://www.google.com/generate_204' },
-    { id: 'github', label: 'GitHub', url: 'https://github.com' },
-    { id: 'youtube', label: 'YouTube', url: 'https://www.youtube.com' },
-    { id: 'openai', label: 'OpenAI', url: 'https://chat.openai.com' },
-  ] as const;
-  type ServiceId = (typeof SERVICES)[number]['id'];
-
-  /**
-   * `{ key, ms }` per service. `key` is the exit the delay was measured
-   * through (kernel session + node), so a reply that arrives after the
-   * selection changed can never be shown under the new one.
-   */
-  let serviceResults = $state<Partial<Record<ServiceId, { key: string; ms: number }>>>({});
-  let serviceTesting = $state(false);
-  /** Invalidates older runs: only the newest run may commit results. */
-  let serviceSeq = 0;
-  /** Exit key of the run in flight / of the last finished run (not rendered). */
-  const serviceRun: { key: string; last: string } = { key: '', last: '' };
+  let pinnedServices = $derived(store.pinnedServices);
+  let serviceTesting = $derived(
+    store.serviceBatchTesting || pinnedServices.some((s) => store.serviceTestingIds[s.id]),
+  );
   let connTab = $state<'live' | 'recent'>('live');
   let copied = $state(false);
   let refreshingConfig = $state(false);
@@ -502,108 +488,34 @@ import { DELAY_TIMEOUT_MS } from '../lib/ipc';
   let appPct = $derived(memTotal > 0 ? (appMem / memTotal) * 100 : 0);
   let kernelPct = $derived(memTotal > 0 ? (kernelMem / memTotal) * 100 : 0);
 
-  // ---- Services ---------------------------------------------------------
-  /**
-   * What a delay belongs to: the kernel instance (session + config version +
-   * which kernel serves traffic), the outbound mode and the **resolved**
-   * outbound (entry group → final node). A restart re-selects the same node
-   * name, and a manual pick inside a nested group changes the leaf only, so
-   * all of it is part of the key.
-   */
-  function serviceKey(): string {
-    return [
-      store.sessionId,
-      store.status?.last_good ?? '',
-      status?.mode ?? '',
-      store.ruleMode,
-      outbound.entry ?? '',
-      outbound.node ?? '',
-      outbound.unresolved ?? '',
-    ].join('|');
+  // ---- Services (shared with ServicesDrawer via store) ------------------
+  function serviceMs(id: string): number | null {
+    return store.serviceDelayFor(id);
   }
-  function serviceMs(id: ServiceId): number | null {
-    const r = serviceResults[id];
-    return r && probeTarget && r.key === serviceKey() ? r.ms : null;
-  }
-  function serviceText(id: ServiceId): string {
+  function serviceText(id: string): string {
     const ms = serviceMs(id);
     if (ms === null) return '—';
     return ms < 0 ? '超时' : `${ms} ms`;
   }
-  function serviceCls(id: ServiceId): string {
+  function serviceCls(id: string): string {
     const ms = serviceMs(id);
     if (ms === null) return 'delay-none';
     return ms < 0 ? 'delay-bad' : delayClass(ms);
   }
-
-  /** Drop every result and invalidate the run in flight (the exit changed). */
-  function invalidateServices(): void {
-    serviceSeq += 1;
-    serviceRun.key = '';
-    serviceRun.last = '';
-    serviceTesting = false;
-    serviceResults = {};
+  function runServiceTest(): void {
+    if (!kernelRunning || !probeTarget) return;
+    void store.probeServices(pinnedServices.map((s) => s.id));
+  }
+  function probeSingleService(id: string): void {
+    if (store.dashEditing || !kernelRunning || !probeTarget || store.serviceTestingIds[id]) return;
+    void store.probeService(id);
   }
 
-  /**
-   * Probe all four sites through the outbound that is resolved **right now**
-   * (`resolveOutbound`: the group the rules / global mode route through,
-   * followed down to its selection — `DIRECT` in direct mode).
-   *
-   * A run for a previous exit never blocks a new one: bumping `serviceSeq`
-   * invalidates it, so switching node or outbound mode mid-probe still yields a
-   * complete, current set of delays.
-   */
-  async function runServiceTest(): Promise<void> {
-    const node = probeTarget;
-    if (!node || !kernelRunning) return;
-    const key = serviceKey();
-    if (serviceTesting && serviceRun.key === key) return; // already running for this exit
-    const seq = ++serviceSeq;
-    serviceRun.key = key;
-    serviceTesting = true;
-    serviceResults = {};
-    try {
-      await Promise.all(
-        SERVICES.map(async (svc) => {
-          let ms: number;
-          try {
-            ms = await api.proxyDelay(node, svc.url, DELAY_TIMEOUT_MS);
-          } catch {
-            ms = -1;
-          }
-          // Superseded by a newer run, or the exit changed while in flight.
-          if (seq !== serviceSeq || key !== serviceKey()) return;
-          serviceResults = { ...serviceResults, [svc.id]: { key, ms } };
-        }),
-      );
-      if (seq !== serviceSeq || key !== serviceKey()) return;
-      serviceRun.last = key;
-    } finally {
-      if (seq === serviceSeq) {
-        serviceTesting = false;
-        serviceRun.key = '';
-      }
-    }
-  }
-
-  // One automatic probe per exit (see `serviceKey`). A change of exit clears
-  // the old delays immediately and starts a complete new run. `serviceRun` is
-  // plain (non-reactive) state, and the probe itself runs inside `untrack`, so
-  // the effect can never loop on its own writes.
   $effect(() => {
-    const running = kernelRunning;
-    const node = probeTarget;
-    const key = serviceKey();
-    if (!running || !node) {
-      untrack(invalidateServices);
-      return;
-    }
-    if (key === serviceRun.last || key === serviceRun.key) return;
-    untrack(() => {
-      invalidateServices();
-      void runServiceTest();
-    });
+    void kernelRunning;
+    void probeTarget;
+    void store.serviceExitKey();
+    untrack(() => store.ensurePinnedServicesProbed());
   });
 
   // ---- Live connections -------------------------------------------------
@@ -1578,6 +1490,16 @@ import { DELAY_TIMEOUT_MS } from '../lib/ipc';
           <div class="tile-head">
             <Icon name="chip" size={13} />
             <span class="label">内存信息</span>
+            <span class="spacer"></span>
+            <button
+              type="button"
+              class="round-btn sm"
+              title="查看内存详情与趋势"
+              aria-label="查看内存详情与趋势"
+              onclick={() => store.openDrawer({ kind: 'memory' })}
+            >
+              <Icon name="chevron" size={13} class="rot" />
+            </button>
           </div>
           <div class="figure num">{memTotal > 0 ? formatBytes(memTotal) : '—'}</div>
           <div class="membar" aria-hidden="true">
@@ -1603,30 +1525,30 @@ import { DELAY_TIMEOUT_MS } from '../lib/ipc';
             >
               <Icon name="refresh" size={13} class={serviceTesting ? 'spin' : ''} />
             </button>
+            <button
+              type="button"
+              class="round-btn sm"
+              title="查看全部服务状态"
+              aria-label="查看全部服务状态"
+              onclick={() => store.openDrawer({ kind: 'services' })}
+            >
+              <Icon name="chevron" size={13} class="rot" />
+            </button>
           </div>
           <div class="matrix">
-            {#each SERVICES as svc, si (svc.id)}
-              {@const ms = serviceMs(svc.id)}
-              {@const cellTesting = serviceTesting && ms === null}
-              <div class="subcard cell" class:testing={cellTesting} style={`--si:${si}`} title={`${svc.label} · ${serviceText(svc.id)}`}>
+            {#each pinnedServices as svc, si (svc.id)}
+              {@const cellTesting = !!store.serviceTestingIds[svc.id]}
+              <button
+                type="button"
+                class="subcard cell"
+                class:testing={cellTesting}
+                style={`--si:${si}`}
+                disabled={!kernelRunning || !probeTarget}
+                title={`${svc.label} · ${serviceText(svc.id)}`}
+                onclick={() => probeSingleService(svc.id)}
+              >
                 <span class="svc-icon" aria-hidden="true">
-                  {#if svc.id === 'google'}
-                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
-                      <path d="M20 12.2a8 8 0 1 1-2.6-5.9" /><path d="M20.5 12h-8.5" />
-                    </svg>
-                  {:else if svc.id === 'github'}
-                    <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
-                      <path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.61.07-.61 1 .07 1.53 1.03 1.53 1.03.9 1.53 2.36 1.09 2.94.83.09-.65.35-1.09.63-1.34-2.22-.25-4.56-1.11-4.56-4.95 0-1.09.39-1.99 1.03-2.69-.1-.25-.45-1.27.1-2.65 0 0 .84-.27 2.75 1.03a9.5 9.5 0 0 1 5 0c1.91-1.3 2.75-1.03 2.75-1.03.55 1.38.2 2.4.1 2.65.64.7 1.03 1.6 1.03 2.69 0 3.85-2.34 4.7-4.57 4.94.36.31.68.92.68 1.85v2.75c0 .27.18.58.69.48A10 10 0 0 0 12 2Z" />
-                    </svg>
-                  {:else if svc.id === 'youtube'}
-                    <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
-                      <path d="M21.6 7.2a2.5 2.5 0 0 0-1.8-1.8C18 5 12 5 12 5s-6 0-7.8.4a2.5 2.5 0 0 0-1.8 1.8A26 26 0 0 0 2 12a26 26 0 0 0 .4 4.8 2.5 2.5 0 0 0 1.8 1.8C6 19 12 19 12 19s6 0 7.8-.4a2.5 2.5 0 0 0 1.8-1.8A26 26 0 0 0 22 12a26 26 0 0 0-.4-4.8ZM10 15V9l5.2 3-5.2 3Z" />
-                    </svg>
-                  {:else}
-                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round">
-                      <path d="M12 3.5 19.5 7.8v8.4L12 20.5 4.5 16.2V7.8Z" /><circle cx="12" cy="12" r="2.4" />
-                    </svg>
-                  {/if}
+                  <ServiceIcon id={svc.id} size={16} />
                 </span>
                 <span class="svc-ms num {serviceCls(svc.id)}">
                   {#if cellTesting}
@@ -1637,7 +1559,7 @@ import { DELAY_TIMEOUT_MS } from '../lib/ipc';
                     {/key}
                   {/if}
                 </span>
-              </div>
+              </button>
             {/each}
           </div>
         {:else if id === 'config'}
@@ -1862,6 +1784,15 @@ import { DELAY_TIMEOUT_MS } from '../lib/ipc';
             >
               <Icon name={copied ? 'check' : 'copy'} size={13} />
             </button>
+            <button
+              type="button"
+              class="round-btn sm"
+              title="查看内存详情与趋势"
+              aria-label="查看内存详情与趋势"
+              onclick={() => store.openDrawer({ kind: 'memory' })}
+            >
+              <Icon name="chevron" size={13} class="rot" />
+            </button>
           </div>
           <div class="sys-row">
             <div class="sys-mem">
@@ -2015,7 +1946,7 @@ import { DELAY_TIMEOUT_MS } from '../lib/ipc';
             </div>
           {/if}
         {:else if id === 'quick_speed'}
-          {@const ms = serviceMs('google')}
+          {@const ms = serviceMs(pinnedServices[0]?.id ?? 'google')}
           {@const gauge = speedGauge(ms)}
           {@const ringLen = 194.78}
           {@const ringOffset = ringLen * (1 - gauge.pct / 100)}
@@ -2263,8 +2194,12 @@ import { DELAY_TIMEOUT_MS } from '../lib/ipc';
     {@const drawer = store.drawer}
     {#if drawer.kind === 'proxies'}
       <ProxyDrawer focusGroup={drawer.group} onclose={() => store.closeDrawer()} />
-    {:else}
+    {:else if drawer.kind === 'profiles'}
       <ProfileDrawer mode={drawer.mode ?? 'switch'} onclose={() => store.closeDrawer()} />
+    {:else if drawer.kind === 'services'}
+      <ServicesDrawer onclose={() => store.closeDrawer()} />
+    {:else}
+      <MemoryDrawer onclose={() => store.closeDrawer()} />
     {/if}
   {/if}
 </div>
@@ -3189,14 +3124,26 @@ import { DELAY_TIMEOUT_MS } from '../lib/ipc';
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    width: 100%;
     padding: 8px 10px;
+    border: none;
+    color: var(--text);
     font-size: calc(11.5px * var(--ui-scale));
     transition: background 0.16s ease, transform 0.16s var(--ease-spring);
   }
 
-  .cell:hover {
+  .cell:hover:not(:disabled) {
     background: var(--card-hover);
     transform: translateY(-1px);
+  }
+
+  .cell:active:not(:disabled) {
+    transform: none;
+    background: var(--card-hover);
+  }
+
+  .cell:disabled {
+    opacity: 0.72;
   }
 
   .cell.testing {

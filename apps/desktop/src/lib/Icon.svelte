@@ -179,6 +179,11 @@
   {:else if name === 'clock'}
     <circle cx="12" cy="12" r="9" />
     <path d="M12 7v5l3 3" />
+  {:else if name === 'broom'}
+    <path d="m14.5 4.5 5 5" />
+    <path d="M17.5 2.5 11 9l4 4 6.5-6.5" />
+    <path d="M11 9 4.5 15.5a2 2 0 0 0 0 2.8l1.2 1.2a2 2 0 0 0 2.8 0L15 13" />
+    <path d="m6.5 13.5 4 4" />
   {:else}
     <circle cx="12" cy="12" r="9" />
   {/if}

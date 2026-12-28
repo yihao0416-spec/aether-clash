@@ -1300,6 +1300,10 @@
     --orb-light: #34d399;
     --orb-deep: #059669;
     --orb-ink: #f8fafc;
+    --orb-inset-top: rgba(255, 255, 255, 0.52);
+    --orb-inset-top-hi: rgba(255, 255, 255, 0.7);
+    --orb-inset-bottom: color-mix(in srgb, var(--orb-deep) 44%, transparent);
+    --orb-inset-bottom-hi: color-mix(in srgb, var(--orb-deep) 58%, transparent);
     --level: 46%;
     width: 68px;
     height: 68px;
@@ -1323,10 +1327,8 @@
       radial-gradient(circle at 66% 84%, color-mix(in srgb, var(--orb-light) 32%, transparent), transparent 58%),
       radial-gradient(circle at 50% 50%, rgba(18, 22, 34, 0.52), rgba(10, 12, 20, 0.72));
     box-shadow:
-      0 6px 16px rgba(0, 0, 0, 0.32),
-      0 0 12px -3px color-mix(in srgb, var(--orb-light) 55%, transparent),
-      inset 0 2px 5px rgba(255, 255, 255, 0.55),
-      inset 0 -6px 11px color-mix(in srgb, var(--orb-deep) 46%, transparent);
+      inset 0 2px 5px var(--orb-inset-top),
+      inset 0 -6px 11px var(--orb-inset-bottom);
     animation: orb-breathe 3.6s ease-in-out infinite;
     transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.28s ease;
   }
@@ -1334,17 +1336,13 @@
   @keyframes orb-breathe {
     0%, 100% {
       box-shadow:
-        0 6px 16px rgba(0, 0, 0, 0.32),
-        0 0 11px -3px color-mix(in srgb, var(--orb-light) 50%, transparent),
-        inset 0 2px 5px rgba(255, 255, 255, 0.52),
-        inset 0 -6px 11px color-mix(in srgb, var(--orb-deep) 44%, transparent);
+        inset 0 2px 5px var(--orb-inset-top),
+        inset 0 -6px 11px var(--orb-inset-bottom);
     }
     50% {
       box-shadow:
-        0 7px 18px rgba(0, 0, 0, 0.34),
-        0 0 18px -2px color-mix(in srgb, var(--orb-light) 72%, transparent),
-        inset 0 2px 6px rgba(255, 255, 255, 0.68),
-        inset 0 -6px 12px color-mix(in srgb, var(--orb-deep) 56%, transparent);
+        inset 0 2px 6px var(--orb-inset-top-hi),
+        inset 0 -6px 12px var(--orb-inset-bottom-hi);
     }
   }
 
@@ -1498,14 +1496,13 @@
   /* Light theme: airy clear frosted crystal with dark legible ink */
   :global(html[data-theme='light']) .ball {
     --orb-ink: #0f172a;
+    --orb-inset-top: rgba(255, 255, 255, 0.95);
+    --orb-inset-top-hi: rgba(255, 255, 255, 1);
+    --orb-inset-bottom: color-mix(in srgb, var(--orb-deep) 24%, transparent);
+    --orb-inset-bottom-hi: color-mix(in srgb, var(--orb-deep) 34%, transparent);
     border: 1px solid rgba(255, 255, 255, 0.85);
     background:
       radial-gradient(circle at 34% 24%, rgba(255, 255, 255, 0.92), rgba(241, 245, 255, 0.56) 46%, rgba(226, 232, 248, 0.42) 100%);
-    box-shadow:
-      0 6px 15px rgba(15, 23, 42, 0.18),
-      0 0 12px -3px color-mix(in srgb, var(--orb-light) 50%, transparent),
-      inset 0 2px 6px rgba(255, 255, 255, 0.95),
-      inset 0 -5px 10px color-mix(in srgb, var(--orb-deep) 24%, transparent);
   }
 
   :global(html[data-theme='light']) .ball-delay,
@@ -1591,9 +1588,9 @@
   /* ---- expanded panel (400 × 560 node-first cockpit) ------------------- */
   .panel {
     position: relative;
-    width: calc(100vw - 8px);
-    height: calc(100vh - 8px);
-    margin: 4px;
+    width: 100vw;
+    height: 100vh;
+    margin: 0;
     display: flex;
     flex-direction: column;
     gap: 9px;
@@ -1605,9 +1602,7 @@
     color: var(--text);
     border: 1px solid color-mix(in srgb, var(--primary-ring) 38%, var(--line-strong));
     border-radius: 20px;
-    box-shadow:
-      0 18px 40px rgba(0, 0, 0, 0.28),
-      inset 0 1px 0 rgba(255, 255, 255, 0.35);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35);
     overflow: hidden;
     user-select: none;
     outline: none;

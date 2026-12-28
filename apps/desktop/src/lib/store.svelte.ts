@@ -22,6 +22,15 @@ import {
   resetHealthContext as resetHealthAlertContext,
 } from './health-banner';
 import type { HealthAlertState } from './health-banner';
+import {
+  defaultServicePrefs,
+  MAX_PINNED_SERVICES,
+  normalizeServiceUrl,
+  resolvePinnedServices,
+  resolveVisibleServices,
+  sanitizeServicePrefs,
+} from './services';
+import type { ServicePrefs } from './services';
 import type {
   AppInfo,
   AppPrefs,
@@ -83,7 +92,29 @@ export type Tab = 'dashboard' | 'proxies' | 'profiles' | 'traffic' | 'logs' | 's
  */
 export type DrawerState =
   | { kind: 'proxies'; group: string | null }
-  | { kind: 'profiles'; mode?: 'switch' | 'info' };
+  | { kind: 'profiles'; mode?: 'switch' | 'info' }
+  | { kind: 'services' }
+  | { kind: 'memory' };
+
+export interface MemorySample {
+  ts: number;
+  app: number;
+  kernel: number;
+  total: number;
+}
+
+const SERVICES_PREFS_KEY = 'aether-clash-services-v1';
+const MEMORY_HISTORY_LIMIT = 60;
+
+function loadServicePrefs(): ServicePrefs {
+  try {
+    const raw = localStorage.getItem(SERVICES_PREFS_KEY);
+    if (!raw) return defaultServicePrefs();
+    return sanitizeServicePrefs(JSON.parse(raw));
+  } catch {
+    return defaultServicePrefs();
+  }
+}
 
 /**
  * Dashboard tiles (id = stable key, label = shown in the editor).
@@ -254,6 +285,15 @@ class AppStore {
   connections = $state<ConnectionEntry[]>([]);
   lastReport = $state<UpdateReport | null>(null);
   metrics = $state<RuntimeMetrics | null>(null);
+  memoryHistory = $state<MemorySample[]>([]);
+  servicePrefs = $state<ServicePrefs>(loadServicePrefs());
+  serviceResults = $state<Record<string, { key: string; ms: number; checkedAt: number }>>({});
+  serviceTestingIds = $state<Record<string, boolean>>({});
+  serviceBatchTesting = $state(false);
+  private serviceSeq = 0;
+  private serviceAutoKey = '';
+  visibleServices = $derived(resolveVisibleServices(this.servicePrefs));
+  pinnedServices = $derived(resolvePinnedServices(this.servicePrefs));
   proxies = $state<ProxyMap>({});
   proxyDelays = $state<Record<string, number>>({});
   testingProxyGroups = $state<Record<string, boolean>>({});
@@ -1279,9 +1319,265 @@ class AppStore {
       const m = await api.runtimeMetrics();
       if (seq !== this.seq.metrics) return;
       this.metrics = m;
+      const app = m.app_memory_bytes ?? 0;
+      const kernel = this.kernelIsRunning() ? (m.kernel_memory_bytes ?? 0) : 0;
+      const next = [...this.memoryHistory, { ts: Date.now(), app, kernel, total: app + kernel }];
+      this.memoryHistory =
+        next.length > MEMORY_HISTORY_LIMIT ? next.slice(next.length - MEMORY_HISTORY_LIMIT) : next;
     } catch {
       /* metrics are best-effort */
     }
+  }
+
+  async trimUiCaches(): Promise<void> {
+    if (this.logs.length > 120) {
+      this.logs = this.logs.slice(-120);
+    }
+    const cutoff = Date.now() - 15 * 60_000;
+    let pruned = false;
+    const nextDelays: Record<string, number> = {};
+    const nextTimes: Record<string, number> = {};
+    for (const [name, ms] of Object.entries(this.proxyDelays)) {
+      const at = this.delayTimes[name] ?? 0;
+      if (at > 0 && at < cutoff) {
+        pruned = true;
+        continue;
+      }
+      nextDelays[name] = ms;
+      if (at > 0) nextTimes[name] = at;
+    }
+    if (pruned) {
+      this.proxyDelays = nextDelays;
+      this.delayTimes = nextTimes;
+      this.persistSharedDelays();
+    }
+    await Promise.all([this.refreshMetrics(), this.refreshConnections()]);
+  }
+
+  private persistServicePrefs(): void {
+    try {
+      localStorage.setItem(SERVICES_PREFS_KEY, JSON.stringify(this.servicePrefs));
+    } catch {
+      /* storage unavailable */
+    }
+  }
+
+  serviceExitKey(): string {
+    const outbound = resolveOutbound(this.proxies, this.ruleMode);
+    return [
+      this.sessionId,
+      this.status?.last_good ?? '',
+      this.status?.mode ?? '',
+      this.ruleMode,
+      outbound.entry ?? '',
+      outbound.node ?? '',
+      outbound.unresolved ?? '',
+    ].join('|');
+  }
+
+  serviceDelayFor(id: string): number | null {
+    const outbound = resolveOutbound(this.proxies, this.ruleMode);
+    if (!this.kernelIsRunning() || !outbound.probe) return null;
+    const r = this.serviceResults[id];
+    return r && r.key === this.serviceExitKey() ? r.ms : null;
+  }
+
+  invalidateServiceResults(): void {
+    this.serviceSeq += 1;
+    this.serviceAutoKey = '';
+    this.serviceBatchTesting = false;
+    if (Object.keys(this.serviceTestingIds).length) this.serviceTestingIds = {};
+    if (Object.keys(this.serviceResults).length) this.serviceResults = {};
+  }
+
+  async probeService(id: string): Promise<number | null> {
+    const outbound = resolveOutbound(this.proxies, this.ruleMode);
+    const probe = outbound.probe;
+    if (!this.kernelIsRunning() || !probe) return null;
+    const svc = this.visibleServices.find((s) => s.id === id);
+    if (!svc) return null;
+    const key = this.serviceExitKey();
+    const seq = this.serviceSeq;
+    this.serviceTestingIds = { ...this.serviceTestingIds, [id]: true };
+    try {
+      let ms: number;
+      try {
+        ms = await api.proxyDelay(probe, svc.url, api.DELAY_TIMEOUT_MS);
+      } catch {
+        ms = -1;
+      }
+      if (seq !== this.serviceSeq || key !== this.serviceExitKey()) return null;
+      this.serviceResults = {
+        ...this.serviceResults,
+        [id]: { key, ms, checkedAt: Date.now() },
+      };
+      return ms;
+    } finally {
+      if (this.serviceTestingIds[id]) {
+        const next = { ...this.serviceTestingIds };
+        delete next[id];
+        this.serviceTestingIds = next;
+      }
+    }
+  }
+
+  async probeServices(ids?: string[], opts?: { auto?: boolean }): Promise<void> {
+    const outbound = resolveOutbound(this.proxies, this.ruleMode);
+    const probe = outbound.probe;
+    if (!this.kernelIsRunning() || !probe) return;
+    const targetIds = Array.from(
+      new Set((ids ?? this.visibleServices.map((s) => s.id)).filter(Boolean)),
+    );
+    if (!targetIds.length) return;
+    const key = this.serviceExitKey();
+    if (opts?.auto && this.serviceAutoKey === key) return;
+    const seq = ++this.serviceSeq;
+    this.serviceAutoKey = key;
+    this.serviceBatchTesting = true;
+    const mark: Record<string, boolean> = { ...this.serviceTestingIds };
+    for (const id of targetIds) mark[id] = true;
+    this.serviceTestingIds = mark;
+
+    const byId = new Map(this.visibleServices.map((s) => [s.id, s]));
+    const queue = targetIds.filter((id) => byId.has(id));
+    let cursor = 0;
+    const workerCount = Math.min(4, queue.length);
+    const worker = async () => {
+      while (cursor < queue.length) {
+        if (seq !== this.serviceSeq || key !== this.serviceExitKey()) return;
+        const id = queue[cursor++];
+        const svc = byId.get(id);
+        if (!svc) continue;
+        let ms: number;
+        try {
+          ms = await api.proxyDelay(probe, svc.url, api.DELAY_TIMEOUT_MS);
+        } catch {
+          ms = -1;
+        }
+        if (seq !== this.serviceSeq || key !== this.serviceExitKey()) return;
+        this.serviceResults = {
+          ...this.serviceResults,
+          [id]: { key, ms, checkedAt: Date.now() },
+        };
+        const nextTesting = { ...this.serviceTestingIds };
+        delete nextTesting[id];
+        this.serviceTestingIds = nextTesting;
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    } finally {
+      if (seq === this.serviceSeq) {
+        this.serviceBatchTesting = false;
+        const nextTesting = { ...this.serviceTestingIds };
+        for (const id of targetIds) delete nextTesting[id];
+        this.serviceTestingIds = nextTesting;
+      }
+    }
+  }
+
+  ensurePinnedServicesProbed(): void {
+    const outbound = resolveOutbound(this.proxies, this.ruleMode);
+    if (!this.kernelIsRunning() || !outbound.probe) {
+      if (this.serviceAutoKey || Object.keys(this.serviceResults).length) {
+        this.invalidateServiceResults();
+      }
+      return;
+    }
+    const key = this.serviceExitKey();
+    if (key === this.serviceAutoKey) return;
+    this.invalidateServiceResults();
+    void this.probeServices(
+      this.pinnedServices.map((s) => s.id),
+      { auto: true },
+    );
+  }
+
+  toggleServicePin(id: string): void {
+    const cur = this.servicePrefs;
+    if (cur.hidden.includes(id)) return;
+    if (cur.pinned.includes(id)) {
+      if (cur.pinned.length <= 1) {
+        this.notify('info', '仪表盘卡片至少需要保留 1 个服务');
+        return;
+      }
+      this.servicePrefs = sanitizeServicePrefs({
+        ...cur,
+        pinned: cur.pinned.filter((x) => x !== id),
+      });
+    } else if (cur.pinned.length >= MAX_PINNED_SERVICES) {
+      this.notify('info', `仪表盘卡片最多置顶 ${MAX_PINNED_SERVICES} 个服务，请先取消一项`);
+      return;
+    } else {
+      this.servicePrefs = sanitizeServicePrefs({
+        ...cur,
+        pinned: [...cur.pinned, id],
+      });
+    }
+    this.persistServicePrefs();
+  }
+
+  toggleServiceHidden(id: string): void {
+    const cur = this.servicePrefs;
+    const isHidden = cur.hidden.includes(id);
+    if (isHidden) {
+      this.servicePrefs = sanitizeServicePrefs({
+        ...cur,
+        hidden: cur.hidden.filter((x) => x !== id),
+      });
+    } else {
+      const visibleCount = this.visibleServices.length;
+      if (visibleCount <= 1) {
+        this.notify('info', '至少需要保留 1 个可见服务');
+        return;
+      }
+      this.servicePrefs = sanitizeServicePrefs({
+        ...cur,
+        hidden: [...cur.hidden, id],
+        pinned: cur.pinned.filter((x) => x !== id),
+      });
+    }
+    this.persistServicePrefs();
+  }
+
+  addCustomService(label: string, rawUrl: string): boolean {
+    const name = label.trim();
+    if (!name) {
+      this.notify('err', '请输入服务名称');
+      return false;
+    }
+    const url = normalizeServiceUrl(rawUrl);
+    if (!url) {
+      this.notify('err', '请输入有效的 http/https 网址（如 https://example.com）');
+      return false;
+    }
+    const id = `custom-${Date.now()}`;
+    this.servicePrefs = sanitizeServicePrefs({
+      ...this.servicePrefs,
+      custom: [...this.servicePrefs.custom, { id, label: name.slice(0, 32), url, builtin: false }],
+    });
+    this.persistServicePrefs();
+    this.notify('ok', `已添加服务：${name}`);
+    return true;
+  }
+
+  removeCustomService(id: string): void {
+    this.servicePrefs = sanitizeServicePrefs({
+      ...this.servicePrefs,
+      custom: this.servicePrefs.custom.filter((s) => s.id !== id),
+      hidden: this.servicePrefs.hidden.filter((x) => x !== id),
+      pinned: this.servicePrefs.pinned.filter((x) => x !== id),
+    });
+    const nextRes = { ...this.serviceResults };
+    delete nextRes[id];
+    this.serviceResults = nextRes;
+    this.persistServicePrefs();
+  }
+
+  resetServicePrefs(): void {
+    this.servicePrefs = defaultServicePrefs();
+    this.persistServicePrefs();
+    this.notify('ok', '已恢复默认服务列表');
   }
 
   /**

@@ -211,7 +211,7 @@
       store.notify('info', '配置内容未变化，当前版本已是最新');
     } else if (r.pending) {
       store.notify('ok', `${label}成功：已生成待应用版本 ${r.version ?? '—'}`, {
-        detail: '点击卡片或右侧 ▶ 按钮即可应用该版本',
+        detail: '点击卡片即可应用该版本',
       });
     } else {
       store.notify('ok', `${label}成功`, { detail: `版本 ${r.version ?? '—'}` });
@@ -592,15 +592,16 @@
         {@const expDate = expireDate(p.meta.userinfo?.expire)}
         {@const isServing = isProfileServing(p, store.status)}
         {@const hasVersion = hasUsableVersion(p)}
-        {@const cardDisabled = isServing || !!store.busy || store.backendSwitching || !!busyCardId}
-        <article class="profile" class:active={p.meta.active} class:clickable={!isServing && !cardDisabled}>
+        {@const hasPendingUpdate = !!link?.pending_version && hasVersion}
+        {@const cardDisabled = (isServing && !hasPendingUpdate) || !hasVersion || !!store.busy || store.backendSwitching || !!busyCardId}
+        <article class="profile" class:active={p.meta.active} class:clickable={!cardDisabled}>
           <button
             type="button"
             class="card-hit"
             disabled={cardDisabled}
-            title={isServing ? (isProxyEngaged(store.status) ? '当前代理使用中' : '当前配置运行中（直连未开代理）') : p.meta.active ? '已选中，请点击电源键连接' : `点击切换到「${p.meta.name}」`}
-            aria-label={isServing ? `${p.meta.name} 当前使用中` : `启用订阅 ${p.meta.name}`}
-            onclick={() => activate(p.meta.id)}
+            title={hasPendingUpdate ? `点击应用待启用版本 ${link?.pending_version ?? ''}` : !hasVersion ? '无可用配置版本，请刷新订阅或同步本地文件' : isServing ? (isProxyEngaged(store.status) ? '当前代理使用中' : '当前配置运行中（直连未开代理）') : p.meta.active ? '已选中，请点击电源键连接' : `点击切换到「${p.meta.name}」`}
+            aria-label={hasPendingUpdate ? `应用更新 ${p.meta.name}` : isServing ? `${p.meta.name} 当前使用中` : `启用订阅 ${p.meta.name}`}
+            onclick={() => (isServing && hasPendingUpdate ? reapply(p.meta.id) : activate(p.meta.id))}
           ></button>
           <div class="p-head">
             <strong class="name" title={p.meta.name}>{p.meta.name}</strong>
@@ -685,17 +686,6 @@
                   <Icon name="refresh" size={13} class={busyCardId === p.meta.id ? 'spin' : ''} />
                 </button>
               {/if}
-              <button
-                type="button"
-                class="icon-act"
-                class:highlight={!!link?.pending_version}
-                title={!hasVersion ? '无可用配置版本' : link?.pending_version ? '应用待启用版本' : '应用此配置'}
-                aria-label={link?.pending_version ? `应用更新 ${p.meta.name}` : `重新应用 ${p.meta.name}`}
-                onclick={() => reapply(p.meta.id)}
-                disabled={!hasVersion || !!store.busy || store.backendSwitching}
-              >
-                <Icon name="play" size={12} />
-              </button>
               <button
                 type="button"
                 class="icon-act"
@@ -1347,16 +1337,6 @@
   .icon-act.on {
     background: var(--card-2);
     color: var(--text-strong);
-  }
-
-  .icon-act.highlight {
-    background: var(--primary-soft);
-    color: var(--primary);
-  }
-
-  .icon-act.highlight:hover:not(:disabled) {
-    background: var(--primary);
-    color: var(--on-primary);
   }
 
   .icon-act.del:hover:not(:disabled) {
