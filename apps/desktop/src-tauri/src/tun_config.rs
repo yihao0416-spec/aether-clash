@@ -71,18 +71,18 @@ pub fn prepare_tun_config_from_final(
     prepare_tun_config_from_final_with_mode(data_root, final_path, None)
 }
 
-/// Like [`prepare_tun_config_from_final`], also injecting the remembered
-/// outbound `mode` (`rule` | `global` | `direct`) and `profile.store-selected: true`.
-pub fn prepare_tun_config_from_final_with_mode(
+/// Build a TUN-enabled config document derived from `final_path`.
+fn build_tun_config_doc(
     data_root: &Path,
     final_path: &Path,
     rule_mode: Option<&str>,
-) -> Result<(PathBuf, u16, String), String> {
+) -> Result<Yaml, String> {
     let text = std::fs::read_to_string(final_path)
         .map_err(|e| format!("read {}: {e}", final_path.display()))?;
     let mut doc: Yaml =
         serde_yaml::from_str(&text).map_err(|e| format!("parse final.yaml: {e}"))?;
     crate::kernel::use_bundled_rules(&mut doc, data_root);
+    crate::kernel::set_default_geo_update_interval(&mut doc);
     let Yaml::Mapping(map) = &mut doc else {
         return Err("final.yaml is not a mapping".to_string());
     };
@@ -157,6 +157,21 @@ pub fn prepare_tun_config_from_final_with_mode(
         map.insert(Yaml::String("dns".into()), Yaml::Mapping(dns));
     }
 
+    Ok(doc)
+}
+
+/// Like [`prepare_tun_config_from_final`], also injecting the remembered
+/// outbound `mode` (`rule` | `global` | `direct`) and `profile.store-selected: true`.
+pub fn prepare_tun_config_from_final_with_mode(
+    data_root: &Path,
+    final_path: &Path,
+    rule_mode: Option<&str>,
+) -> Result<(PathBuf, u16, String), String> {
+    let mut doc = build_tun_config_doc(data_root, final_path, rule_mode)?;
+    let Yaml::Mapping(map) = &mut doc else {
+        return Err("final.yaml is not a mapping".to_string());
+    };
+
     // Heal any stale mixed-port that is now occupied or inside a Windows UDP
     // exclusion range (keeps existing free ports such as 7891 untouched).
     if let Some(p) = map
@@ -188,6 +203,34 @@ pub fn prepare_tun_config_from_final_with_mode(
     let yaml = serde_yaml::to_string(&doc).map_err(|e| format!("serialize tun config: {e}"))?;
     let out = write_unique_tun_config(data_root, &yaml)?;
     Ok((out, controller_port, secret))
+}
+
+/// Build a TUN config for hot-reloading the live helper-owned kernel via
+/// `PUT /configs?force=true`, preserving its live `mixed-port`,
+/// `external-controller` port, and `secret`.
+pub fn prepare_tun_reload_config(
+    data_root: &Path,
+    final_path: &Path,
+    rule_mode: Option<&str>,
+    mixed_port: u16,
+    controller_port: u16,
+    secret: &str,
+) -> Result<PathBuf, String> {
+    let mut doc = build_tun_config_doc(data_root, final_path, rule_mode)?;
+    let Yaml::Mapping(map) = &mut doc else {
+        return Err("final.yaml is not a mapping".to_string());
+    };
+    map.insert(
+        Yaml::String("mixed-port".into()),
+        Yaml::Number(u64::from(mixed_port).into()),
+    );
+    map.insert(
+        Yaml::String("external-controller".into()),
+        Yaml::String(format!("127.0.0.1:{controller_port}")),
+    );
+    map.insert(Yaml::String("secret".into()), Yaml::String(secret.to_string()));
+    let yaml = serde_yaml::to_string(&doc).map_err(|e| format!("serialize tun config: {e}"))?;
+    write_unique_tun_config(data_root, &yaml)
 }
 
 /// Write a TUN config to its own file under runtime/tun/ and clean up files
@@ -361,6 +404,46 @@ mod tests {
         let d2: Yaml = serde_yaml::from_str(&std::fs::read_to_string(&p2).unwrap()).unwrap();
         assert_eq!(d1["mode"].as_str(), Some("rule"));
         assert_eq!(d2["mode"].as_str(), Some("global"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_tun_reload_config_preserves_live_ports_secret_tun_and_mode() {
+        let root = temp_dir("reload-cfg");
+        let final_path = root.join("final.yaml");
+        std::fs::write(
+            &final_path,
+            "mixed-port: 7891\ngeo-update-interval: 0\nmode: rule\nproxies: []\n",
+        )
+        .unwrap();
+        // Hold the live mixed port open to prove reload never calls pick_mixed_port.
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let live_mixed = occupied.local_addr().unwrap().port();
+        let live_ctl = 19091u16;
+        let live_secret = "live-session-secret";
+
+        let path = prepare_tun_reload_config(
+            &root,
+            &final_path,
+            Some("global"),
+            live_mixed,
+            live_ctl,
+            live_secret,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let doc: Yaml = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(doc["mixed-port"].as_u64(), Some(u64::from(live_mixed)));
+        assert_eq!(doc["geo-update-interval"].as_u64(), Some(24));
+        assert_eq!(doc["tun"]["enable"], Yaml::Bool(true));
+        assert_eq!(doc["dns"]["enable"], Yaml::Bool(true));
+        assert_eq!(doc["mode"].as_str(), Some("global"));
+        assert_eq!(doc["profile"]["store-selected"], Yaml::Bool(true));
+        assert_eq!(
+            doc["external-controller"].as_str(),
+            Some(format!("127.0.0.1:{live_ctl}").as_str())
+        );
+        assert_eq!(doc["secret"].as_str(), Some(live_secret));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

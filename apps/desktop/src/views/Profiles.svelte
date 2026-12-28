@@ -318,6 +318,13 @@
             if (sync.error) {
               failCount += 1;
               activeErr = sync.error;
+            } else if (
+              !sync.changed &&
+              !sync.pending &&
+              isProfileServing(active, store.status) &&
+              !active.local_source?.pending_version
+            ) {
+              okCount += 1;
             } else {
               const r = await api.reapplyProfile(active.meta.id);
               store.lastReport = r;

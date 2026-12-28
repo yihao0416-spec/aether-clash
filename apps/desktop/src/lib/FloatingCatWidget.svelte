@@ -1,7 +1,7 @@
 <script lang="ts">
-  // Horizontal glowing glass cat-ear dual-speed floating monitor (174×94).
+  // Horizontal glowing glass cat-ear dual-speed floating monitor (146×80).
   //
-  // All neon rim layers live INSIDE the SVG viewBox with ≥ 4 px transparent
+  // All neon rim layers live INSIDE the SVG viewBox with ≥ 3.5 px transparent
   // padding around the silhouette (including halo stroke + hover scale), and
   // the host button carries zero CSS box-shadow / drop-shadow so nothing can
   // ever clip against the transparent window rectangle.
@@ -48,8 +48,13 @@
   const cheekGlintId = `${svgUid}-cheek`;
   const sheenId = `${svgUid}-sheen`;
   const causticId = `${svgUid}-caustic`;
+  const fadeLId = `${svgUid}-fade-l`;
+  const fadeRId = `${svgUid}-fade-r`;
+
   const bodyPath =
-    'M 52 22.5 C 71 19 103 19 122 22.5 C 129 14.5 137 7.5 143 8 C 149 8.5 151.5 18 153 30 C 163.5 36.5 167 47 167 57 C 167 73.5 153 84.8 126 86.2 C 102 87.2 72 87.2 48 86.2 C 21 84.8 7 73.5 7 57 C 7 47 10.5 36.5 21 30 C 22.5 18 25 8.5 31 8 C 37 7.5 45 14.5 52 22.5 Z';
+    'M 43 18.8 C 58 15.8 86 15.8 101 18.8 C 107 12 113.5 6.2 118.5 6.6 C 123.5 7 125.6 15 127 25 C 135.5 30.5 138 39 138 47.5 C 138 61.2 126.5 70.4 104 71.6 C 84 72.4 60 72.4 40 71.6 C 17.5 70.4 6 61.2 6 47.5 C 6 39 8.5 30.5 17 25 C 18.4 15 20.5 7 25.5 6.6 C 30.5 6.2 37 12 43 18.8 Z';
+  const waveLeft = 'M 1 6 H 9 L 12.5 8.8 L 16.5 1.8 L 20 10.2 L 23.5 4.8 L 26 6 H 32.5';
+  const waveRight = 'M 3.5 6 H 10 L 12.5 4.8 L 16 10.2 L 19.5 1.8 L 23.5 8.8 L 27 6 H 35';
 
   let upParts = $derived(splitCompactRate(upBytes));
   let downParts = $derived(splitCompactRate(downBytes));
@@ -73,9 +78,10 @@
 >
   <svg
     class="cat-svg"
-    viewBox="0 0 174 94"
-    width="174"
-    height="94"
+    viewBox="0 0 144 78"
+    width="146"
+    height="80"
+    preserveAspectRatio="xMidYMid meet"
     fill="none"
     aria-hidden="true"
   >
@@ -90,29 +96,29 @@
         <stop offset="100%" stop-color="var(--cat-glass-bot)" />
       </radialGradient>
 
-      <linearGradient id={earGradLId} x1="25" y1="12" x2="46" y2="29" gradientUnits="userSpaceOnUse">
+      <linearGradient id={earGradLId} x1="21" y1="10" x2="38" y2="24" gradientUnits="userSpaceOnUse">
         <stop offset="0%" stop-color="var(--cat-ear-hi)" />
         <stop offset="100%" stop-color="var(--cat-ear-lo)" />
       </linearGradient>
 
-      <linearGradient id={earGradRId} x1="149" y1="12" x2="128" y2="29" gradientUnits="userSpaceOnUse">
+      <linearGradient id={earGradRId} x1="123" y1="10" x2="106" y2="24" gradientUnits="userSpaceOnUse">
         <stop offset="0%" stop-color="var(--cat-ear-hi)" />
         <stop offset="100%" stop-color="var(--cat-ear-lo)" />
       </linearGradient>
 
-      <linearGradient id={rimGradId} x1="0" y1="8" x2="0" y2="87" gradientUnits="userSpaceOnUse">
+      <linearGradient id={rimGradId} x1="0" y1="6.6" x2="0" y2="72" gradientUnits="userSpaceOnUse">
         <stop offset="0%" stop-color="var(--cat-rim-core)" />
         <stop offset="48%" stop-color="var(--cat-rim)" />
         <stop offset="100%" stop-color="var(--cat-rim-core)" />
       </linearGradient>
 
-      <linearGradient id={topGlintId} x1="87" y1="19" x2="87" y2="39" gradientUnits="userSpaceOnUse">
+      <linearGradient id={topGlintId} x1="72" y1="16" x2="72" y2="33" gradientUnits="userSpaceOnUse">
         <stop offset="0%" stop-color="#ffffff" stop-opacity="0.46" />
         <stop offset="65%" stop-color="#cfefff" stop-opacity="0.08" />
         <stop offset="100%" stop-color="#ffffff" stop-opacity="0" />
       </linearGradient>
 
-      <linearGradient id={cheekGlintId} x1="0" y1="30" x2="0" y2="70" gradientUnits="userSpaceOnUse">
+      <linearGradient id={cheekGlintId} x1="0" y1="25" x2="0" y2="58" gradientUnits="userSpaceOnUse">
         <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28" />
         <stop offset="55%" stop-color="#a8e8ff" stop-opacity="0.06" />
         <stop offset="100%" stop-color="#ffffff" stop-opacity="0" />
@@ -138,45 +144,45 @@
       <!-- Glowing inner cat-ear pockets -->
       <path
         class="ear-glow"
-        d="M 25.5 28.5 C 27 19.5 29.5 13 33 13 C 36.5 13 42.5 18 47 23.5 C 39.5 24.8 32 26.5 25.5 28.5 Z"
+        d="M 21 23.8 C 22.3 16.2 24.4 10.8 27.3 10.8 C 30.2 10.8 35.1 15 39 19.6 C 32.7 20.6 26.5 22 21 23.8 Z"
         fill={`url(#${earGradLId})`}
       />
       <path
         class="ear-glow"
-        d="M 148.5 28.5 C 147 19.5 144.5 13 141 13 C 137.5 13 131.5 18 127 23.5 C 134.5 24.8 142 26.5 148.5 28.5 Z"
+        d="M 123 23.8 C 121.7 16.2 119.6 10.8 116.7 10.8 C 113.8 10.8 108.9 15 105 19.6 C 111.3 20.6 117.5 22 123 23.8 Z"
         fill={`url(#${earGradRId})`}
       />
 
       <!-- Subtle forehead glass bridge separating ears from the dome -->
       <path
-        d="M 21 30.5 C 46 21 128 21 153 30.5"
+        d="M 17 25.4 C 38 17.5 106 17.5 127 25.4"
         stroke="var(--cat-rim-core)"
         stroke-opacity="0.26"
-        stroke-width="1"
+        stroke-width="0.9"
         stroke-linecap="round"
       />
 
       <!-- Curved dome & cheek glass specular highlights -->
-      <ellipse cx="87" cy="27.5" rx="44" ry="9.5" fill={`url(#${topGlintId})`} />
+      <ellipse cx="72" cy="23" rx="36" ry="7.8" fill={`url(#${topGlintId})`} />
       <path
-        d="M 23 36 C 14.5 44 12.5 55 15.5 67 C 17 55 21 44 30 35 Z"
+        d="M 19 30 C 12 36.5 10.5 45.5 13 55.5 C 14.2 45.5 17.5 36.5 25 29 Z"
         fill={`url(#${cheekGlintId})`}
       />
       <path
-        d="M 151 36 C 159.5 44 161.5 55 158.5 67 C 157 55 153 44 144 35 Z"
+        d="M 125 30 C 132 36.5 133.5 45.5 131 55.5 C 129.8 45.5 126.5 36.5 119 29 Z"
         fill={`url(#${cheekGlintId})`}
       />
 
       <!-- Soft bottom caustic pool inside the glass rim -->
-      <ellipse cx="87" cy="84" rx="52" ry="6.5" fill={`url(#${causticId})`} />
+      <ellipse cx="72" cy="69.5" rx="43" ry="5.5" fill={`url(#${causticId})`} />
 
       <!-- Hover glass sheen sweep -->
       <rect
         class="cat-sheen"
-        x="-48"
-        y="-14"
-        width="36"
-        height="128"
+        x="-40"
+        y="-12"
+        width="30"
+        height="108"
         transform="rotate(-18 0 0)"
         fill={`url(#${sheenId})`}
       />
@@ -187,37 +193,37 @@
       class="rim-halo"
       d={bodyPath}
       stroke="var(--cat-rim)"
-      stroke-width="5.2"
+      stroke-width="4.2"
       stroke-linejoin="round"
     />
     <path
       class="rim-mid"
       d={bodyPath}
       stroke={`url(#${rimGradId})`}
-      stroke-width="2.6"
+      stroke-width="2.2"
       stroke-linejoin="round"
     />
     <path
       class="rim-core"
       d={bodyPath}
       stroke="var(--cat-rim-core)"
-      stroke-width="1.25"
+      stroke-width="1.1"
       stroke-linejoin="round"
     />
 
     <!-- Tiny crown & chin specular gleams echoing liquid glass -->
     <path
-      d="M 74 20.6 C 81 19.9 93 19.9 100 20.6"
+      d="M 61 17.2 C 67 16.6 77 16.6 83 17.2"
       stroke="#ffffff"
       stroke-opacity="0.78"
-      stroke-width="1.35"
+      stroke-width="1.2"
       stroke-linecap="round"
     />
     <path
-      d="M 68 86.4 C 79 86.9 95 86.9 106 86.4"
+      d="M 56 71.8 C 65 72.2 79 72.2 88 71.8"
       stroke="#ffffff"
       stroke-opacity="0.58"
-      stroke-width="1.15"
+      stroke-width="1.05"
       stroke-linecap="round"
     />
   </svg>
@@ -226,9 +232,9 @@
   <div class="cat-face" aria-hidden="true">
     <div class="cat-speeds">
       <div class="speed-col up" class:active={upActive}>
-        <svg class="dir-icon" viewBox="0 0 12 12" width="11" height="11" fill="none">
-          <path d="M6 1.6L9.2 5H7.2V8.2H4.8V5H2.8L6 1.6Z" fill="currentColor" />
-          <path d="M2.6 10.1H9.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+        <svg class="dir-icon" viewBox="0 0 12 12" fill="none">
+          <path d="M6 1.5L9.4 5.2H7.3V8.4H4.7V5.2H2.6L6 1.5Z" fill="currentColor" />
+          <path d="M2.5 10.3H9.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
         </svg>
         <div class="speed-readout num">
           <strong class="speed-num">{upParts.value}</strong>
@@ -239,9 +245,9 @@
       <span class="cat-divider" class:flowing={trafficActive}></span>
 
       <div class="speed-col down" class:active={downActive}>
-        <svg class="dir-icon" viewBox="0 0 12 12" width="11" height="11" fill="none">
-          <path d="M6 8.3L2.8 4.9H4.8V1.7H7.2V4.9H9.2L6 8.3Z" fill="currentColor" />
-          <path d="M2.6 10.1H9.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+        <svg class="dir-icon" viewBox="0 0 12 12" fill="none">
+          <path d="M6 8.5L2.6 4.8H4.7V1.6H7.3V4.8H9.4L6 8.5Z" fill="currentColor" />
+          <path d="M2.5 10.3H9.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
         </svg>
         <div class="speed-readout num">
           <strong class="speed-num">{downParts.value}</strong>
@@ -251,37 +257,45 @@
     </div>
 
     <div class="cat-bottom">
-      <div class="ecg-wrap">
-        <span class="ecg-hairline"></span>
-        <svg class="ecg-svg" viewBox="0 0 44 14" width="42" height="13" fill="none">
+      <div class="ecg-wing left">
+        <svg viewBox="0 0 36 12" preserveAspectRatio="xMaxYMid meet" fill="none">
+          <defs>
+            <linearGradient id={fadeLId} x1="0" y1="6" x2="36" y2="6" gradientUnits="userSpaceOnUse">
+              {#if kernelRunning}
+                <stop offset="0%" stop-color="var(--cat-ecg)" stop-opacity="0" />
+                <stop offset="32%" stop-color="var(--cat-ecg)" stop-opacity="0.32" />
+                <stop offset="100%" stop-color="var(--cat-ecg)" stop-opacity="0.95" />
+              {:else}
+                <stop offset="0%" stop-color="var(--cat-ecg)" stop-opacity="0" />
+                <stop offset="100%" stop-color="var(--cat-ecg)" stop-opacity="0.55" />
+              {/if}
+            </linearGradient>
+          </defs>
           {#if kernelRunning}
             <path
-              class="ecg-track"
-              d="M 2 7 H 13 L 16 9.5 L 20.5 2 L 24.5 12 L 28 6 L 31 7 H 39"
-              stroke="var(--cat-ecg)"
-              stroke-opacity="0.28"
-              stroke-width="1.3"
+              d={waveLeft}
+              stroke={`url(#${fadeLId})`}
+              stroke-width="1.25"
               stroke-linecap="round"
               stroke-linejoin="round"
             />
             <path
-              class="ecg-pulse"
-              d="M 2 7 H 13 L 16 9.5 L 20.5 2 L 24.5 12 L 28 6 L 31 7 H 39"
+              class="ecg-pulse-l"
+              d={waveLeft}
               stroke="var(--cat-ecg)"
-              stroke-width="1.5"
+              stroke-width="1.45"
               stroke-linecap="round"
               stroke-linejoin="round"
             />
-            <circle class="ecg-dot" cx="40.5" cy="7" r="1.5" fill="var(--cat-ecg)" />
+            <circle class="ecg-dot-l" cx="33.8" cy="6" r="1.35" fill="var(--cat-ecg)" />
           {:else}
             <path
-              d="M 3 7 H 38"
-              stroke="var(--cat-ecg)"
-              stroke-opacity="0.45"
-              stroke-width="1.2"
+              d="M 1 6 H 32.5"
+              stroke={`url(#${fadeLId})`}
+              stroke-width="1.15"
               stroke-linecap="round"
             />
-            <circle cx="40.5" cy="7" r="1.3" fill="var(--cat-ecg)" opacity="0.55" />
+            <circle cx="33.8" cy="6" r="1.15" fill="var(--cat-ecg)" opacity="0.6" />
           {/if}
         </svg>
       </div>
@@ -301,7 +315,49 @@
         {:else}
           <span class="lat-status idle">待机</span>
         {/if}
-        <span class="ecg-hairline right"></span>
+      </div>
+
+      <div class="ecg-wing right">
+        <svg viewBox="0 0 36 12" preserveAspectRatio="xMinYMid meet" fill="none">
+          <defs>
+            <linearGradient id={fadeRId} x1="0" y1="6" x2="36" y2="6" gradientUnits="userSpaceOnUse">
+              {#if kernelRunning}
+                <stop offset="0%" stop-color="var(--cat-ecg)" stop-opacity="0.95" />
+                <stop offset="68%" stop-color="var(--cat-ecg)" stop-opacity="0.32" />
+                <stop offset="100%" stop-color="var(--cat-ecg)" stop-opacity="0" />
+              {:else}
+                <stop offset="0%" stop-color="var(--cat-ecg)" stop-opacity="0.55" />
+                <stop offset="100%" stop-color="var(--cat-ecg)" stop-opacity="0" />
+              {/if}
+            </linearGradient>
+          </defs>
+          {#if kernelRunning}
+            <path
+              d={waveRight}
+              stroke={`url(#${fadeRId})`}
+              stroke-width="1.25"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+            <path
+              class="ecg-pulse-r"
+              d={waveRight}
+              stroke="var(--cat-ecg)"
+              stroke-width="1.45"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+            <circle class="ecg-dot-r" cx="2.2" cy="6" r="1.35" fill="var(--cat-ecg)" />
+          {:else}
+            <path
+              d="M 3.5 6 H 35"
+              stroke={`url(#${fadeRId})`}
+              stroke-width="1.15"
+              stroke-linecap="round"
+            />
+            <circle cx="2.2" cy="6" r="1.15" fill="var(--cat-ecg)" opacity="0.6" />
+          {/if}
+        </svg>
       </div>
     </div>
   </div>
@@ -322,8 +378,8 @@
     --cat-lat: #e0f7ff;
 
     position: relative;
-    width: 174px;
-    height: 94px;
+    width: 146px;
+    height: 80px;
     padding: 0;
     margin: 0;
     border: none;
@@ -408,8 +464,8 @@
 
   .cat-svg {
     display: block;
-    width: 174px;
-    height: 94px;
+    width: 146px;
+    height: 80px;
     overflow: visible;
     pointer-events: none;
   }
@@ -446,7 +502,7 @@
 
   .cat-widget:hover:not(:disabled):not(.dragging) .cat-sheen {
     opacity: 1;
-    transform: rotate(-18deg) translateX(250px);
+    transform: rotate(-18deg) translateX(215px);
   }
 
   @keyframes cat-halo-breathe {
@@ -462,13 +518,14 @@
   /* ---- Foreground telemetry overlay ------------------------------------ */
   .cat-face {
     position: absolute;
-    left: 16px;
-    right: 16px;
-    top: 24px;
-    bottom: 9px;
+    left: 12px;
+    right: 12px;
+    top: 21px;
+    bottom: 8px;
     display: flex;
     flex-direction: column;
-    justify-content: space-between;
+    justify-content: center;
+    gap: 5px;
     pointer-events: none;
   }
 
@@ -476,21 +533,32 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr) 1px minmax(0, 1fr);
     align-items: center;
-    gap: 6px;
-    padding-top: 3px;
+    gap: 5px;
   }
 
   .speed-col {
-    display: flex;
-    flex-direction: column;
+    display: inline-flex;
+    flex-direction: row;
     align-items: center;
     gap: 2px;
     min-width: 0;
+    width: 100%;
+  }
+
+  .speed-col.up {
+    justify-content: flex-end;
+  }
+
+  .speed-col.down {
+    justify-content: flex-start;
   }
 
   .dir-icon {
+    flex: none;
+    width: 7.5px;
+    height: 7.5px;
     color: var(--cat-icon);
-    opacity: 0.78;
+    opacity: 0.86;
     transition: transform 0.2s ease, opacity 0.2s ease;
   }
 
@@ -506,44 +574,43 @@
 
   @keyframes cat-nudge-up {
     0%, 100% { transform: translateY(0); }
-    50% { transform: translateY(-1.5px); }
+    50% { transform: translateY(-1.1px); }
   }
 
   @keyframes cat-nudge-down {
     0%, 100% { transform: translateY(0); }
-    50% { transform: translateY(1.5px); }
+    50% { transform: translateY(1.1px); }
   }
 
   .speed-readout {
     display: inline-flex;
     align-items: baseline;
     justify-content: center;
-    gap: 2px;
+    gap: 1.5px;
     min-width: 0;
-    max-width: 100%;
     white-space: nowrap;
     line-height: 1;
     text-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
   }
 
   .speed-num {
-    font-size: 16.5px;
+    font-size: 13.5px;
     font-weight: 750;
-    letter-spacing: -0.02em;
+    letter-spacing: -0.028em;
     color: var(--cat-ink);
   }
 
   .speed-unit {
-    font-size: 7.5px;
+    font-size: 7px;
     font-weight: 650;
     color: var(--cat-lat);
-    opacity: 0.8;
+    opacity: 0.82;
   }
 
   .cat-divider {
     position: relative;
     width: 1px;
-    height: 32px;
+    height: 18px;
     background: linear-gradient(
       180deg,
       transparent 0%,
@@ -557,8 +624,8 @@
     position: absolute;
     left: 50%;
     top: 50%;
-    width: 3px;
-    height: 8px;
+    width: 2.5px;
+    height: 6px;
     border-radius: 999px;
     background: var(--cat-rim-core);
     transform: translate(-50%, -50%);
@@ -580,75 +647,76 @@
     }
   }
 
-  /* ---- Bottom ECG & latency row ---------------------------------------- */
+  /* ---- Bottom centered latency flanked by symmetric zigzag pulse wings - */
   .cat-bottom {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
     align-items: center;
-    gap: 6px;
-    height: 17px;
-    padding: 0 3px 1px;
+    gap: 4px;
+    height: 13px;
+    padding: 0 8px;
   }
 
-  .ecg-wrap {
+  .ecg-wing {
     display: flex;
     align-items: center;
-    justify-content: center;
-    gap: 4px;
     min-width: 0;
+    width: 100%;
   }
 
-  .ecg-hairline {
-    flex: 1;
-    min-width: 6px;
-    height: 1px;
-    background: linear-gradient(
-      90deg,
-      transparent,
-      color-mix(in srgb, var(--cat-ecg) 58%, transparent)
-    );
-    opacity: 0.65;
+  .ecg-wing.left {
+    justify-content: flex-end;
   }
 
-  .ecg-hairline.right {
-    background: linear-gradient(
-      90deg,
-      color-mix(in srgb, var(--cat-ecg) 58%, transparent),
-      transparent
-    );
+  .ecg-wing.right {
+    justify-content: flex-start;
   }
 
-  .ecg-svg {
-    flex: none;
+  .ecg-wing svg {
     display: block;
+    width: 100%;
+    max-width: 29px;
+    height: 10px;
     overflow: visible;
   }
 
-  .ecg-pulse {
-    stroke-dasharray: 22 42;
-    stroke-dashoffset: 64;
-    animation: cat-ecg-flow 2.2s linear infinite;
+  .ecg-pulse-l {
+    stroke-dasharray: 16 44;
+    stroke-dashoffset: 60;
+    animation: cat-ecg-sweep 2.4s linear infinite;
   }
 
-  .ecg-dot {
-    animation: cat-dot-blink 2.2s ease-in-out infinite;
+  .ecg-pulse-r {
+    stroke-dasharray: 16 44;
+    stroke-dashoffset: 60;
+    animation: cat-ecg-sweep 2.4s linear infinite;
+    animation-delay: 0.72s;
   }
 
-  @keyframes cat-ecg-flow {
-    from { stroke-dashoffset: 64; }
+  .ecg-dot-l {
+    animation: cat-dot-blink 2.4s ease-in-out infinite;
+  }
+
+  .ecg-dot-r {
+    animation: cat-dot-blink 2.4s ease-in-out infinite;
+    animation-delay: 0.72s;
+  }
+
+  @keyframes cat-ecg-sweep {
+    from { stroke-dashoffset: 60; }
     to { stroke-dashoffset: 0; }
   }
 
   @keyframes cat-dot-blink {
-    0%, 100% { opacity: 0.45; }
-    55% { opacity: 1; }
+    0%, 100% { opacity: 0.42; }
+    50% { opacity: 1; }
   }
 
   .cat-latency {
-    display: flex;
+    display: inline-flex;
     align-items: baseline;
     justify-content: center;
-    gap: 2px;
+    gap: 1.5px;
     min-width: 0;
     line-height: 1;
     white-space: nowrap;
@@ -656,25 +724,23 @@
   }
 
   .lat-val {
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 700;
     color: var(--cat-ink);
   }
 
   .lat-unit {
-    font-size: 8.5px;
+    font-size: 7.5px;
     font-weight: 600;
     color: var(--cat-lat);
-    opacity: 0.8;
-    margin-right: 4px;
+    opacity: 0.82;
   }
 
   .lat-status {
-    font-size: 9.5px;
+    font-size: 9px;
     font-weight: 650;
     color: var(--cat-lat);
     opacity: 0.88;
-    margin-right: 4px;
   }
 
   .lat-status.bad {
@@ -683,7 +749,7 @@
 
   .lat-status.idle {
     color: #cbd5e1;
-    opacity: 0.72;
+    opacity: 0.78;
   }
 
   /* Pause continuous animations while dragging so movement stays silky */
@@ -691,8 +757,10 @@
   .cat-widget.dragging .ear-glow,
   .cat-widget.dragging .speed-col.active .dir-icon,
   .cat-widget.dragging .cat-divider.flowing::after,
-  .cat-widget.dragging .ecg-pulse,
-  .cat-widget.dragging .ecg-dot {
+  .cat-widget.dragging .ecg-pulse-l,
+  .cat-widget.dragging .ecg-pulse-r,
+  .cat-widget.dragging .ecg-dot-l,
+  .cat-widget.dragging .ecg-dot-r {
     animation-play-state: paused;
   }
 
@@ -707,12 +775,15 @@
   :global(html[data-motion='reduced']) .ear-glow,
   :global(html[data-motion='reduced']) .speed-col.active .dir-icon,
   :global(html[data-motion='reduced']) .cat-divider.flowing::after,
-  :global(html[data-motion='reduced']) .ecg-pulse,
-  :global(html[data-motion='reduced']) .ecg-dot {
+  :global(html[data-motion='reduced']) .ecg-pulse-l,
+  :global(html[data-motion='reduced']) .ecg-pulse-r,
+  :global(html[data-motion='reduced']) .ecg-dot-l,
+  :global(html[data-motion='reduced']) .ecg-dot-r {
     animation: none;
   }
 
-  :global(html[data-motion='reduced']) .ecg-pulse {
+  :global(html[data-motion='reduced']) .ecg-pulse-l,
+  :global(html[data-motion='reduced']) .ecg-pulse-r {
     stroke-dasharray: none;
     stroke-dashoffset: 0;
   }

@@ -39,7 +39,7 @@ impl Default for CloseAction {
 pub enum FloatingStyle {
     /// Default circular translucent liquid crystal sphere (76×76).
     Orb,
-    /// Horizontal glowing cat-ear dual-speed monitor capsule (174×94).
+    /// Horizontal glowing cat-ear dual-speed monitor capsule (146×80).
     Cat,
 }
 

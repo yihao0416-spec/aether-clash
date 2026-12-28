@@ -57,8 +57,8 @@ const FLOATING_WINDOW_LABEL: &str = "floating";
 
 /// Logical size of the collapsed circular liquid crystal orb (76×76).
 const FLOATING_COLLAPSED_ORB: (f64, f64) = (76.0, 76.0);
-/// Logical size of the collapsed glowing cat-ear capsule (174×94).
-const FLOATING_COLLAPSED_CAT: (f64, f64) = (174.0, 94.0);
+/// Logical size of the collapsed glowing cat-ear capsule (146×80).
+const FLOATING_COLLAPSED_CAT: (f64, f64) = (146.0, 80.0);
 
 fn floating_collapsed_size(style: prefs::FloatingStyle) -> (f64, f64) {
     match style {
@@ -2358,7 +2358,7 @@ mod floating_size_tests {
     #[test]
     fn floating_collapsed_size_matches_styles() {
         assert_eq!(floating_collapsed_size(prefs::FloatingStyle::Orb), (76.0, 76.0));
-        assert_eq!(floating_collapsed_size(prefs::FloatingStyle::Cat), (174.0, 94.0));
+        assert_eq!(floating_collapsed_size(prefs::FloatingStyle::Cat), (146.0, 80.0));
     }
 }
 

@@ -862,11 +862,14 @@
                           stroke-width="0.9"
                           stroke-linejoin="round"
                         />
-                        <line x1="44" y1="18" x2="44" y2="33" stroke="#7ce8ff" stroke-opacity="0.7" stroke-width="0.9" />
-                        <rect x="20" y="23" width="16" height="3.2" rx="1.6" fill="#f8fbff" fill-opacity="0.92" />
-                        <rect x="52" y="23" width="16" height="3.2" rx="1.6" fill="#f8fbff" fill-opacity="0.92" />
-                        <path d="M 19 36 H 25 L 27 37.5 L 29.5 33 L 31.8 39 L 33.8 35.5 L 35.5 36 H 39" stroke="#3be8ff" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
-                        <rect x="54" y="34.5" width="12" height="2.6" rx="1.3" fill="#e0f7ff" fill-opacity="0.85" />
+                        <line x1="44" y1="20" x2="44" y2="30" stroke="#7ce8ff" stroke-opacity="0.7" stroke-width="0.9" />
+                        <path d="M 19.5 23 L 21.5 25.5 H 17.5 Z" fill="#38e0ff" />
+                        <rect x="23.5" y="23.6" width="15" height="3" rx="1.5" fill="#f8fbff" fill-opacity="0.92" />
+                        <path d="M 51 27 L 53 24.5 H 49 Z" fill="#38e0ff" />
+                        <rect x="55" y="23.6" width="15" height="3" rx="1.5" fill="#f8fbff" fill-opacity="0.92" />
+                        <path d="M 18 35 H 23 L 25 36.6 L 27.2 32.8 L 29.2 37.6 L 31 34.4 L 32.5 35 H 35.5" stroke="#3be8ff" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" />
+                        <rect x="38.5" y="33.7" width="11" height="2.6" rx="1.3" fill="#e0f7ff" fill-opacity="0.88" />
+                        <path d="M 52.5 35 H 55.5 L 57 34.4 L 58.8 37.6 L 60.8 32.8 L 63 36.6 L 65 35 H 70" stroke="#3be8ff" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" />
                       </svg>
                     {/if}
                   </span>

@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aether-clash-desktop"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "aether-core",
  "aether-sys",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "aether-core"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "base64 0.21.7",
  "serde",
@@ -36,11 +36,11 @@ dependencies = [
 
 [[package]]
 name = "aether-service"
-version = "0.1.10"
+version = "0.1.11"
 
 [[package]]
 name = "aether-sys"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "aether-core",
  "serde",

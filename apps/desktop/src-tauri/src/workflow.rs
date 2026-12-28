@@ -1011,12 +1011,13 @@ impl Workflow {
             }
         }
 
-        // Fast path: the running sidecar already serves this exact settled
-        // `last_good` and this is a non-forced same-content re-apply (e.g.
-        // background subscription refresh while already running). Never taken
-        // for switch-back from another profile, stopped kernel, TUN, or forced
-        // restart.
+        // Fast path: the running kernel (Sidecar or live TUN) already serves
+        // this exact settled `last_good` and this is a non-forced same-content
+        // re-apply (e.g. background/manual subscription refresh while already
+        // running). Never taken for switch-back from another profile, stopped
+        // kernel, unresponsive TUN controller, or forced restart.
         if let Some((last_good, rendered)) = &reused {
+            let active = self.kernel.active_kernel();
             let (running_profile, running_version) = self.kernel.running_target();
             if same_content_skip(
                 force_restart,
@@ -1024,8 +1025,9 @@ impl Workflow {
                 *last_good,
                 running_profile.as_deref(),
                 running_version,
-                self.kernel.active_kernel(),
-            ) {
+                active,
+            ) && (active != crate::kernel::ActiveKernel::Tun || self.kernel.probe_controller())
+            {
                 if let Err(e) =
                     self.reconcile_active_after_apply(profile_id, previous_active.as_deref(), true)
                 {
@@ -1152,6 +1154,7 @@ impl Workflow {
             &rendered.final_yaml,
             &local_files,
             staging_ports,
+            !force_restart,
         );
         let ok = outcome.ok;
         let mut error = if ok {
@@ -1714,8 +1717,11 @@ fn ensure_written_version_matches(expected: VersionId, written: VersionId) -> Re
 ///   the old process running);
 /// * the running sidecar serves this profile at that exact `last_good` version.
 ///
+/// * the running kernel (Sidecar or helper-owned TUN) serves this profile
+///   at that exact `last_good` version.
 /// Content equality (both normalised `source.yaml` and `final.yaml` rendered
 /// for `last_good`) is verified by the caller *before* calling this helper.
+/// Callers also probe the TUN controller before taking the skip path.
 fn same_content_skip(
     force_restart: bool,
     profile_id: &str,
@@ -1729,7 +1735,10 @@ fn same_content_skip(
     }
     running_profile == Some(profile_id)
         && running_version == Some(last_good)
-        && active == crate::kernel::ActiveKernel::Sidecar
+        && matches!(
+            active,
+            crate::kernel::ActiveKernel::Sidecar | crate::kernel::ActiveKernel::Tun
+        )
 }
 
 /// Shared handle type used by the Tauri app state.
@@ -2103,14 +2112,17 @@ mod tests {
     #[test]
     fn identical_content_skips_the_restart_only_when_not_forced() {
         let v = VersionId::new(3);
-        // Baseline: same profile + same version + running sidecar.
+        // Baseline: same profile + same version + running sidecar or TUN.
         assert!(same_content_skip(false, "p1", v, Some("p1"), Some(v), ActiveKernel::Sidecar));
+        assert!(same_content_skip(false, "p1", v, Some("p1"), Some(v), ActiveKernel::Tun));
         // A forced restart (kernel binary update) must never short-circuit.
         assert!(!same_content_skip(true, "p1", v, Some("p1"), Some(v), ActiveKernel::Sidecar));
-        // A different profile / version / kernel kind is never skipped either.
+        assert!(!same_content_skip(true, "p1", v, Some("p1"), Some(v), ActiveKernel::Tun));
+        // A different profile / version / stopped kernel is never skipped either.
         assert!(!same_content_skip(false, "p1", v, Some("p2"), Some(v), ActiveKernel::Sidecar));
         assert!(!same_content_skip(false, "p1", v, Some("p1"), Some(VersionId::new(2)), ActiveKernel::Sidecar));
-        assert!(!same_content_skip(false, "p1", v, Some("p1"), Some(v), ActiveKernel::Tun));
+        assert!(!same_content_skip(false, "p1", v, Some("p2"), Some(v), ActiveKernel::Tun));
+        assert!(!same_content_skip(false, "p1", v, Some("p1"), Some(VersionId::new(2)), ActiveKernel::Tun));
         assert!(!same_content_skip(false, "p1", v, None, None, ActiveKernel::None));
     }
 
@@ -2310,6 +2322,300 @@ mod tests {
         assert_eq!(wf.store_for("p1").list_versions().unwrap(), vec![VersionId(1)]);
 
         wf.kernel.stop_active();
+    }
+
+    struct MockControllerServer {
+        port: u16,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockControllerServer {
+        fn start<F>(handler: F) -> Self
+        where
+            F: Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
+        {
+            use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                            let mut buf = [0u8; 4096];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                continue;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+                            let method = parts.next().unwrap_or("");
+                            let path = parts.next().unwrap_or("");
+                            let (status, body) = handler(method, path);
+                            let reason = match status {
+                                200 => "OK",
+                                204 => "No Content",
+                                500 => "Internal Server Error",
+                                _ => "ERR",
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn shutdown(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    impl Drop for MockControllerServer {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+
+    #[test]
+    fn tun_same_content_skip_requires_live_controller_and_updates_metadata() {
+        let (_tmp, wf) = local_workflow("tun-same-content-skip");
+        let mut meta = url_meta("sub", "Sub");
+        meta.updated_at = 1;
+        wf.profiles.upsert(meta).unwrap();
+        wf.profiles.set_active("sub").unwrap();
+
+        let body = clash_with_node("n1");
+        let mixed = wf.kernel.mixed_port();
+        let store = wf.store_for("sub");
+        let v1 = store.next_version_id().unwrap();
+        let runtime = RuntimeSettings {
+            mixed_port: mixed,
+            controller_port: 0,
+            secret: String::new(),
+            mode: "rule".to_string(),
+            log_level: "warning".to_string(),
+            tun_enable: false,
+        };
+        let rendered = render(&RenderInput {
+            profile_id: "sub",
+            version_dir: &v1.dir_name(),
+            source: body.as_bytes(),
+            override_yaml: None,
+            runtime: &runtime,
+        })
+        .unwrap();
+        let (written, _) = store
+            .write_new_version(&[
+                ("source.yaml", rendered.source_yaml.as_slice()),
+                ("final.yaml", rendered.final_yaml.as_slice()),
+            ])
+            .unwrap();
+        store
+            .commit_state(&aether_core::profile::store::StatePointer::new(written, written, 0))
+            .unwrap();
+
+        let mut server = MockControllerServer::start(|method, path| match (method, path) {
+            ("GET", "/version") => (200, r#"{"version":"v1.19.35"}"#.to_string()),
+            _ => (404, "{}".to_string()),
+        });
+        let start_calls = Arc::new(AtomicU32::new(0));
+        let stop_calls = Arc::new(AtomicU32::new(0));
+        let sc = Arc::clone(&start_calls);
+        let stc = Arc::clone(&stop_calls);
+        wf.kernel.set_tun_hooks(crate::kernel::TunHooks {
+            start: Arc::new(move |_| {
+                sc.fetch_add(1, Ordering::SeqCst);
+                Err("mock tun start should not be called".to_string())
+            }),
+            stop: Arc::new(move || {
+                stc.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        });
+        wf.kernel.set_external_controller(server.port, "secret".to_string());
+        wf.kernel.mark_external_running(Some("sub"), Some(written));
+
+        let g = StaticGetter {
+            body: body.clone().into_bytes(),
+            userinfo: Some("upload=11; download=22; total=100; expire=1900000000"),
+        };
+        let r1 = wf.refresh_profile("sub", &g, None);
+        assert!(r1.outcome.ok, "live TUN same-content refresh must succeed: {:?}", r1.error);
+        assert!(r1.outcome.gates.is_empty(), "live TUN same-content must skip restart");
+        assert_eq!(start_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
+        let after = wf.profiles.get("sub").unwrap().unwrap();
+        assert!(after.updated_at > 1);
+        let ui = after.userinfo.expect("userinfo must be refreshed on skip");
+        assert_eq!(ui.upload, Some(11));
+        assert_eq!(ui.download, Some(22));
+        assert_eq!(ui.total, Some(100));
+
+        // Kill the mock TUN controller: same-content skip must NOT fire when unresponsive.
+        server.shutdown();
+        let r2 = wf.refresh_profile("sub", &g, None);
+        assert!(
+            !r2.outcome.gates.is_empty() || !r2.outcome.ok,
+            "unresponsive TUN controller must not short-circuit as skipped"
+        );
+    }
+
+    #[test]
+    fn refresh_with_changed_content_hot_reloads_without_restarting_kernel_and_forced_restarts() {
+        let Some((_tmp, wf)) = real_workflow("hot-reload-sidecar") else {
+            eprintln!("skipping: mihomo.exe not found");
+            return;
+        };
+        wf.profiles.upsert(url_meta("sub", "Sub")).unwrap();
+        let g1 = StaticGetter { body: clash_with_node("n1").into_bytes(), userinfo: None };
+        let g2 = StaticGetter { body: clash_with_node("n2").into_bytes(), userinfo: None };
+
+        let r1 = wf.refresh_profile("sub", &g1, None);
+        assert!(r1.outcome.ok, "{:?}", r1.error);
+        let pid1 = wf.kernel.sidecar_runtime().expect("sidecar running").0;
+        let ctl1 = wf.kernel.controller_info().expect("controller info");
+
+        let r2 = wf.refresh_profile("sub", &g2, None);
+        assert!(r2.outcome.ok, "hot-reload failed: {:?}", r2.error);
+        assert_eq!(r2.version.as_deref(), Some("v0002"));
+        assert_g1_to_g5_ran(&r2.outcome);
+        let g2_gate = r2.outcome.gates.iter().find(|g| g.gate == "G2").unwrap();
+        assert!(
+            g2_gate.detail.contains("hot-reloaded"),
+            "expected hot-reload G2 detail, got: {}",
+            g2_gate.detail
+        );
+        assert_eq!(wf.kernel.sidecar_runtime().expect("still running").0, pid1);
+        assert_eq!(wf.kernel.controller_info(), Some(ctl1));
+        let proxies = wf.kernel.list_proxies().expect("list proxies");
+        assert!(proxies.contains_key("n2"), "new node n2 should be loaded after hot-reload");
+        assert!(!proxies.contains_key("n1"), "old node n1 should be replaced after hot-reload");
+
+        // Forced restart (e.g. kernel binary swap) must still spawn a new process.
+        let r3 = wf.reapply_override_forced("sub");
+        assert!(r3.outcome.ok, "forced restart failed: {:?}", r3.error);
+        assert_g1_to_g5_ran(&r3.outcome);
+        let pid3 = wf.kernel.sidecar_runtime().expect("sidecar running after forced").0;
+        assert_ne!(pid3, pid1, "forced restart must replace the process");
+
+        wf.kernel.stop_active();
+    }
+
+    #[test]
+    fn hot_reload_failure_falls_back_to_full_restart() {
+        let Some((_tmp, wf)) = real_workflow("hot-reload-tun-fallback") else {
+            eprintln!("skipping: mihomo.exe not found");
+            return;
+        };
+        wf.profiles.upsert(url_meta("sub", "Sub")).unwrap();
+        wf.profiles.set_active("sub").unwrap();
+
+        let body1 = clash_with_node("n1");
+        let mixed = wf.kernel.mixed_port();
+        let store = wf.store_for("sub");
+        let v1 = store.next_version_id().unwrap();
+        let runtime = RuntimeSettings {
+            mixed_port: mixed,
+            controller_port: 0,
+            secret: String::new(),
+            mode: "rule".to_string(),
+            log_level: "warning".to_string(),
+            tun_enable: false,
+        };
+        let rendered = render(&RenderInput {
+            profile_id: "sub",
+            version_dir: &v1.dir_name(),
+            source: body1.as_bytes(),
+            override_yaml: None,
+            runtime: &runtime,
+        })
+        .unwrap();
+        let (written, _) = store
+            .write_new_version(&[
+                ("source.yaml", rendered.source_yaml.as_slice()),
+                ("final.yaml", rendered.final_yaml.as_slice()),
+            ])
+            .unwrap();
+        store
+            .commit_state(&aether_core::profile::store::StatePointer::new(written, written, 0))
+            .unwrap();
+
+        let server1 = MockControllerServer::start(move |method, path| match (method, path) {
+            ("GET", "/version") => (200, r#"{"version":"v1.19.35"}"#.to_string()),
+            ("GET", "/configs") => (
+                200,
+                format!(r#"{{"mixed-port":{mixed},"geo-update-interval":24}}"#),
+            ),
+            ("GET", "/proxies") => (
+                200,
+                r#"{"proxies":{"n1":{"name":"n1","type":"Shadowsocks"}}}"#.to_string(),
+            ),
+            ("PUT", p) if p.starts_with("/configs") => (500, r#"{"message":"reload boom"}"#.to_string()),
+            _ => (404, "{}".to_string()),
+        });
+        let server2 = Arc::new(MockControllerServer::start(move |method, path| match (method, path) {
+            ("GET", "/version") => (200, r#"{"version":"v1.19.35"}"#.to_string()),
+            ("GET", "/configs") => (
+                200,
+                format!(r#"{{"mixed-port":{mixed},"geo-update-interval":24}}"#),
+            ),
+            ("GET", "/proxies") => (
+                200,
+                r#"{"proxies":{"n2":{"name":"n2","type":"Shadowsocks"}}}"#.to_string(),
+            ),
+            _ => (404, "{}".to_string()),
+        }));
+        let s2_port = server2.port;
+        let stop_calls = Arc::new(AtomicU32::new(0));
+        let start_calls = Arc::new(AtomicU32::new(0));
+        let stc = Arc::clone(&stop_calls);
+        let sc = Arc::clone(&start_calls);
+        wf.kernel.set_tun_hooks(crate::kernel::TunHooks {
+            start: Arc::new(move |_| {
+                sc.fetch_add(1, Ordering::SeqCst);
+                Ok((s2_port, "secret2".to_string(), None))
+            }),
+            stop: Arc::new(move || {
+                stc.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        });
+        wf.kernel.set_external_controller(server1.port, "secret1".to_string());
+        wf.kernel.mark_external_running(Some("sub"), Some(written));
+
+        let g2 = StaticGetter { body: clash_with_node("n2").into_bytes(), userinfo: None };
+        let r = wf.refresh_profile("sub", &g2, None);
+        assert!(r.outcome.ok, "fallback restart should succeed: {:?}", r.error);
+        assert!(stop_calls.load(Ordering::SeqCst) >= 1, "expected tun_stop on fallback");
+        assert_eq!(start_calls.load(Ordering::SeqCst), 1, "expected single tun_start on fallback");
+        let g2_gate = r.outcome.gates.iter().find(|g| g.gate == "G2").unwrap();
+        assert!(
+            g2_gate.detail.contains("restart fallback"),
+            "expected restart fallback G2 detail, got: {}",
+            g2_gate.detail
+        );
+        let _keep = (server1, server2);
     }
 
     #[test]

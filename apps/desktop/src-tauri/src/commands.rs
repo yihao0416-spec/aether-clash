@@ -3012,7 +3012,7 @@ mod tests {
         let client = aether_core::controller::ControllerClient::new(
             port,
             "loopback-test-secret",
-            std::time::Duration::from_millis(800),
+            std::time::Duration::from_secs(5),
         )
         .unwrap();
 

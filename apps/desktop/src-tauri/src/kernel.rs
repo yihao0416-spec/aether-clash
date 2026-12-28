@@ -548,7 +548,7 @@ fn is_zero_geo_update_interval(doc: &Yaml) -> bool {
         == Some(0)
 }
 
-fn set_default_geo_update_interval(doc: &mut Yaml) {
+pub(crate) fn set_default_geo_update_interval(doc: &mut Yaml) {
     if is_zero_geo_update_interval(doc) {
         if let Yaml::Mapping(map) = doc {
             map.insert(
@@ -1297,6 +1297,7 @@ impl KernelManager {
         final_yaml: &[u8],
         local_files: &[String],
         staging_ports: Option<StagingPorts>,
+        allow_hot_reload: bool,
     ) -> ApplyOutcome {
         let mut gates = Vec::new();
         let store = self.store_for(profile_id);
@@ -1358,6 +1359,20 @@ impl KernelManager {
         let prev_seq = previous.as_ref().map(|p| p.seq).unwrap_or(0);
         let prev_last_good = previous.as_ref().map(|p| p.last_good);
 
+        // ---- remember what was running before touching state machine ----
+        // `previous_running` is `Some((profile, version))` when a kernel was
+        // serving traffic before this apply (possibly a *different* profile).
+        let active_before = self.active_kernel();
+        let via_tun = active_before == ActiveKernel::Tun;
+        let can_hot_reload = allow_hot_reload && active_before != ActiveKernel::None;
+        let previous_running: Option<(String, Option<VersionId>)> = {
+            let (p, v) = self.running_target();
+            match p {
+                Some(p) if active_before != ActiveKernel::None => Some((p, v)),
+                _ => None,
+            }
+        };
+
         // With an existing history, persist the pending pointer BEFORE applying
         // (a kill during verification then falls back to last_good at startup).
         // Without history (first import) nothing is written until G5 passes.
@@ -1372,100 +1387,132 @@ impl KernelManager {
                     rollback_failed: false,
                 };
             }
-            // A pending switch means the kernel is not yet confirmed: put the
-            // machine into Stopped so `start_or_reload_main` walks
-            // Stopped → Starting → Verifying cleanly (any state may stop).
-            {
-                let mut m = self.machine();
-                if m.state() != KernelState::Stopped {
-                    let _ = m.transition(KernelState::Stopped);
-                }
+            // A pending switch means the kernel is not yet confirmed: enter
+            // `Reloading` when hot-reloading a live kernel, or `Stopped` so
+            // `start_or_reload_main` walks Stopped → Starting → Verifying.
+            let mut m = self.machine();
+            if can_hot_reload && m.state() == KernelState::Running {
+                let _ = m.transition(KernelState::Reloading);
+            } else if m.state() != KernelState::Stopped {
+                let _ = m.transition(KernelState::Stopped);
+            }
+        } else if can_hot_reload {
+            let mut m = self.machine();
+            if m.state() == KernelState::Running {
+                let _ = m.transition(KernelState::Reloading);
             }
         }
 
-        // ---- remember what was running, for cross-profile rollback ----
-        // `previous_running` is `Some((profile, version))` when a kernel was
-        // serving traffic before this apply (possibly a *different* profile).
-        let previous_running: Option<(String, Option<VersionId>)> = {
-            let (p, v) = self.running_target();
-            match p {
-                Some(p) if self.active_kernel() != ActiveKernel::None => Some((p, v)),
-                _ => None,
-            }
-        };
-        let via_tun = self.active_kernel() == ActiveKernel::Tun;
-
-        // ---- apply to the active kernel (sidecar or helper-owned TUN) ----
-        if let Err(e) = self.start_main(&final_path, profile_id, via_tun) {
-            gates.push(GateReport {
-                gate: "G2",
-                ok: false,
-                detail: e.clone(),
-            });
-            let rb = self.rollback_after_failure(
-                profile_id,
-                prev_last_good,
-                prev_seq,
-                previous_running.as_ref(),
-                via_tun,
-                &mut gates,
-            );
-            return ApplyOutcome {
-                ok: false,
-                version: None,
-                gates,
-                error: Some(format!("{e}; {}", rb.note)),
-                rollback_failed: rb.failed,
-            };
-        }
-        gates.push(GateReport {
-            gate: "G2",
-            ok: true,
-            detail: "main kernel /version ok".into(),
-        });
-
-        // ---- main G3 + G4 ----
-        let main_check = (|| -> Result<(), String> {
+        let verify_main = |via_tun: bool, target_gates: &mut Vec<GateReport>| -> Result<(), String> {
             let (cport, secret) = self
                 .controller_info()
                 .ok_or_else(|| "main kernel is not running".to_string())?;
             let n = Self::nodes_loaded(cport, &secret)?;
-            gates.push(GateReport {
+            target_gates.push(GateReport {
                 gate: "G3",
                 ok: true,
                 detail: format!("{n} proxies loaded"),
             });
             if !via_tun {
                 Self::tcp_probe(self.mixed_port())?;
-                gates.push(GateReport {
+                target_gates.push(GateReport {
                     gate: "G4",
                     ok: true,
                     detail: format!("mixed port {} reachable", self.mixed_port()),
                 });
             }
             Ok(())
-        })();
-        if let Err(e) = main_check {
+        };
+
+        // ---- apply to the active kernel (hot-reload first, restart fallback) ----
+        let mut fallback_reason: Option<String> = None;
+        let mut hot_reloaded = false;
+        if can_hot_reload {
+            let mut hr_gates = Vec::new();
+            match self
+                .try_hot_reload_main(&final_path, via_tun)
+                .and_then(|()| verify_main(via_tun, &mut hr_gates))
+            {
+                Ok(()) => {
+                    gates.push(GateReport {
+                        gate: "G2",
+                        ok: true,
+                        detail: "main kernel hot-reloaded (/configs)".into(),
+                    });
+                    gates.extend(hr_gates);
+                    hot_reloaded = true;
+                }
+                Err(err) => {
+                    fallback_reason = Some(err);
+                    let mut m = self.machine();
+                    if m.state() != KernelState::Stopped {
+                        let _ = m.transition(KernelState::Stopped);
+                    }
+                }
+            }
+        }
+
+        if !hot_reloaded {
+            if let Err(e) = self.start_main(&final_path, profile_id, via_tun) {
+                let detail = match &fallback_reason {
+                    Some(hr) => format!("{e} (after hot-reload error: {hr})"),
+                    None => e.clone(),
+                };
+                gates.push(GateReport {
+                    gate: "G2",
+                    ok: false,
+                    detail: detail.clone(),
+                });
+                let rb = self.rollback_after_failure(
+                    profile_id,
+                    prev_last_good,
+                    prev_seq,
+                    previous_running.as_ref(),
+                    via_tun,
+                    &mut gates,
+                );
+                return ApplyOutcome {
+                    ok: false,
+                    version: None,
+                    gates,
+                    error: Some(format!("{detail}; {}", rb.note)),
+                    rollback_failed: rb.failed,
+                };
+            }
             gates.push(GateReport {
-                gate: "G3/G4",
-                ok: false,
-                detail: e.clone(),
+                gate: "G2",
+                ok: true,
+                detail: match &fallback_reason {
+                    Some(hr) => {
+                        format!("main kernel /version ok (restart fallback after hot-reload error: {hr})")
+                    }
+                    None => "main kernel /version ok".into(),
+                },
             });
-            let rb = self.rollback_after_failure(
-                profile_id,
-                prev_last_good,
-                prev_seq,
-                previous_running.as_ref(),
-                via_tun,
-                &mut gates,
-            );
-            return ApplyOutcome {
-                ok: false,
-                version: None,
-                gates,
-                error: Some(format!("main kernel re-verify failed: {e}; {}", rb.note)),
-                rollback_failed: rb.failed,
-            };
+
+            // ---- main G3 + G4 ----
+            if let Err(e) = verify_main(via_tun, &mut gates) {
+                gates.push(GateReport {
+                    gate: "G3/G4",
+                    ok: false,
+                    detail: e.clone(),
+                });
+                let rb = self.rollback_after_failure(
+                    profile_id,
+                    prev_last_good,
+                    prev_seq,
+                    previous_running.as_ref(),
+                    via_tun,
+                    &mut gates,
+                );
+                return ApplyOutcome {
+                    ok: false,
+                    version: None,
+                    gates,
+                    error: Some(format!("main kernel re-verify failed: {e}; {}", rb.note)),
+                    rollback_failed: rb.failed,
+                };
+            }
         }
 
         // ---- G5: confirm ----
@@ -1512,6 +1559,90 @@ impl KernelManager {
 
     /// Start the candidate on whichever kernel is active.
     ///
+    /// Try hot-reloading the live kernel (Sidecar or helper-owned TUN) via
+    /// `PUT /configs?force=true` while preserving its PID, uptime, mixed-port,
+    /// controller endpoint, and secret. Never kills or stops the running kernel;
+    /// callers fall back to a full restart on error.
+    fn try_hot_reload_main(&self, final_path: &Path, via_tun: bool) -> Result<(), String> {
+        let (ctl_port, ctl_secret) = if !via_tun {
+            let mut guard = self.process.lock().unwrap_or_else(|p| p.into_inner());
+            let proc = guard
+                .as_mut()
+                .ok_or_else(|| "sidecar kernel is not running".to_string())?;
+            if !proc.is_alive() {
+                return Err("sidecar kernel has exited".to_string());
+            }
+            (proc.controller_port, proc.secret.clone())
+        } else {
+            self.external_controller()
+                .ok_or_else(|| "TUN kernel controller is not registered".to_string())?
+        };
+
+        let probe_client = ControllerClient::new(ctl_port, &ctl_secret, Duration::from_secs(2))
+            .map_err(|e| format!("hot-reload probe client: {e}"))?;
+        let live_cfg = probe_client
+            .get_configs()
+            .map_err(|e| format!("hot-reload probe /configs failed: {e}"))?;
+        let live_mixed_port = live_cfg
+            .get("mixed-port")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|p| *p > 0)
+            .unwrap_or_else(|| self.mixed_port());
+
+        let _ = ensure_geo_databases(&self.data_root);
+        let config_path = if via_tun {
+            crate::tun_config::prepare_tun_reload_config(
+                &self.data_root,
+                final_path,
+                Some(&self.desired_rule_mode()),
+                live_mixed_port,
+                ctl_port,
+                &ctl_secret,
+            )?
+        } else {
+            self.prepare_runtime_config(final_path, live_mixed_port, ctl_port, &ctl_secret)?
+        };
+
+        let reload_client = ControllerClient::new(ctl_port, &ctl_secret, Duration::from_secs(20))
+            .map_err(|e| format!("hot-reload client: {e}"))?;
+        reload_client
+            .put_configs(&config_path.to_string_lossy())
+            .map_err(|e| format!("PUT /configs failed: {e}"))?;
+
+        if !via_tun {
+            let mut alive = || {
+                self.process
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_mut()
+                    .is_some_and(|p| p.is_alive())
+            };
+            Self::await_controller(ctl_port, &ctl_secret, &mut alive)?;
+            Self::wait_initialization(
+                ctl_port,
+                &ctl_secret,
+                Duration::from_secs(PROVIDER_READY_BUDGET_SECS),
+                &mut alive,
+            )?;
+        } else {
+            let mut alive = || self.tun_pid().map(process_alive).unwrap_or(true);
+            Self::await_controller(ctl_port, &ctl_secret, &mut alive)?;
+            Self::wait_initialization(
+                ctl_port,
+                &ctl_secret,
+                Duration::from_secs(PROVIDER_READY_BUDGET_SECS),
+                &mut alive,
+            )?;
+        }
+
+        let mut m = self.machine();
+        if m.state() == KernelState::Reloading {
+            let _ = m.transition(KernelState::Verifying);
+        }
+        Ok(())
+    }
+
     /// * Sidecar: `start_or_reload_main` (restart-based, runtime ports/secret).
     /// * TUN: restart the helper-owned kernel with a TUN config derived from the
     ///   **candidate's** `final.yaml`; register its controller endpoint.
