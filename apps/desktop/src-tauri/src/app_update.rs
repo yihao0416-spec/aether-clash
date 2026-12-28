@@ -18,7 +18,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aether_core::hash::sha256_hex;
@@ -156,6 +156,8 @@ pub struct AppUpdater {
     api_latest_url: String,
     allow_loopback_downloads: bool,
     state: Mutex<UpdaterInner>,
+    /// Wakes callers waiting on an in-flight `check_for_updates`.
+    check_cv: Condvar,
     /// Serialises apply_update end-to-end so concurrent callers never stage twice.
     apply_lock: Mutex<()>,
 }
@@ -214,6 +216,7 @@ impl AppUpdater {
                 cancel_token: None,
                 apply_in_flight: false,
             }),
+            check_cv: Condvar::new(),
             apply_lock: Mutex::new(()),
         }
     }
@@ -280,11 +283,35 @@ impl AppUpdater {
     }
 
     pub fn check_for_updates(&self, proxy: Option<&str>) -> AppUpdateSnapshot {
+        struct CheckingGuard<'a> {
+            updater: &'a AppUpdater,
+            seq: u64,
+            committed: bool,
+        }
+        impl Drop for CheckingGuard<'_> {
+            fn drop(&mut self) {
+                if !self.committed {
+                    let mut s = self.updater.lock_state();
+                    if s.op_seq == self.seq && s.status == "checking" {
+                        s.status = "error".to_string();
+                        s.error = "检查更新意外中断，请重试。".to_string();
+                        s.message = s.error.clone();
+                    }
+                    self.updater.check_cv.notify_all();
+                }
+            }
+        }
+
         let seq = {
-            let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if s.status == "downloading"
+            let mut s = self.lock_state();
+            let mut waited = false;
+            while s.status == "checking" {
+                waited = true;
+                s = self.check_cv.wait(s).unwrap_or_else(|p| p.into_inner());
+            }
+            if waited
+                || s.status == "downloading"
                 || s.status == "applying"
-                || s.status == "checking"
                 || s.apply_in_flight
             {
                 return self.snapshot_locked(&s);
@@ -295,15 +322,22 @@ impl AppUpdater {
             s.message = "正在检查 GitHub 最新版本…".to_string();
             s.op_seq
         };
+        let mut guard = CheckingGuard {
+            updater: self,
+            seq,
+            committed: false,
+        };
 
         let fetched = self.fetch_manifest(proxy);
         let checked_at = now_iso_approx();
-        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = self.lock_state();
         if seq != s.op_seq
             || s.status == "downloading"
             || s.status == "applying"
             || s.apply_in_flight
         {
+            guard.committed = true;
+            self.check_cv.notify_all();
             return self.snapshot_locked(&s);
         }
         s.checked_at = checked_at;
@@ -321,6 +355,8 @@ impl AppUpdater {
                     s.status = "error".to_string();
                     s.error = "更新清单包含无效的版本号。".to_string();
                     s.message = s.error.clone();
+                    guard.committed = true;
+                    self.check_cv.notify_all();
                     return self.snapshot_locked(&s);
                 }
                 let is_newer = paths::semver_cmp(&manifest.version, &self.current_version)
@@ -372,6 +408,8 @@ impl AppUpdater {
                 s.message = s.error.clone();
             }
         }
+        guard.committed = true;
+        self.check_cv.notify_all();
         self.snapshot_locked(&s)
     }
 
@@ -436,6 +474,7 @@ impl AppUpdater {
             s.total_bytes = s.expected_size;
             s.percent = 0;
             s.message = format!("正在下载 v{}…", s.latest_version);
+            self.check_cv.notify_all();
             (
                 s.download_url.clone(),
                 s.latest_version.clone(),
@@ -887,6 +926,7 @@ impl AppUpdater {
         s.status = "applying".to_string();
         s.error.clear();
         s.message = "正在关闭并安装新版本，应用将自动重启。".to_string();
+        self.check_cv.notify_all();
         Ok(self.snapshot_locked(&s))
     }
 
@@ -1051,6 +1091,30 @@ fn github_asset(
     limit: usize,
     proxy: Option<&str>,
     mut progress: impl FnMut(u64, u64) -> bool,
+) -> Result<Vec<u8>, String> {
+    let first = github_asset_once(version, limit, proxy, &mut progress);
+    if first.is_ok() || proxy.is_none() {
+        return first;
+    }
+    if let Err(ref e) = first {
+        if e.contains("已取消") || !progress(0, 0) {
+            return first;
+        }
+    }
+    // Proxy attempt failed (e.g. tunnel down / reset); retry once direct.
+    let second = github_asset_once(version, limit, None, &mut progress);
+    if second.is_ok() {
+        second
+    } else {
+        first
+    }
+}
+
+fn github_asset_once(
+    version: Option<&str>,
+    limit: usize,
+    proxy: Option<&str>,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<Vec<u8>, String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -3215,6 +3279,65 @@ mod tests {
         assert_eq!(h.features, vec!["应用内更新"]);
         assert_eq!(h.fixes, vec!["端口检测"]);
         assert_eq!(h.improvements, vec!["灵动动画"]);
+    }
+
+    #[test]
+    fn concurrent_check_for_updates_coalesces_and_returns_final_status() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let body = format!(
+                    r#"{{"version":"9.9.9","tag":"v9.9.9","publishedAt":"2026-12-28T00:00:00Z","notes":"ok","releaseUrl":"http://127.0.0.1:{port}/rel","assetName":"AetherClash-win-x64.zip","downloadUrl":"http://127.0.0.1:{port}/app.zip","sha256":"{}","size":123}}"#,
+                    "a".repeat(64)
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let base = TempDir::new("coalesce-check");
+        let install = base.path().join("install");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(install.join("AetherClash.exe"), b"MZ").unwrap();
+        let mut updater = AppUpdater::build(base.path().join("data"), install, true);
+        updater.current_version = "0.1.7".into();
+        updater.manifest_url = format!("http://127.0.0.1:{port}/latest.json");
+        updater.api_latest_url = format!("http://127.0.0.1:{port}/api-unused");
+        let updater = Arc::new(updater);
+
+        let u1 = Arc::clone(&updater);
+        let t1 = std::thread::spawn(move || u1.check_for_updates(None));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while updater.snapshot().status != "checking" && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(updater.snapshot().status, "checking");
+
+        let s2 = updater.check_for_updates(None);
+        let s1 = t1.join().unwrap();
+        server.join().unwrap();
+
+        assert_eq!(s1.status, "available");
+        assert_eq!(s1.latest_version, "9.9.9");
+        assert_eq!(s2.status, "available");
+        assert_eq!(s2.latest_version, "9.9.9");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[test]

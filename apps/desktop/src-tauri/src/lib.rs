@@ -122,7 +122,7 @@ pub struct AppState {
     /// `mode_op`). Read by the `mode_switch_active` command so the UI can also
     /// see switches started from the tray or the launch-time restore.
     pub(crate) mode_switches: AtomicUsize,
-    pub(crate) rule_retry: Mutex<Option<(u16, std::time::Instant)>>,
+    pub(crate) rule_retry: Mutex<Option<(u16, std::time::Instant, usize)>>,
     pub proxy: Box<dyn SystemProxyController>,
     pub tun: Box<dyn TunController>,
     /// Ring buffers fed by the current kernel session's collectors.

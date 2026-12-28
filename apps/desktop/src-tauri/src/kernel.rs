@@ -474,14 +474,14 @@ pub(crate) fn use_bundled_rules(doc: &mut Yaml, root: &Path) {
             continue;
         }
         let Some(url) = provider.get("url").and_then(Yaml::as_str) else { continue };
-        let file = url.split(['?', '#']).next().unwrap_or_default().rsplit('/').next();
-        let behavior = provider.get("behavior").and_then(Yaml::as_str);
-        let rule = match (file, behavior) {
-            (Some("geoip-private.txt"), Some("ipcidr"))
-                if root.join("geoip.dat").is_file() && root.join("geoip.metadb").is_file() => "GEOIP,private,no-resolve",
-            (Some("geosite-openai.txt"), Some("domain"))
-                if root.join("geosite.dat").is_file() => "GEOSITE,openai",
-            _ => continue,
+        let Some(file) = url.split(['?', '#']).next().unwrap_or_default().rsplit('/').next() else {
+            continue;
+        };
+        let Some(behavior) = provider.get("behavior").and_then(Yaml::as_str) else {
+            continue;
+        };
+        let Some(rule) = bundled_geo_rule(file, behavior, root) else {
+            continue;
         };
         if let Some(path) = provider.get("path").and_then(Yaml::as_str) {
             let path = Path::new(path);
@@ -494,6 +494,51 @@ pub(crate) fn use_bundled_rules(doc: &mut Yaml, root: &Path) {
         *provider = serde_yaml::to_value(serde_json::json!({
             "type": "inline", "behavior": "classical", "payload": [rule]
         })).expect("string rule provider");
+    }
+}
+
+fn bundled_geo_rule(file: &str, behavior: &str, root: &Path) -> Option<&'static str> {
+    let name = file.to_ascii_lowercase();
+    match behavior.trim().to_ascii_lowercase().as_str() {
+        "ipcidr" if root.join("geoip.dat").is_file() && root.join("geoip.metadb").is_file() => {
+            match name.as_str() {
+                "geoip-private.txt" => Some("GEOIP,private,no-resolve"),
+                "geoip-cn.txt" => Some("GEOIP,cn,no-resolve"),
+                "geoip-telegram.txt" => Some("GEOIP,telegram,no-resolve"),
+                _ => None,
+            }
+        }
+        "domain" if root.join("geosite.dat").is_file() => match name.as_str() {
+            "geosite-private.txt" => Some("GEOSITE,private"),
+            "geosite-cn.txt" => Some("GEOSITE,cn"),
+            "geosite-geolocation-not-cn.txt" | "geosite-geolocation-!cn.txt" => {
+                Some("GEOSITE,geolocation-!cn")
+            }
+            "geosite-category-ads-all.txt" => Some("GEOSITE,category-ads-all"),
+            "geosite-category-games-at-cn.txt" | "geosite-category-games@cn.txt" => {
+                Some("GEOSITE,category-games@cn")
+            }
+            "geosite-apple-cn.txt" => Some("GEOSITE,apple-cn"),
+            "geosite-microsoft-at-cn.txt" | "geosite-microsoft@cn.txt" => {
+                Some("GEOSITE,microsoft@cn")
+            }
+            "geosite-openai.txt" => Some("GEOSITE,openai"),
+            "geosite-google-gemini.txt" => Some("GEOSITE,google-gemini"),
+            "geosite-category-ai-not-cn.txt" | "geosite-category-ai-!cn.txt" => {
+                Some("GEOSITE,category-ai-!cn")
+            }
+            "geosite-anthropic.txt" => Some("GEOSITE,anthropic"),
+            "geosite-tiktok.txt" => Some("GEOSITE,tiktok"),
+            "geosite-netflix.txt" => Some("GEOSITE,netflix"),
+            "geosite-disney.txt" => Some("GEOSITE,disney"),
+            "geosite-youtube.txt" => Some("GEOSITE,youtube"),
+            "geosite-hbo.txt" => Some("GEOSITE,hbo"),
+            "geosite-primevideo.txt" => Some("GEOSITE,primevideo"),
+            "geosite-spotify.txt" => Some("GEOSITE,spotify"),
+            "geosite-telegram.txt" => Some("GEOSITE,telegram"),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -2773,14 +2818,28 @@ rule-providers: {bad: {type: http}}
         let mut doc: Yaml = serde_yaml::from_str(r#"
 rule-providers:
   lan: {type: http, behavior: ipcidr, url: https://example.org/geoip-private.txt}
+  cnip: {type: http, behavior: ipcidr, url: https://example.org/geoip-cn.txt}
+  tgip: {type: http, behavior: ipcidr, url: https://example.org/geoip-telegram.txt}
   ai: {type: http, behavior: domain, url: https://example.org/geosite-openai.txt}
-  custom: {type: http, behavior: domain, url: https://example.org/other.txt}
+  cn: {type: http, behavior: domain, url: https://example.org/geosite-cn.txt}
+  noncn: {type: http, behavior: domain, url: https://example.org/geosite-geolocation-not-cn.txt}
+  ms: {type: http, behavior: domain, url: https://example.org/geosite-microsoft-at-cn.txt}
+  gemini: {type: http, behavior: domain, url: https://example.org/geosite-google-gemini.txt}
+  aiall: {type: http, behavior: domain, url: https://example.org/geosite-category-ai-not-cn.txt}
+  custom: {type: http, behavior: domain, url: https://example.org/adrules.txt}
   saved: {type: http, behavior: domain, url: https://example.org/geosite-openai.txt, path: ./cached.txt}
 "#).unwrap();
         use_bundled_rules(&mut doc, &root);
         let providers = &doc["rule-providers"];
         assert_eq!(providers["lan"]["payload"][0], "GEOIP,private,no-resolve");
+        assert_eq!(providers["cnip"]["payload"][0], "GEOIP,cn,no-resolve");
+        assert_eq!(providers["tgip"]["payload"][0], "GEOIP,telegram,no-resolve");
         assert_eq!(providers["ai"]["payload"][0], "GEOSITE,openai");
+        assert_eq!(providers["cn"]["payload"][0], "GEOSITE,cn");
+        assert_eq!(providers["noncn"]["payload"][0], "GEOSITE,geolocation-!cn");
+        assert_eq!(providers["ms"]["payload"][0], "GEOSITE,microsoft@cn");
+        assert_eq!(providers["gemini"]["payload"][0], "GEOSITE,google-gemini");
+        assert_eq!(providers["aiall"]["payload"][0], "GEOSITE,category-ai-!cn");
         assert_eq!(providers["custom"]["type"], "http");
         assert_eq!(providers["saved"]["type"], "http");
         std::fs::remove_dir_all(root).unwrap();

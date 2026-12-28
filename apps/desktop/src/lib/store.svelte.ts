@@ -5,6 +5,7 @@ import { GLOBAL_GROUP, groupProbeTargets, resolveOutbound } from './outbound';
 import type { NodeSortMode } from './outbound';
 import { stripFlagEmoji } from './flags';
 import { ProxySwitchCoordinator } from './proxy-switch';
+import { failedCheckSnapshot, shouldPollAppUpdateStatus } from './update-flow';
 import { theme } from './theme.svelte';
 import {
   canProbeProxyEgress,
@@ -353,6 +354,8 @@ class AppStore {
   updateStartupPromptPending = true;
   kernelStartupPromptPending = true;
   private appUpdateSeq = 0;
+  private appUpdateCheckPromise: Promise<api.AppUpdateSnapshot | null> | null = null;
+  private kernelCheckPromise: Promise<api.KernelUpdateInfo | null> | null = null;
   private appDownloadStarting = false;
   private appApplyStarting = false;
   private appUpdatePollToken = 0;
@@ -2034,67 +2037,107 @@ class AppStore {
   }
 
   async loadAppUpdateStatus(): Promise<void> {
+    if (this.appUpdateCheckPromise) return;
     const seq = ++this.appUpdateSeq;
     try {
       const snap = await api.appUpdateStatus();
       if (seq !== this.appUpdateSeq) return;
       this.appUpdate = snap;
-      if (this.appUpdate.status === 'downloading') {
-        this.pollAppUpdateDownload();
+      if (shouldPollAppUpdateStatus(this.appUpdate.status)) {
+        this.pollAppUpdateStatus();
       }
     } catch {
       /* best effort */
     }
   }
 
-  async checkAppUpdates(opts?: { silent?: boolean; allowStartupPrompt?: boolean }): Promise<api.AppUpdateSnapshot | null> {
-    const silent = opts?.silent ?? false;
-    const allowStartupPrompt = opts?.allowStartupPrompt ?? false;
-    const seq = ++this.appUpdateSeq;
-    try {
-      if (!silent && this.appUpdate) {
-        this.appUpdate = { ...this.appUpdate, status: 'checking', message: '正在检查 GitHub 最新版本…' };
-      }
-      const snap = await api.appUpdateCheck();
-      if (seq !== this.appUpdateSeq) return null; // superseded by download/apply/newer check
-      this.appUpdate = snap;
-      if (snap.status === 'downloading') {
-        this.pollAppUpdateDownload();
-      }
-      if (allowStartupPrompt && this.updateStartupPromptPending) {
-        if (snap.status !== 'error' && snap.status !== 'checking') {
-          this.updateStartupPromptPending = false;
-          if ((snap.status === 'available' || snap.status === 'ready') && !this.isAppUpdateSkipped(snap.latestVersion)) {
-            if (!this.kernelUpdateModalOpen && !this.confirmDialog) {
-              this.updateModalOpen = true;
-            } else {
-              this.notify('info', `发现应用新版本 v${snap.latestVersion}`, {
-                detail: '点击顶部版本提醒即可查看与更新',
-              });
-            }
+  private applyAppUpdateNotifications(
+    snap: api.AppUpdateSnapshot,
+    opts: { silent: boolean; allowStartupPrompt: boolean },
+  ): void {
+    if (opts.allowStartupPrompt && this.updateStartupPromptPending) {
+      if (snap.status !== 'error' && snap.status !== 'checking') {
+        this.updateStartupPromptPending = false;
+        if ((snap.status === 'available' || snap.status === 'ready') && !this.isAppUpdateSkipped(snap.latestVersion)) {
+          if (!this.kernelUpdateModalOpen && !this.confirmDialog) {
+            this.updateModalOpen = true;
+          } else {
+            this.notify('info', `发现应用新版本 v${snap.latestVersion}`, {
+              detail: '点击顶部版本提醒即可查看与更新',
+            });
           }
         }
       }
-      if (!silent) {
-        if (snap.status === 'available') {
-          this.notify('info', `发现新版本 v${snap.latestVersion}`, {
-            detail: snap.highlights?.purpose || '点击顶部版本提醒即可更新',
-          });
-        } else if (snap.status === 'ready') {
-          this.notify('ok', `新版本 v${snap.latestVersion} 已下载就绪`);
-        } else if (snap.status === 'up_to_date') {
-          this.notify('ok', snap.message || `已是最新版本（v${snap.currentVersion}）`);
-        } else if (snap.status === 'error') {
-          this.notify('err', snap.error || '检查更新失败');
+    }
+    if (!opts.silent) {
+      if (snap.status === 'available') {
+        this.notify('info', `发现新版本 v${snap.latestVersion}`, {
+          detail: snap.highlights?.purpose || '点击顶部版本提醒即可更新',
+        });
+      } else if (snap.status === 'ready') {
+        this.notify('ok', `新版本 v${snap.latestVersion} 已下载就绪`);
+      } else if (snap.status === 'up_to_date') {
+        this.notify('ok', snap.message || `已是最新版本（v${snap.currentVersion}）`);
+      } else if (snap.status === 'error') {
+        this.notify('err', snap.error || '检查更新失败');
+      }
+    }
+  }
+
+  async checkAppUpdates(opts?: { silent?: boolean; allowStartupPrompt?: boolean }): Promise<api.AppUpdateSnapshot | null> {
+    const silent = opts?.silent ?? false;
+    const allowStartupPrompt = opts?.allowStartupPrompt ?? false;
+    if (this.appUpdateCheckPromise) {
+      if (!silent && this.appUpdate && this.appUpdate.status !== 'downloading' && this.appUpdate.status !== 'applying') {
+        this.appUpdate = { ...this.appUpdate, status: 'checking', message: '正在检查 GitHub 最新版本…' };
+      }
+      const snap = await this.appUpdateCheckPromise;
+      if (snap) {
+        this.applyAppUpdateNotifications(snap, { silent, allowStartupPrompt });
+      } else if (!silent) {
+        if (this.appUpdate?.status === 'checking') {
+          await this.loadAppUpdateStatus();
+        }
+        if (this.appUpdate?.status === 'error') {
+          this.notify('err', this.appUpdate.error || '检查更新失败');
         }
       }
       return snap;
-    } catch (e) {
-      if (seq === this.appUpdateSeq && !silent) {
-        this.notify('err', `检查更新失败：${e instanceof Error ? e.message : String(e)}`);
-      }
-      return null;
     }
+
+    const prev = this.appUpdate;
+    const seq = ++this.appUpdateSeq;
+    if (!silent && prev && prev.status !== 'downloading' && prev.status !== 'applying') {
+      this.appUpdate = { ...prev, status: 'checking', message: '正在检查 GitHub 最新版本…' };
+    }
+    const run = (async (): Promise<api.AppUpdateSnapshot | null> => {
+      try {
+        const snap = await api.appUpdateCheck();
+        if (seq !== this.appUpdateSeq) return null; // superseded by download/apply
+        this.appUpdate = snap;
+        if (shouldPollAppUpdateStatus(snap.status)) {
+          this.pollAppUpdateStatus();
+        }
+        return snap;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (seq === this.appUpdateSeq) {
+          this.appUpdate = failedCheckSnapshot(prev, msg, silent);
+          if (!silent) {
+            this.notify('err', `检查更新失败：${msg}`);
+          }
+        }
+        return null;
+      }
+    })().finally(() => {
+      if (this.appUpdateCheckPromise === run) this.appUpdateCheckPromise = null;
+    });
+    this.appUpdateCheckPromise = run;
+    const snap = await run;
+    if (snap) {
+      this.applyAppUpdateNotifications(snap, { silent, allowStartupPrompt });
+    }
+    return snap;
   }
 
   /** Open the app-update dialog manually (marks startup prompt handled). */
@@ -2135,7 +2178,7 @@ class AppStore {
       if (seq !== this.appUpdateSeq) return;
       this.appUpdate = snap;
       if (snap.status === 'downloading') {
-        this.pollAppUpdateDownload();
+        this.pollAppUpdateStatus();
       } else if (snap.status === 'error') {
         this.notify('err', snap.error || '下载更新失败');
       }
@@ -2150,7 +2193,7 @@ class AppStore {
     }
   }
 
-  private pollAppUpdateDownload(): void {
+  private pollAppUpdateStatus(): void {
     if (this.updatePollTimer) clearTimeout(this.updatePollTimer);
     const token = ++this.appUpdatePollToken;
     this.updatePollTimer = setTimeout(async () => {
@@ -2160,8 +2203,8 @@ class AppStore {
         if (token !== this.appUpdatePollToken) return;
         const wasDownloading = this.appUpdate?.status === 'downloading';
         this.appUpdate = snap;
-        if (snap.status === 'downloading') {
-          this.pollAppUpdateDownload();
+        if (shouldPollAppUpdateStatus(snap.status)) {
+          this.pollAppUpdateStatus();
         } else if (snap.status === 'ready' && wasDownloading) {
           this.notify('ok', `v${snap.latestVersion} 下载校验完成`, {
             detail: '点击顶部「更新就绪」按钮或弹窗中的「立即安装并重启」完成升级',
@@ -2170,8 +2213,8 @@ class AppStore {
           this.notify('err', snap.error || '下载更新失败');
         }
       } catch {
-        if (token === this.appUpdatePollToken && this.appUpdate?.status === 'downloading') {
-          this.pollAppUpdateDownload();
+        if (token === this.appUpdatePollToken && shouldPollAppUpdateStatus(this.appUpdate?.status)) {
+          this.pollAppUpdateStatus();
         }
       }
     }, 400);
@@ -2266,7 +2309,7 @@ class AppStore {
       this.autoUpdateTimer = null;
       if (this.prefs && !this.prefs.auto_check_updates) return;
       const st = this.appUpdate?.status;
-      if (st !== 'downloading' && st !== 'applying') {
+      if (!this.appUpdateCheckPromise && st !== 'downloading' && st !== 'applying' && st !== 'checking') {
         await this.checkAppUpdates({
           silent: true,
           allowStartupPrompt: this.updateStartupPromptPending,
@@ -2299,52 +2342,76 @@ class AppStore {
     }
   }
 
+  private applyKernelUpdateNotifications(
+    info: api.KernelUpdateInfo,
+    opts: { silent: boolean; allowStartupPrompt: boolean },
+  ): void {
+    if (opts.allowStartupPrompt && this.kernelStartupPromptPending) {
+      this.kernelStartupPromptPending = false;
+      if (info.has_update && !!info.asset_url && !this.isKernelUpdateSkipped(info.latest_version)) {
+        if (!this.updateModalOpen && !this.confirmDialog) {
+          this.kernelUpdateModalOpen = true;
+        } else {
+          this.notify('info', `发现内核新版本 ${info.latest_version}`, {
+            detail: '点击顶部「内核更新」即可查看与更新',
+          });
+        }
+      }
+    }
+    if (!opts.silent) {
+      if (!info.has_update) {
+        this.notify('ok', `内核已是最新版本（${info.latest_version}）`);
+      } else if (!info.asset_url) {
+        this.notify('info', `发现内核新版本 ${info.latest_version}（暂无当前平台安装包）`);
+      } else {
+        this.notify('info', `发现内核新版本 ${info.latest_version}`);
+      }
+    }
+  }
+
   async checkKernelUpdates(opts?: {
     silent?: boolean;
     allowStartupPrompt?: boolean;
   }): Promise<api.KernelUpdateInfo | null> {
     const silent = opts?.silent ?? false;
     const allowStartupPrompt = opts?.allowStartupPrompt ?? false;
-    if (this.kernelChecking || this.kernelUpdating) return this.kernelUpdate;
-    this.kernelChecking = true;
-    if (!silent) this.kernelUpdateError = null;
-    try {
-      const info = await api.kernelCheckUpdate();
-      this.kernelUpdate = info;
-      this.kernelUpdateError = null;
-      await this.loadKernelVersionInfo();
-      if (allowStartupPrompt && this.kernelStartupPromptPending) {
-        this.kernelStartupPromptPending = false;
-        if (info.has_update && !!info.asset_url && !this.isKernelUpdateSkipped(info.latest_version)) {
-          if (!this.updateModalOpen && !this.confirmDialog) {
-            this.kernelUpdateModalOpen = true;
-          } else {
-            this.notify('info', `发现内核新版本 ${info.latest_version}`, {
-              detail: '点击顶部「内核更新」即可查看与更新',
-            });
-          }
-        }
-      }
-      if (!silent) {
-        if (!info.has_update) {
-          this.notify('ok', `内核已是最新版本（${info.latest_version}）`);
-        } else if (!info.asset_url) {
-          this.notify('info', `发现内核新版本 ${info.latest_version}（暂无当前平台安装包）`);
-        } else {
-          this.notify('info', `发现内核新版本 ${info.latest_version}`);
-        }
+    if (this.kernelUpdating) return this.kernelUpdate;
+    if (this.kernelCheckPromise) {
+      if (!silent) this.kernelUpdateError = null;
+      const info = await this.kernelCheckPromise;
+      if (info) {
+        this.applyKernelUpdateNotifications(info, { silent, allowStartupPrompt });
       }
       return info;
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      if (!silent) {
-        this.kernelUpdateError = msg;
-        this.notify('err', `检查内核更新失败：${msg}`);
-      }
-      return null;
-    } finally {
-      this.kernelChecking = false;
     }
+    this.kernelChecking = true;
+    if (!silent) this.kernelUpdateError = null;
+    const run = (async (): Promise<api.KernelUpdateInfo | null> => {
+      try {
+        const info = await api.kernelCheckUpdate();
+        this.kernelUpdate = info;
+        this.kernelUpdateError = null;
+        await this.loadKernelVersionInfo();
+        return info;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (!silent) {
+          this.kernelUpdateError = msg;
+          this.notify('err', `检查内核更新失败：${msg}`);
+        }
+        return null;
+      } finally {
+        this.kernelChecking = false;
+      }
+    })().finally(() => {
+      if (this.kernelCheckPromise === run) this.kernelCheckPromise = null;
+    });
+    this.kernelCheckPromise = run;
+    const info = await run;
+    if (info) {
+      this.applyKernelUpdateNotifications(info, { silent, allowStartupPrompt });
+    }
+    return info;
   }
 
   async applyKernelUpdate(): Promise<boolean> {
@@ -2425,6 +2492,7 @@ class AppStore {
       if (
         (this.prefs?.auto_check_updates ?? true) &&
         this.updateStartupPromptPending &&
+        !this.appUpdateCheckPromise &&
         (!this.appUpdate || this.appUpdate.status === 'idle' || this.appUpdate.status === 'error')
       ) {
         void this.checkAppUpdates({ silent: true, allowStartupPrompt: true });

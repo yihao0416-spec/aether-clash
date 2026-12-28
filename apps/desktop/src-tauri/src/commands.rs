@@ -755,18 +755,28 @@ fn uninitialized_rule_provider_warning(app: &tauri::AppHandle, state: &AppState)
     }
     let providers = client.rule_providers().ok()?.providers;
     let warning = uninitialized_rule_provider_message(&providers)?;
+    let pending_names: Vec<String> = providers
+        .iter()
+        .filter(|(_, entry)| is_uninitialized_http_rule_provider(entry))
+        .map(|(name, _)| name.clone())
+        .collect();
     let mut retry = state.rule_retry.lock().unwrap_or_else(|error| error.into_inner());
-    if retry.is_some_and(|(previous, time)| previous == port && time.elapsed().as_secs() < 60) {
-        return Some(warning);
-    }
-    *retry = Some((port, std::time::Instant::now()));
+    let offset = match *retry {
+        Some((previous, time, _)) if previous == port && time.elapsed().as_secs() < 60 => {
+            return Some(warning);
+        }
+        Some((previous, _, cursor)) if previous == port => cursor,
+        _ => 0,
+    };
+    let (batch, next_offset) = select_retry_batch(&pending_names, offset, 4);
+    *retry = Some((port, std::time::Instant::now(), next_offset));
     drop(retry);
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let Ok(repair) = aether_core::controller::ControllerClient::new(
             port, secret, std::time::Duration::from_secs(12),
         ) else { return };
-        for (name, _) in providers.iter().filter(|(_, entry)| is_uninitialized_http_rule_provider(entry)).take(4) {
+        for name in batch {
             let Some(state) = handle.try_state::<AppState>() else { break };
             if !rule_provider_gate_ready(&state)
                 || state.workflow.kernel.controller_info().map(|info| info.0) != Some(port)
@@ -774,10 +784,23 @@ fn uninitialized_rule_provider_warning(app: &tauri::AppHandle, state: &AppState)
             {
                 break;
             }
-            let _ = repair.refresh_rule_provider(name);
+            let _ = repair.refresh_rule_provider(&name);
         }
     });
     Some(warning)
+}
+
+fn select_retry_batch(names: &[String], offset: usize, limit: usize) -> (Vec<String>, usize) {
+    if names.is_empty() || limit == 0 {
+        return (Vec::new(), 0);
+    }
+    let start = offset % names.len();
+    let take = names.len().min(limit);
+    let mut batch = Vec::with_capacity(take);
+    for i in 0..take {
+        batch.push(names[(start + i) % names.len()].clone());
+    }
+    (batch, (start + take) % names.len())
 }
 
 fn rule_provider_gate_ready(state: &AppState) -> bool {
@@ -3019,5 +3042,23 @@ mod tests {
             assert!(!lower.contains(forbidden), "leaked {forbidden:?} in {msg}");
         }
         assert!(!msg.contains("敏感名称"));
+    }
+
+    #[test]
+    fn rule_provider_retry_batch_rotates_fairly_without_starvation() {
+        let names: Vec<String> = (1..=10).map(|i| format!("rp-{i}")).collect();
+        let (b1, next) = select_retry_batch(&names, 0, 4);
+        assert_eq!(b1, vec!["rp-1", "rp-2", "rp-3", "rp-4"]);
+        assert_eq!(next, 4);
+        let (b2, next) = select_retry_batch(&names, next, 4);
+        assert_eq!(b2, vec!["rp-5", "rp-6", "rp-7", "rp-8"]);
+        assert_eq!(next, 8);
+        let (b3, next) = select_retry_batch(&names, next, 4);
+        assert_eq!(b3, vec!["rp-9", "rp-10", "rp-1", "rp-2"]);
+        assert_eq!(next, 2);
+
+        let (empty, next_empty) = select_retry_batch(&[], 5, 4);
+        assert!(empty.is_empty());
+        assert_eq!(next_empty, 0);
     }
 }
