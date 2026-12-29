@@ -51,6 +51,17 @@ impl SubscriptionUserinfo {
     pub fn parse(header: &str) -> Option<Self> {
         let mut info = SubscriptionUserinfo::default();
         let mut any = false;
+        let parse_byte_count = |raw: &str| -> Option<u64> {
+            if let Ok(n) = raw.parse::<u64>() {
+                return Some(n);
+            }
+            let f = raw.parse::<f64>().ok()?;
+            if f.is_finite() && f >= 0.0 && f <= (u64::MAX as f64) {
+                Some(f.round() as u64)
+            } else {
+                None
+            }
+        };
         for part in header.split(';') {
             let part = part.trim();
             if part.is_empty() {
@@ -61,7 +72,7 @@ impl SubscriptionUserinfo {
             };
             let key = key.trim().to_ascii_lowercase();
             let value = value.trim();
-            let Ok(n) = value.parse::<u64>() else {
+            let Some(n) = parse_byte_count(value) else {
                 continue;
             };
             match key.as_str() {
@@ -78,8 +89,12 @@ impl SubscriptionUserinfo {
                     any = true;
                 }
                 "expire" => {
-                    info.expire = Some(n);
-                    any = true;
+                    if n == 0 {
+                        info.expire = None;
+                    } else {
+                        info.expire = Some(n);
+                        any = true;
+                    }
                 }
                 _ => {}
             }
@@ -774,5 +789,17 @@ mod tests {
             fs::read(mgr.profile_dir("p1").join("marker")).unwrap(),
             b"keep"
         );
+    }
+
+    #[test]
+    fn userinfo_parse_normalizes_zero_expire_and_scientific_notation() {
+        let parsed = SubscriptionUserinfo::parse("upload=1.5e6; download=250.4; total=1.073741824e11; expire=0")
+            .expect("valid userinfo");
+        assert_eq!(parsed.upload, Some(1_500_000));
+        assert_eq!(parsed.download, Some(250));
+        assert_eq!(parsed.total, Some(107_374_182_400));
+        assert_eq!(parsed.expire, None);
+
+        assert_eq!(SubscriptionUserinfo::parse("expire=0"), None);
     }
 }

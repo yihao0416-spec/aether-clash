@@ -330,7 +330,44 @@ test('switchProfileById handles active-serving, active-stopped, missing version,
   assert.equal(deps.lockHeld, false);
 });
 
-test('refreshProfileContent dispatches by source: local_source → sync+reapply, pasted → reapply, URL → refresh', async () => {
+test('refreshProfileContent prefers URL over local_source and chains backfill URL after syncLocalFile', async () => {
+  const both = makeProfile({
+    meta: { id: 'both', name: 'Both', url: 'https://sub.example/a', active: true },
+    last_good: 'v1',
+    local_source: { source_path: 'a.yaml', digest: 'd', pending_version: null, applied_version: 'v1', applied_digest: 'd', imported_at: 0, synced_at: 0, adopted: true },
+  });
+  const backfilled = makeProfile({
+    meta: { id: 'bf', name: 'Backfilled', url: null, active: true },
+    last_good: 'v1',
+    local_source: { source_path: 'b.yaml', digest: 'd', pending_version: null, applied_version: 'v1', applied_digest: 'd', imported_at: 0, synced_at: 0, adopted: true },
+  });
+  const deps = makeDeps([both, backfilled], statusOf('running', 'system_proxy'));
+  deps.refreshProfiles = async () => {
+    deps.calls.push(['refreshProfiles']);
+    if (deps.calls.some((c) => c[0] === 'syncLocalFile' && c[1] === 'bf')) {
+      const target = deps.state.profiles.find((p) => p.meta.id === 'bf');
+      if (target) target.meta.url = 'https://sub.example/recovered';
+    }
+  };
+  deps.api.syncLocalFile = async (id) => {
+    deps.calls.push(['syncLocalFile', id]);
+    return { profile_id: id, version: 'v1', kind: null, digest: 'd', changed: false, pending: false, error: null };
+  };
+  const actions = createProfileActions(deps);
+
+  // When both url and local_source exist, refreshProfile MUST be called instead of syncLocalFile.
+  assert.equal(await actions.refreshProfileContent('both'), true);
+  assert.ok(deps.calls.some((c) => c[0] === 'refreshProfile' && c[1] === 'both'));
+  assert.equal(deps.calls.filter((c) => c[0] === 'syncLocalFile' && c[1] === 'both').length, 0);
+
+  // When url is initially null but syncLocalFile backfills it, chain immediately into refreshProfile.
+  assert.equal(await actions.refreshProfileContent('bf'), true);
+  assert.ok(deps.calls.some((c) => c[0] === 'syncLocalFile' && c[1] === 'bf'));
+  assert.ok(deps.calls.some((c) => c[0] === 'refreshProfile' && c[1] === 'bf'));
+  assert.equal(deps.calls.filter((c) => c[0] === 'reapplyProfile' && c[1] === 'bf').length, 0);
+});
+
+test('refreshProfileContent dispatches by source: local_source without URL → sync+reapply, pasted → reapply, URL → refresh', async () => {
   const local = makeProfile({
     meta: { id: 'loc', name: 'Local' },
     last_good: 'v1',

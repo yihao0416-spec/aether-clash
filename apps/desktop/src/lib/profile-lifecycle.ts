@@ -158,6 +158,7 @@ export interface ProfileActionDeps {
     saveProfile(id: string, name: string, url?: string | null, userAgent?: string | null): Promise<void>;
     importPasted(id: string, name: string, content: string): Promise<UpdateReport>;
     refreshProfile(id: string): Promise<UpdateReport>;
+    refreshProfileMetadata?: (id: string) => Promise<boolean>;
     switchProfile(id: string): Promise<UpdateReport>;
     reapplyProfile(id: string): Promise<UpdateReport>;
     syncLocalFile(id: string): Promise<LocalImportReport>;
@@ -376,7 +377,7 @@ export function createProfileActions(deps: ProfileActionDeps) {
     return false;
   }
 
-  /** Refresh/reload a profile by its source (local file / URL / pasted). */
+  /** Refresh/reload a profile by its source (prefer URL for live traffic balance). */
   async function refreshProfileContent(id: string): Promise<boolean> {
     const p = deps.getProfiles().find((x) => x.meta.id === id);
     if (!p) {
@@ -384,6 +385,44 @@ export function createProfileActions(deps: ProfileActionDeps) {
       await deps.refreshProfiles();
       return false;
     }
+
+    async function refreshViaUrl(wasActive: boolean): Promise<boolean> {
+      const res = await deps.runExclusive('刷新订阅', async () => {
+        try {
+          const r = await deps.api.refreshProfile(id);
+          deps.setLastReport(r);
+          await refreshAll();
+          return { r, failure: null as string | null };
+        } catch (e) {
+          await refreshAll();
+          return { r: null, failure: errMessage(e) };
+        }
+      });
+      if (!res) return false;
+      if (res.failure || !res.r) {
+        deps.notify('err', `刷新「${p!.meta.name}」失败：${res.failure ?? '未知错误'}`);
+        return false;
+      }
+      if (res.r.outcome.ok && !wasActive && isKernelServing(deps.getStatus())) {
+        deps.setLastReport(res.r);
+        const step = nextStepHint(deps.getStatus());
+        deps.notify(
+          isProxyEngaged(deps.getStatus()) ? 'ok' : 'info',
+          isProxyEngaged(deps.getStatus())
+            ? `已刷新并切换到「${p!.meta.name}」`
+            : `已刷新并应用「${p!.meta.name}」（${step.text}）`,
+          { detail: step.detail, badges: reportBadges(res.r) },
+        );
+        return true;
+      }
+      notifyApplied(res.r, `刷新「${p!.meta.name}」`, p!.meta.name);
+      return res.r.outcome.ok;
+    }
+
+    if (p.meta.url) {
+      return refreshViaUrl(p.meta.active);
+    }
+
     if (p.local_source) {
       const res = await deps.runExclusive('刷新本地配置', async () => {
         try {
@@ -392,8 +431,16 @@ export function createProfileActions(deps: ProfileActionDeps) {
             await refreshAll();
             return { kind: 'sync-error' as const, error: sync.error };
           }
-          if (!sync.changed && !sync.pending && isProfileServing(p, deps.getStatus()) && !p.local_source?.pending_version) {
+          await deps.refreshProfiles();
+          const refreshed = deps.getProfiles().find((x) => x.meta.id === id);
+          if (refreshed?.meta.url) {
+            const r = await deps.api.refreshProfile(id);
+            deps.setLastReport(r);
             await refreshAll();
+            return { kind: 'report' as const, r };
+          }
+          if (!sync.changed && !sync.pending && isProfileServing(p, deps.getStatus()) && !p.local_source?.pending_version) {
+            await deps.refreshStatus();
             return { kind: 'unchanged' as const };
           }
           const r = await deps.api.reapplyProfile(id);
@@ -418,43 +465,9 @@ export function createProfileActions(deps: ProfileActionDeps) {
       return res.r.outcome.ok;
     }
 
-    if (!p.meta.url) {
-      // Pasted / manual profile with no URL: re-apply existing content instead
-      // of calling `refreshProfile` which fails with "profile has no subscription url".
-      return reapplyById(id, `重新应用「${p.meta.name}」`);
-    }
-
-    const wasActive = p.meta.active;
-    const res = await deps.runExclusive('刷新订阅', async () => {
-      try {
-        const r = await deps.api.refreshProfile(id);
-        deps.setLastReport(r);
-        await refreshAll();
-        return { r, failure: null as string | null };
-      } catch (e) {
-        await refreshAll();
-        return { r: null, failure: errMessage(e) };
-      }
-    });
-    if (!res) return false;
-    if (res.failure || !res.r) {
-      deps.notify('err', `刷新「${p.meta.name}」失败：${res.failure ?? '未知错误'}`);
-      return false;
-    }
-    if (res.r.outcome.ok && !wasActive && isKernelServing(deps.getStatus())) {
-      deps.setLastReport(res.r);
-      const step = nextStepHint(deps.getStatus());
-      deps.notify(
-        isProxyEngaged(deps.getStatus()) ? 'ok' : 'info',
-        isProxyEngaged(deps.getStatus())
-          ? `已刷新并切换到「${p.meta.name}」`
-          : `已刷新并应用「${p.meta.name}」（${step.text}）`,
-        { detail: step.detail, badges: reportBadges(res.r) },
-      );
-      return true;
-    }
-    notifyApplied(res.r, `刷新「${p.meta.name}」`, p.meta.name);
-    return res.r.outcome.ok;
+    // Pasted / manual profile with no URL: re-apply existing content instead
+    // of calling `refreshProfile` which fails with "profile has no subscription url".
+    return reapplyById(id, `重新应用「${p.meta.name}」`);
   }
 
   async function reapplyById(id: string, label = '重新应用'): Promise<boolean> {

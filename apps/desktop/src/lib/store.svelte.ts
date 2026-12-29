@@ -873,6 +873,7 @@ class AppStore {
       saveProfile: api.saveProfile,
       importPasted: api.importPasted,
       refreshProfile: api.refreshProfile,
+      refreshProfileMetadata: api.refreshProfileMetadata,
       switchProfile: api.switchProfile,
       reapplyProfile: api.reapplyProfile,
       syncLocalFile: api.syncLocalFile,

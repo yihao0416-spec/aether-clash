@@ -1405,7 +1405,18 @@ fn tray_refresh_subscription(app: &AppHandle) {
         };
         apply_outside_webview(&state, "tray refresh", || {
             let getter = commands::subscription_getter(&state);
-            state.workflow.refresh_profile(&id, &getter, None)
+            let report = state.workflow.refresh_profile(&id, &getter, None);
+            if !report.outcome.ok
+                && report
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("no subscription url"))
+                && state.workflow.local_source_for(&id).is_some()
+            {
+                let _ = state.workflow.sync_local_file(&id);
+                return state.workflow.reapply_override(&id);
+            }
+            report
         });
         request_tray_sync(handle);
         commands::notify_state_changed(handle);
@@ -1853,6 +1864,10 @@ pub(crate) fn request_quit(app: &AppHandle, exit_code: i32) {
 fn spawn_subscription_metadata_refresh(app: AppHandle) {
     std::thread::spawn(move || {
         let state = app.state::<AppState>();
+        let backfilled = state.workflow.backfill_local_source_metadata();
+        if backfilled > 0 {
+            let _ = app.emit("aether://profiles-updated", ());
+        }
         if state.workflow.refresh_subscription_metadata(true) > 0 {
             let _ = app.emit("aether://profiles-updated", ());
         }

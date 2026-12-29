@@ -556,10 +556,11 @@ pub struct SystemConnection {
     pub source: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct VpnProfileMetadata {
     pub id: String,
     pub name: String,
+    pub url: Option<String>,
     pub updated_at: Option<u64>,
     pub userinfo: Option<aether_core::profile::SubscriptionUserinfo>,
 }

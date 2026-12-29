@@ -558,11 +558,16 @@ pub fn flclash_profile_metadata(path: &std::path::Path) -> Result<Vec<crate::Vpn
                 return Err("无法只读打开 FlClash 配置资料".into());
             }
             let result = (|| {
-                let query = b"SELECT CAST(id AS TEXT), label, CAST(last_update_date AS TEXT), subscription_info FROM profiles LIMIT 1024\0";
+                let query_with_url = b"SELECT CAST(id AS TEXT), label, CAST(last_update_date AS TEXT), subscription_info, url FROM profiles LIMIT 1024\0";
+                let query_legacy = b"SELECT CAST(id AS TEXT), label, CAST(last_update_date AS TEXT), subscription_info FROM profiles LIMIT 1024\0";
                 let mut statement = std::ptr::null_mut();
-                if prepare(database, query.as_ptr(), -1, &mut statement, std::ptr::null_mut()) != 0 {
+                let has_url_col = if prepare(database, query_with_url.as_ptr(), -1, &mut statement, std::ptr::null_mut()) == 0 {
+                    true
+                } else if prepare(database, query_legacy.as_ptr(), -1, &mut statement, std::ptr::null_mut()) == 0 {
+                    false
+                } else {
                     return Err("无法读取 FlClash 配置资料".into());
-                }
+                };
                 let mut rows = Vec::new();
                 let result = loop {
                     match step(statement) {
@@ -576,9 +581,19 @@ pub fn flclash_profile_metadata(path: &std::path::Path) -> Result<Vec<crate::Vpn
                             if let Some(info) = &mut userinfo {
                                 if info.expire == Some(0) { info.expire = None; }
                             }
+                            let url = if has_url_col {
+                                column(4)
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                            } else {
+                                None
+                            };
                             rows.push(crate::VpnProfileMetadata {
-                                id: column(0).unwrap_or_default(), name: column(1).unwrap_or_default(),
-                                updated_at: column(2).and_then(|number| number.parse().ok()), userinfo,
+                                id: column(0).unwrap_or_default(),
+                                name: column(1).unwrap_or_default(),
+                                url,
+                                updated_at: column(2).and_then(|number| number.parse().ok()),
+                                userinfo,
                             });
                         }
                         101 => break Ok(rows),

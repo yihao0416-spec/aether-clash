@@ -131,7 +131,10 @@
     refreshing = true;
     const minSpin = new Promise((resolve) => setTimeout(resolve, 580));
     try {
-      await Promise.all([store.refreshProxies(), minSpin]);
+      await Promise.all([
+        store.refreshProxies().then(() => (!kernelUp ? store.refreshProxyPreview(store.proxyPreviewId, true) : undefined)),
+        minSpin,
+      ]);
     } finally {
       refreshing = false;
     }

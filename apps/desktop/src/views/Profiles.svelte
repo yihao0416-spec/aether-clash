@@ -221,12 +221,46 @@
     return true;
   }
 
+  async function refreshCardMeta(id: string, name: string): Promise<void> {
+    if (busyCardId || !!store.busy) return;
+    busyCardId = id;
+    const minSpin = new Promise((resolve) => setTimeout(resolve, 580));
+    try {
+      const [updated] = await Promise.all([api.refreshProfileMetadata(id), minSpin]);
+      if (updated) {
+        store.notify('ok', `已刷新「${name}」流量与订阅信息`, {
+          detail: '未切换当前正在使用的订阅',
+        });
+      } else {
+        store.notify('info', `「${name}」无远程订阅链接，未更新`);
+      }
+    } catch (e) {
+      store.notify('err', `刷新「${name}」失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      await store.refreshProfiles();
+      if (busyCardId === id) busyCardId = null;
+    }
+  }
+
   async function syncLocal(id: string): Promise<void> {
     if (!!store.busy || busyCardId) return;
     busyCardId = id;
     const minSpin = new Promise((resolve) => setTimeout(resolve, 580));
     try {
       const [r] = await Promise.all([api.syncLocalFile(id), minSpin]);
+      if (!r.error) {
+        await store.refreshProfiles();
+        const latest = store.profiles.find((p) => p.meta.id === id);
+        if (latest?.meta.url) {
+          const updated = await api.refreshProfileMetadata(id);
+          if (updated) {
+            store.notify('ok', `已刷新「${latest.meta.name}」流量与订阅信息`, {
+              detail: '已同步源订阅链接并更新最新流量余额',
+            });
+            return;
+          }
+        }
+      }
       afterLocalReport(r, 'VPN 配置同步');
     } catch (e) {
       store.notify('err', `VPN 配置同步失败：${e instanceof Error ? e.message : String(e)}`);
@@ -313,29 +347,7 @@
         let activeBadges: { label: string; ok: boolean; title?: string }[] | undefined;
 
         if (active) {
-          if (active.local_source) {
-            const sync = await api.syncLocalFile(active.meta.id);
-            if (sync.error) {
-              failCount += 1;
-              activeErr = sync.error;
-            } else if (
-              !sync.changed &&
-              !sync.pending &&
-              isProfileServing(active, store.status) &&
-              !active.local_source?.pending_version
-            ) {
-              okCount += 1;
-            } else {
-              const r = await api.reapplyProfile(active.meta.id);
-              store.lastReport = r;
-              activeBadges = r.outcome.gates.map((g) => ({ label: g.gate, ok: g.ok, title: g.detail }));
-              if (r.outcome.ok) okCount += 1;
-              else {
-                failCount += 1;
-                activeErr = r.error ?? '应用失败';
-              }
-            }
-          } else if (active.meta.url) {
+          if (active.meta.url) {
             const r = await api.refreshProfile(active.meta.id);
             store.lastReport = r;
             activeBadges = r.outcome.gates.map((g) => ({ label: g.gate, ok: g.ok, title: g.detail }));
@@ -344,23 +356,62 @@
               failCount += 1;
               activeErr = r.error ?? '刷新失败';
             }
+          } else if (active.local_source) {
+            const sync = await api.syncLocalFile(active.meta.id);
+            if (sync.error) {
+              failCount += 1;
+              activeErr = sync.error;
+            } else {
+              await store.refreshProfiles();
+              const latestActive = store.profiles.find((p) => p.meta.id === active.meta.id);
+              if (latestActive?.meta.url) {
+                const r = await api.refreshProfile(active.meta.id);
+                store.lastReport = r;
+                activeBadges = r.outcome.gates.map((g) => ({ label: g.gate, ok: g.ok, title: g.detail }));
+                if (r.outcome.ok) okCount += 1;
+                else {
+                  failCount += 1;
+                  activeErr = r.error ?? '刷新失败';
+                }
+              } else if (
+                !sync.changed &&
+                !sync.pending &&
+                isProfileServing(active, store.status) &&
+                !active.local_source?.pending_version
+              ) {
+                okCount += 1;
+              } else {
+                const r = await api.reapplyProfile(active.meta.id);
+                store.lastReport = r;
+                activeBadges = r.outcome.gates.map((g) => ({ label: g.gate, ok: g.ok, title: g.detail }));
+                if (r.outcome.ok) okCount += 1;
+                else {
+                  failCount += 1;
+                  activeErr = r.error ?? '应用失败';
+                }
+              }
+            }
           }
         }
 
         await Promise.allSettled(
           others.map(async (p) => {
-            if (p.local_source) {
-              try {
-                const sync = await api.syncLocalFile(p.meta.id);
-                if (sync.error) failCount += 1;
-                else okCount += 1;
-              } catch {
-                failCount += 1;
-              }
-            } else if (p.meta.url) {
+            if (p.meta.url) {
               try {
                 const updated = await api.refreshProfileMetadata(p.meta.id);
                 if (updated) okCount += 1;
+              } catch {
+                failCount += 1;
+              }
+            } else if (p.local_source) {
+              try {
+                const sync = await api.syncLocalFile(p.meta.id);
+                if (sync.error) {
+                  failCount += 1;
+                  return;
+                }
+                const metaUpdated = await api.refreshProfileMetadata(p.meta.id);
+                if (metaUpdated || !sync.error) okCount += 1;
               } catch {
                 failCount += 1;
               }
@@ -651,7 +702,7 @@
             </div>
           {:else}
             <div class="quota">
-              <span class="quota-text faint">{link ? '本地 VPN 同步' : '远程订阅'}</span>
+              <span class="quota-text faint">{p.meta.url ? '远程订阅' : link ? '本地 VPN 同步' : '本地配置'}</span>
               <div class="bar empty-bar"></div>
             </div>
           {/if}
@@ -665,28 +716,28 @@
 
           <div class="p-foot">
             <span class="faint meta-text ellipsis num">
-              {link ? '本地' : '订阅'} · {p.versions.length} 版本
+              {p.meta.url ? '订阅' : link ? '本地' : '手动'} · {p.versions.length} 版本
             </span>
             <span class="spacer"></span>
             <div class="foot-btns">
-              {#if link}
+              {#if p.meta.url}
                 <button
                   type="button"
                   class="icon-act"
-                  title="从本地文件同步新配置（生成待应用版本）"
-                  aria-label={`同步 ${p.meta.name}`}
-                  onclick={() => syncLocal(p.meta.id)}
+                  title={p.meta.active ? '刷新订阅与流量信息并热重载' : '刷新流量与订阅信息（不切换当前订阅）'}
+                  aria-label={`刷新 ${p.meta.name}`}
+                  onclick={() => (p.meta.active ? refresh(p.meta.id) : refreshCardMeta(p.meta.id, p.meta.name))}
                   disabled={!!store.busy || !!busyCardId}
                 >
                   <Icon name="refresh" size={13} class={busyCardId === p.meta.id ? 'spin' : ''} />
                 </button>
-              {:else if p.meta.url}
+              {:else if link}
                 <button
                   type="button"
                   class="icon-act"
-                  title={p.meta.active ? '刷新订阅并重新应用' : '刷新订阅（会切换并启用该订阅）'}
-                  aria-label={`刷新 ${p.meta.name}`}
-                  onclick={() => refresh(p.meta.id)}
+                  title={p.meta.active ? '刷新订阅与流量信息' : '同步本地配置并尝试刷新流量信息'}
+                  aria-label={`同步 ${p.meta.name}`}
+                  onclick={() => (p.meta.active ? refresh(p.meta.id) : syncLocal(p.meta.id))}
                   disabled={!!store.busy || !!busyCardId}
                 >
                   <Icon name="refresh" size={13} class={busyCardId === p.meta.id ? 'spin' : ''} />

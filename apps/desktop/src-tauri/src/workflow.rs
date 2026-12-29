@@ -247,7 +247,14 @@ impl Workflow {
         let meta = {
             let _guard = self.lock();
             match self.profiles.get(profile_id) {
-                Ok(Some(m)) => m,
+                Ok(Some(mut m)) => {
+                    if m.url.is_none() {
+                        if let Some(url) = self.backfill_profile_url_locked(&mut m) {
+                            m.url = Some(url);
+                        }
+                    }
+                    m
+                }
                 Ok(None) => return Err("profile does not exist".to_string()),
                 Err(e) => return Err(format!("{e}")),
             }
@@ -310,7 +317,14 @@ impl Workflow {
         let meta = {
             let _guard = self.lock();
             match self.profiles.get(profile_id) {
-                Ok(Some(m)) => m,
+                Ok(Some(mut m)) => {
+                    if m.url.is_none() {
+                        if let Some(url) = self.backfill_profile_url_locked(&mut m) {
+                            m.url = Some(url);
+                        }
+                    }
+                    m
+                }
                 Ok(None) => return fail(profile_id, "profile does not exist".to_string()),
                 Err(e) => return fail(profile_id, format!("{e}")),
             }
@@ -365,7 +379,9 @@ impl Workflow {
                 updated.update_suggested_name(fetched.suggested_name.as_deref());
                 if report.outcome.ok {
                     updated.updated_at = now_epoch_secs();
-                    updated.userinfo = fetched.userinfo.clone();
+                    if fetched.userinfo.is_some() {
+                        updated.userinfo = fetched.userinfo.clone();
+                    }
                     updated.last_error = None;
                     self.clear_stale_pending_link(profile_id);
                 } else if let Some(err) = &report.error {
@@ -578,20 +594,62 @@ impl Workflow {
         self.scan_vpn_discovery(discover_vpn_profiles_in(roots))
     }
 
-    fn scan_vpn_discovery(&self, discovery: VpnDiscovery) -> VpnScanReport {
+    /// Backfill missing subscription URLs, names, and newer userinfo for
+    /// locally discovered VPN profiles from their source client metadata
+    /// (FlClash `database.sqlite`, Clash Verge/Nyanpasu/Party/CFW `profiles.yaml`).
+    pub fn backfill_local_source_metadata(&self) -> usize {
         let _guard = self.lock();
-        let mut source_metadata = HashMap::new();
-        for candidate in &discovery.candidates {
-            if candidate.client == "FlClash" {
-                let root = Path::new(&candidate.source_root);
-                if let Some(database) = root.parent().map(|parent| parent.join("database.sqlite")) {
-                    source_metadata.entry(database).or_insert_with(|| None);
-                }
+        let Ok(existing) = self.profiles.list() else {
+            return 0;
+        };
+        let mut sqlite_cache = HashMap::new();
+        let mut yaml_cache = HashMap::new();
+        let mut updated = 0;
+        for mut meta in existing {
+            if meta.url.is_some() {
+                continue;
+            }
+            let Ok(Some(link)) = read_local_source_link(&self.profiles.profile_dir(&meta.id))
+            else {
+                continue;
+            };
+            let Some(source) = load_source_metadata_cached(
+                Path::new(&link.source_path),
+                &mut sqlite_cache,
+                &mut yaml_cache,
+            ) else {
+                continue;
+            };
+            if apply_vpn_source_metadata(&mut meta, &source, true)
+                && self.profiles.upsert(meta).is_ok()
+            {
+                updated += 1;
             }
         }
-        for (path, rows) in &mut source_metadata {
-            *rows = aether_sys::flclash_profile_metadata(path).ok();
+        updated
+    }
+
+    fn backfill_profile_url_locked(&self, meta: &mut ProfileMeta) -> Option<String> {
+        let link = read_local_source_link(&self.profiles.profile_dir(&meta.id))
+            .ok()
+            .flatten()?;
+        let mut sqlite_cache = HashMap::new();
+        let mut yaml_cache = HashMap::new();
+        let source = load_source_metadata_cached(
+            Path::new(&link.source_path),
+            &mut sqlite_cache,
+            &mut yaml_cache,
+        )?;
+        if apply_vpn_source_metadata(meta, &source, true) {
+            let _ = self.profiles.upsert(meta.clone());
         }
+        meta.url.clone()
+    }
+
+    fn scan_vpn_discovery(&self, discovery: VpnDiscovery) -> VpnScanReport {
+        let _guard = self.lock();
+        let mut sqlite_cache = HashMap::new();
+        let mut yaml_cache = HashMap::new();
         let existing = self.profiles.list().unwrap_or_default();
         let existing_ids: HashSet<String> = existing.iter().map(|meta| meta.id.clone()).collect();
         let mut linked_by_path: HashMap<String, (String, String)> = HashMap::new();
@@ -684,18 +742,15 @@ impl Workflow {
             }
 
             let mut name = name;
-            if let Some(source) = Path::new(&candidate.source_root).parent()
-                .and_then(|parent| source_metadata.get(&parent.join("database.sqlite")))
-                .and_then(Option::as_ref)
-                .and_then(|rows| rows.iter().find(|row| Path::new(&source_path).file_stem().and_then(|stem| stem.to_str()) == Some(row.id.as_str())))
-            {
+            if let Some(source) = load_source_metadata_cached(
+                Path::new(&source_path),
+                &mut sqlite_cache,
+                &mut yaml_cache,
+            ) {
                 if let Ok(Some(mut meta)) = self.profiles.get(&profile_id) {
-                    let previous = meta.clone();
-                    meta.update_suggested_name(Some(&source.name));
-                    if source.userinfo.is_some() { meta.userinfo = source.userinfo.clone(); }
-                    if let Some(updated_at) = source.updated_at { meta.updated_at = updated_at; }
+                    let changed = apply_vpn_source_metadata(&mut meta, &source, true);
                     name = meta.name.clone();
-                    if previous != meta && self.profiles.upsert(meta).is_ok() {
+                    if changed && self.profiles.upsert(meta).is_ok() {
                         report.metadata_updated += 1;
                     }
                 }
@@ -769,7 +824,23 @@ impl Workflow {
             Ok(None) => link.source_path.clone(),
             Err(e) => return local_fail(profile_id, format!("{e}")),
         };
-        self.import_local_bytes(profile_id, &name, &source_path, &bytes)
+        let report = self.import_local_bytes(profile_id, &name, &source_path, &bytes);
+        if report.error.is_none() {
+            let mut sqlite_cache = HashMap::new();
+            let mut yaml_cache = HashMap::new();
+            if let Some(source) = load_source_metadata_cached(
+                Path::new(&source_path),
+                &mut sqlite_cache,
+                &mut yaml_cache,
+            ) {
+                if let Ok(Some(mut meta)) = self.profiles.get(profile_id) {
+                    if apply_vpn_source_metadata(&mut meta, &source, true) {
+                        let _ = self.profiles.upsert(meta);
+                    }
+                }
+            }
+        }
+        report
     }
 
     fn import_local_bytes(
@@ -1683,6 +1754,172 @@ fn fail(profile_id: &str, error: String) -> UpdateReport {
         },
         error: Some(error),
     }
+}
+
+fn apply_vpn_source_metadata(
+    meta: &mut ProfileMeta,
+    source: &aether_sys::VpnProfileMetadata,
+    refresh_userinfo: bool,
+) -> bool {
+    let previous = meta.clone();
+    if meta.url.is_none() {
+        if let Some(raw_url) = source.url.as_deref() {
+            if let Ok(valid) = validate_subscription_url(raw_url) {
+                meta.url = Some(valid);
+            }
+        }
+    }
+    if !source.name.trim().is_empty() {
+        meta.update_suggested_name(Some(&source.name));
+    }
+    if let Some(ui) = &source.userinfo {
+        let source_ts = source.updated_at.unwrap_or(0);
+        if meta.userinfo.is_none() || (refresh_userinfo && source_ts >= meta.updated_at) {
+            meta.userinfo = Some(ui.clone());
+            if source_ts > meta.updated_at {
+                meta.updated_at = source_ts;
+            }
+        }
+    }
+    previous != *meta
+}
+
+fn parse_verge_profiles_yaml(
+    path: &Path,
+) -> Option<Vec<(Option<String>, aether_sys::VpnProfileMetadata)>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let doc: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
+    let items = doc.get("items")?.as_sequence()?;
+    let mut rows = Vec::new();
+    for item in items {
+        let file = item
+            .get("file")
+            .and_then(serde_yaml::Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let id = item
+            .get("uid")
+            .or_else(|| item.get("id"))
+            .and_then(serde_yaml::Value::as_str)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let name = item
+            .get("name")
+            .and_then(serde_yaml::Value::as_str)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let url = item
+            .get("url")
+            .and_then(serde_yaml::Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let updated_at = item.get("updated").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        });
+        let updated_at = updated_at.map(|ts| if ts > 10_000_000_000 { ts / 1000 } else { ts });
+        let userinfo = item.get("extra").and_then(|extra| {
+            let num = |k: &str| -> Option<u64> {
+                extra.get(k).and_then(|v| {
+                    v.as_u64().or_else(|| {
+                        let f = v.as_f64()?;
+                        if f.is_finite() && f >= 0.0 && f <= (u64::MAX as f64) {
+                            Some(f.round() as u64)
+                        } else {
+                            None
+                        }
+                    })
+                })
+            };
+            let upload = num("upload");
+            let download = num("download");
+            let total = num("total");
+            let expire = num("expire").filter(|&n| n != 0);
+            if upload.is_some() || download.is_some() || total.is_some() || expire.is_some() {
+                Some(aether_core::profile::SubscriptionUserinfo {
+                    upload,
+                    download,
+                    total,
+                    expire,
+                })
+            } else {
+                None
+            }
+        });
+        rows.push((
+            file,
+            aether_sys::VpnProfileMetadata {
+                id,
+                name,
+                url,
+                updated_at,
+                userinfo,
+            },
+        ));
+    }
+    Some(rows)
+}
+
+fn load_source_metadata_cached(
+    source_path: &Path,
+    sqlite_cache: &mut HashMap<PathBuf, Option<Vec<aether_sys::VpnProfileMetadata>>>,
+    yaml_cache: &mut HashMap<PathBuf, Option<Vec<(Option<String>, aether_sys::VpnProfileMetadata)>>>,
+) -> Option<aether_sys::VpnProfileMetadata> {
+    let stem = source_path.file_stem().and_then(|s| s.to_str())?;
+    let file_name = source_path.file_name().and_then(|s| s.to_str());
+    let profiles_dir = source_path.parent()?;
+    let client_dir = profiles_dir.parent();
+
+    // 1. FlClash database.sqlite
+    if let Some(parent) = client_dir {
+        let db_path = parent.join("database.sqlite");
+        let rows = sqlite_cache
+            .entry(db_path.clone())
+            .or_insert_with(|| {
+                if db_path.is_file() {
+                    aether_sys::flclash_profile_metadata(&db_path).ok()
+                } else {
+                    None
+                }
+            });
+        if let Some(rows) = rows.as_ref() {
+            if let Some(hit) = rows.iter().find(|row| row.id == stem) {
+                return Some(hit.clone());
+            }
+        }
+    }
+
+    // 2. Clash Verge / Nyanpasu / Mihomo Party / CFW profiles.yaml / profile.yaml
+    let mut candidates = Vec::new();
+    for dir in [Some(profiles_dir), client_dir].into_iter().flatten() {
+        candidates.push(dir.join("profiles.yaml"));
+        candidates.push(dir.join("profile.yaml"));
+    }
+    for yaml_path in candidates {
+        let rows = yaml_cache
+            .entry(yaml_path.clone())
+            .or_insert_with(|| {
+                if yaml_path.is_file() {
+                    parse_verge_profiles_yaml(&yaml_path)
+                } else {
+                    None
+                }
+            });
+        if let Some(rows) = rows.as_ref() {
+            if let Some((_, hit)) = rows.iter().find(|(file, row)| {
+                (!row.id.is_empty() && row.id == stem)
+                    || (file.is_some() && file.as_deref() == file_name)
+                    || file
+                        .as_deref()
+                        .and_then(|f| Path::new(f).file_stem().and_then(|s| s.to_str()))
+                        == Some(stem)
+            }) {
+                return Some(hit.clone());
+            }
+        }
+    }
+
+    None
 }
 
 fn local_fail(profile_id: &str, error: String) -> LocalImportReport {
@@ -3560,6 +3797,89 @@ mod tests {
             wf.has_usable_profile_for_autostart(),
             "adopted profile with usable source should allow launch auto-start"
         );
+    }
+
+    #[test]
+    fn local_source_metadata_backfills_url_and_userinfo_across_paths() {
+        let (tmp, wf) = local_workflow("backfill-meta");
+        let client_dir = tmp.path().join("verge");
+        let profiles_dir = client_dir.join("profiles");
+        fs::create_dir_all(&profiles_dir).unwrap();
+        let src_yaml = profiles_dir.join("item123.yaml");
+        fs::write(&src_yaml, clash_with_node("n1")).unwrap();
+        fs::write(
+            client_dir.join("profiles.yaml"),
+            r#"items:
+  - uid: item123
+    name: 示例机场
+    file: item123.yaml
+    url: https://sub.example.com/api/v1?token=abc
+    updated: 1800000000
+    extra:
+      upload: 100
+      download: 200
+      total: 1000
+      expire: 0
+"#,
+        )
+        .unwrap();
+
+        let imp = wf.import_local_file("p-local", "VPN item123", src_yaml.to_str().unwrap());
+        assert!(imp.error.is_none(), "{imp:?}");
+        assert_eq!(wf.profiles.get("p-local").unwrap().unwrap().url, None);
+
+        // 1. Backfill recovers URL, name, and userinfo (with expire=0 normalized to None).
+        assert_eq!(wf.backfill_local_source_metadata(), 1);
+        let meta = wf.profiles.get("p-local").unwrap().unwrap();
+        assert_eq!(meta.url.as_deref(), Some("https://sub.example.com/api/v1?token=abc"));
+        let ui = meta.userinfo.expect("userinfo backfilled");
+        assert_eq!((ui.upload, ui.download, ui.total, ui.expire), (Some(100), Some(200), Some(1000), None));
+
+        // 2. sync_local_file updates newer userinfo even when YAML bytes are unchanged.
+        fs::write(
+            client_dir.join("profiles.yaml"),
+            r#"items:
+  - uid: item123
+    name: 示例机场
+    file: item123.yaml
+    url: https://sub.example.com/api/v1?token=abc
+    updated: 1800000100
+    extra:
+      upload: 300
+      download: 400
+      total: 1000
+      expire: 1900000000
+"#,
+        )
+        .unwrap();
+        let sync = wf.sync_local_file("p-local");
+        assert!(sync.error.is_none() && !sync.changed);
+        let meta2 = wf.profiles.get("p-local").unwrap().unwrap();
+        let ui2 = meta2.userinfo.as_ref().expect("userinfo updated on unchanged yaml");
+        assert_eq!((ui2.upload, ui2.download, ui2.expire), (Some(300), Some(400), Some(1_900_000_000)));
+
+        // 3. refresh_profile_metadata backfills URL automatically if cleared.
+        let mut cleared = meta2.clone();
+        cleared.url = None;
+        wf.profiles.upsert(cleared).unwrap();
+        let getter = StaticGetter {
+            body: clash_with_node("n1").into_bytes(),
+            userinfo: Some("upload=500; download=600; total=2000; expire=0"),
+        };
+        assert!(wf.refresh_profile_metadata("p-local", &getter).unwrap());
+        let meta3 = wf.profiles.get("p-local").unwrap().unwrap();
+        assert_eq!(meta3.url.as_deref(), Some("https://sub.example.com/api/v1?token=abc"));
+        assert_eq!(meta3.userinfo.as_ref().and_then(|u| u.total), Some(2000));
+        assert_eq!(meta3.userinfo.as_ref().and_then(|u| u.expire), None);
+
+        // 4. refresh_profile preserves existing userinfo when server omits header.
+        let no_hdr_getter = StaticGetter {
+            body: clash_with_node("n1").into_bytes(),
+            userinfo: None,
+        };
+        let _ = wf.refresh_profile("p-local", &no_hdr_getter, None);
+        let meta4 = wf.profiles.get("p-local").unwrap().unwrap();
+        assert_eq!(meta4.userinfo.as_ref().and_then(|u| u.total), Some(2000));
     }
 
 }
