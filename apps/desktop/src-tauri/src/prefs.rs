@@ -16,10 +16,11 @@ use serde::{Deserialize, Serialize};
 pub const PREFS_FILE: &str = "app_prefs.json";
 
 /// Action to take when the main window is closed.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CloseAction {
     /// Ask the user every time.
+    #[default]
     Ask,
     /// Minimize to system tray.
     Tray,
@@ -27,26 +28,15 @@ pub enum CloseAction {
     Exit,
 }
 
-impl Default for CloseAction {
-    fn default() -> Self {
-        CloseAction::Ask
-    }
-}
-
 /// Visual style of the collapsed desktop floating widget.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FloatingStyle {
     /// Default circular translucent liquid crystal sphere (76×76).
+    #[default]
     Orb,
     /// Horizontal glowing cat-ear dual-speed monitor capsule (146×80).
     Cat,
-}
-
-impl Default for FloatingStyle {
-    fn default() -> Self {
-        FloatingStyle::Orb
-    }
 }
 
 /// Persisted position and size of the main window (physical pixels).
@@ -168,36 +158,7 @@ pub fn prefs_path(data_root: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    static TEST_SEQ: AtomicU32 = AtomicU32::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "aether-desktop-test-{}-{}-{}",
-                std::process::id(),
-                tag,
-                n
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("create temp dir");
-            TempDir(dir)
-        }
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::temp_dir::TempDir;
 
     #[test]
     fn round_trips_prefs() {

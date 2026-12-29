@@ -1,8 +1,10 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 
-use aether_core::profile::render::{render, try_base64_decode, RenderInput, RuntimeSettings};
+use aether_core::profile::render::{
+    render_document, try_base64_decode, RenderInput, RuntimeSettings,
+};
 use aether_core::profile::{ProfileManager, MAX_LOCAL_CONFIG_BYTES};
 use serde::Serialize;
 use serde_yaml::Value;
@@ -49,15 +51,13 @@ fn load_config(workflow: &Workflow, id: &str) -> Result<(String, Value), String>
         return Ok((String::new(), Value::Null));
     };
     let overlay = workflow.profiles.read_override(id).map_err(|_| "无法读取配置覆写")?;
-    let rendered = render(&RenderInput {
+    let mut config = render_document(&RenderInput {
         profile_id: id,
         version_dir: &version.dir_name(),
         source: &source,
         override_yaml: overlay.as_deref(),
         runtime: &RuntimeSettings::default(),
     }).map_err(|_| "无法解析已保存的订阅配置")?;
-    let mut config: Value = serde_yaml::from_slice(&rendered.final_yaml)
-        .map_err(|_| "无法解析已保存的订阅配置")?;
     config.apply_merge().map_err(|_| "无法展开订阅中的 YAML 合并字段")?;
     Ok((version.to_string(), config))
 }
@@ -164,8 +164,8 @@ fn build_preview(config: &Value, data_root: &Path) -> ProxyPreview {
     let mut missing_providers = false;
     let root = data_root.canonicalize().ok();
     let inline = nodes(config);
-    let inline_names: Vec<_> = inline.iter().map(|(name, _)| name.clone()).collect();
-    let mut providers = HashMap::new();
+    let mut inline_names: Vec<_> = inline.iter().map(|(name, _)| name.clone()).collect();
+    let mut providers = BTreeMap::new();
     let mut all_nodes = inline;
     if let Some(sources) = config.get("proxy-providers").and_then(Value::as_mapping) {
         for (key, provider) in sources {
@@ -204,6 +204,7 @@ fn build_preview(config: &Value, data_root: &Path) -> ProxyPreview {
     // names in config order.
     let mut global = vec!["DIRECT".to_owned(), "REJECT".to_owned()];
     global.extend(inline_names.iter().cloned());
+    inline_names.sort_unstable();
     let mut group_names = Vec::new();
     for group in config.get("proxy-groups").and_then(Value::as_sequence).into_iter().flatten() {
         let Some(name) = group.get("name").and_then(Value::as_str) else { continue };
@@ -214,16 +215,12 @@ fn build_preview(config: &Value, data_root: &Path) -> ProxyPreview {
         let include_all = group.get("include-all").and_then(Value::as_bool).unwrap_or(false);
         if include_all || group.get("include-all-proxies").and_then(Value::as_bool) == Some(true) {
             // Mihomo passes AllProxies after slices.Sort into ParseProxyGroup.
-            let mut sorted_proxies = inline_names.clone();
-            sorted_proxies.sort();
-            members.extend(sorted_proxies);
+            members.extend(inline_names.iter().cloned());
         }
         if include_all || group.get("include-all-providers").and_then(Value::as_bool) == Some(true) {
             // Mihomo sorts AllProviders and `getProviders` preserves that order.
-            let mut provider_names: Vec<_> = providers.keys().copied().collect();
-            provider_names.sort_unstable();
-            for provider in provider_names {
-                members.extend(providers[provider].iter().cloned());
+            for names in providers.values() {
+                members.extend(names.iter().cloned());
             }
         } else {
             for provider in strings(group.get("use")) {

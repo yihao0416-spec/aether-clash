@@ -1,5 +1,6 @@
 // Pure profile/kernel state predicates and testable profile lifecycle flows.
-// Only type imports so Node's test runner can load this module directly.
+import { slugifyId } from './format.ts';
+import { isPendingDiscovered } from './profile-filter.ts';
 
 import type {
   CoreStatus,
@@ -83,16 +84,6 @@ export function hasUsableVersion(p: ProfileSummary): boolean {
   return !!p.queued_version || !!p.last_good || !!p.local_source?.pending_version;
 }
 
-function isPendingDiscoveredLocal(p: ProfileSummary): boolean {
-  return (
-    p.local_source !== null &&
-    !p.local_source.adopted &&
-    !p.meta.active &&
-    p.last_good === null &&
-    p.local_source.applied_version === null
-  );
-}
-
 /**
  * Pick the profile `kernelStart` should start:
  * usable active profile → usable own profile (not an unadopted discovery) →
@@ -102,7 +93,7 @@ export function pickKernelStartProfile(profiles: ProfileSummary[]): ProfileSumma
   const usable = profiles.filter(hasUsableVersion);
   return (
     usable.find((p) => p.meta.active) ??
-    usable.find((p) => !isPendingDiscoveredLocal(p)) ??
+    usable.find((p) => !isPendingDiscovered(p)) ??
     usable[0] ??
     null
   );
@@ -113,7 +104,7 @@ export function pickKernelStartProfile(profiles: ProfileSummary[]): ProfileSumma
  * unadopted auto-discovered VPN config just because it happens to be first.
  */
 export function pickDisplayProfile(profiles: ProfileSummary[]): ProfileSummary | null {
-  return profiles.find((p) => p.meta.active) ?? profiles.find((p) => !isPendingDiscoveredLocal(p)) ?? null;
+  return profiles.find((p) => p.meta.active) ?? profiles.find((p) => !isPendingDiscovered(p)) ?? null;
 }
 
 function nextStepHint(status: CoreStatus | null | undefined): { text: string; detail: string } {
@@ -130,26 +121,6 @@ function nextStepHint(status: CoreStatus | null | undefined): { text: string; de
     text: '内核未运行',
     detail: '点击电源键启动内核，并在仪表盘开启「系统代理」或「虚拟网卡」后即可使用代理。',
   };
-}
-
-function defaultMakeId(name: string, existingIds: string[]): string {
-  const base =
-    name
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 24)
-      .replace(/-+$/g, '') || 'p';
-  const taken = new Set(existingIds);
-  const stamp = Date.now().toString(36);
-  for (let i = 0; i < 100; i += 1) {
-    const rand = Math.floor(Math.random() * 36 ** 5)
-      .toString(36)
-      .padStart(5, '0');
-    const id = `${base}-${stamp}-${rand}`.slice(0, 64);
-    if (!taken.has(id)) return id;
-  }
-  return `${base}-${stamp}-${Date.now().toString(36)}`.slice(0, 64);
 }
 
 export interface ProfileActionDeps {
@@ -228,7 +199,7 @@ export function hasActivePendingLocalUpdate(
 }
 
 export function createProfileActions(deps: ProfileActionDeps) {
-  const makeId = deps.makeId ?? defaultMakeId;
+  const makeId = deps.makeId ?? slugifyId;
 
   async function refreshAll(): Promise<void> {
     await Promise.all([deps.refreshProfiles(), deps.refreshStatus()]);
@@ -236,7 +207,6 @@ export function createProfileActions(deps: ProfileActionDeps) {
 
   /** Notify an applied UpdateReport with explicit next-step guidance. */
   function notifyApplied(r: UpdateReport, label: string, displayName: string): void {
-    deps.setLastReport(r);
     if (!r.outcome.ok) {
       deps.notify('err', `${label}失败`, {
         detail: reportError(r, '未知错误'),
@@ -263,55 +233,61 @@ export function createProfileActions(deps: ProfileActionDeps) {
     }
   }
 
-  async function importUrlProfile(input: {
-    name: string;
-    url: string;
-    userAgent?: string;
-  }): Promise<boolean> {
+  async function importProfile(
+    name: string,
+    label: '订阅导入' | '粘贴导入',
+    save: (id: string) => Promise<UpdateReport>,
+  ): Promise<boolean> {
+    const success = await deps.runExclusive(label, async () => {
+      const existing = deps.getProfiles().map((p) => p.meta.id);
+      const id = makeId(name, existing);
+      if (existing.includes(id)) {
+        deps.notify('err', '配置 ID 已存在，请重试');
+        return false;
+      }
+      let report: UpdateReport | null = null;
+      let error: string | null = null;
+      try {
+        report = await save(id);
+      } catch (e) {
+        error = errMessage(e);
+      }
+      if (report) deps.setLastReport(report);
+      if (report?.outcome.ok) {
+        await refreshAll();
+        const finalName = deps.getProfiles().find((p) => p.meta.id === id)?.meta.name ?? name;
+        notifyApplied(report, label, finalName);
+        return true;
+      }
+      const fromUrl = label === '订阅导入';
+      const fallback = fromUrl ? '拉取或校验失败' : '配置解析或校验失败';
+      let detail = fromUrl ? '已清理未成功的导入记录，请检查链接或网络后重试'
+        : '已清理未成功的导入记录，请检查 YAML / 节点链接格式后重试';
+      try {
+        await deps.api.removeProfile(id);
+      } catch (e) {
+        detail = '导入记录未能清理：' + errMessage(e);
+      }
+      await refreshAll();
+      deps.notify('err', label + '失败：' + (error ?? reportError(report, fallback)), {
+        detail, badges: report ? reportBadges(report) : undefined, durationMs: 6500,
+      });
+      return false;
+    });
+    return success === true;
+  }
+
+  async function importUrlProfile(input: { name: string; url: string; userAgent?: string }): Promise<boolean> {
     const url = input.url.trim();
     const name = input.name.trim() || '订阅';
-    const userAgent = input.userAgent?.trim() || null;
     if (!url) {
       deps.notify('err', '请输入订阅链接');
       return false;
     }
-    const id = makeId(name, deps.getProfiles().map((p) => p.meta.id));
-    const result = await deps.runExclusive('订阅导入', async () => {
-      let r: UpdateReport | null = null;
-      let failure: string | null = null;
-      try {
-        await deps.api.saveProfile(id, name, url, userAgent);
-        r = await deps.api.refreshProfile(id);
-      } catch (e) {
-        failure = errMessage(e);
-      }
-      if (r) deps.setLastReport(r);
-      const ok = !failure && !!r?.outcome.ok;
-      if (!ok) {
-        await deps.api.removeProfile(id).catch(() => {});
-      }
-      await refreshAll();
-      if (!ok) {
-        return {
-          ok: false as const,
-          error: failure ?? reportError(r, '拉取或校验失败'),
-          report: r,
-        };
-      }
-      return { ok: true as const, report: r as UpdateReport };
+    return importProfile(name, '订阅导入', async (id) => {
+      await deps.api.saveProfile(id, name, url, input.userAgent?.trim() || null);
+      return deps.api.refreshProfile(id);
     });
-    if (!result) return false; // exclusive gate refused: no side effects happened
-    if (!result.ok) {
-      deps.notify('err', `订阅导入失败：${result.error}`, {
-        detail: '已清理未成功的导入记录，原有订阅不受影响；请检查链接或网络后重试',
-        badges: result.report ? reportBadges(result.report) : undefined,
-        durationMs: 6500,
-      });
-      return false;
-    }
-    const finalName = deps.getProfiles().find((p) => p.meta.id === id)?.meta.name ?? name;
-    notifyApplied(result.report, '订阅导入', finalName);
-    return true;
   }
 
   async function importPastedProfile(input: { name: string; content: string }): Promise<boolean> {
@@ -321,42 +297,21 @@ export function createProfileActions(deps: ProfileActionDeps) {
       deps.notify('err', '请粘贴订阅内容（Clash YAML / Base64 / 节点链接）');
       return false;
     }
-    const id = makeId(name || 'paste', deps.getProfiles().map((p) => p.meta.id));
-    const result = await deps.runExclusive('粘贴导入', async () => {
-      let r: UpdateReport | null = null;
-      let failure: string | null = null;
+    return importProfile(name, '粘贴导入', (id) => deps.api.importPasted(id, name, content));
+  }
+
+  async function applyAndRefresh(label: string, apply: () => Promise<UpdateReport>) {
+    return deps.runExclusive(label, async () => {
       try {
-        r = await deps.api.importPasted(id, name, content);
+        const report = await apply();
+        deps.setLastReport(report);
+        return { report, error: null };
       } catch (e) {
-        failure = errMessage(e);
+        return { report: null, error: errMessage(e) };
+      } finally {
+        await refreshAll();
       }
-      if (r) deps.setLastReport(r);
-      const ok = !failure && !!r?.outcome.ok;
-      if (!ok) {
-        await deps.api.removeProfile(id).catch(() => {});
-      }
-      await refreshAll();
-      if (!ok) {
-        return {
-          ok: false as const,
-          error: failure ?? reportError(r, '配置解析或校验失败'),
-          report: r,
-        };
-      }
-      return { ok: true as const, report: r as UpdateReport };
     });
-    if (!result) return false;
-    if (!result.ok) {
-      deps.notify('err', `粘贴导入失败：${result.error}`, {
-        detail: '已清理未成功的导入记录，原有订阅不受影响；请检查 YAML / 节点链接格式后重试',
-        badges: result.report ? reportBadges(result.report) : undefined,
-        durationMs: 6500,
-      });
-      return false;
-    }
-    const finalName = deps.getProfiles().find((p) => p.meta.id === id)?.meta.name ?? name;
-    notifyApplied(result.report, '粘贴导入', finalName);
-    return true;
   }
 
   async function switchProfileById(id: string): Promise<boolean> {
@@ -384,28 +339,14 @@ export function createProfileActions(deps: ProfileActionDeps) {
       return false;
     }
 
-    const res = await deps.runExclusive('切换订阅', async () => {
-      let r: UpdateReport | null = null;
-      let failure: string | null = null;
-      try {
-        r = await deps.api.switchProfile(id);
-      } catch (e) {
-        failure = errMessage(e);
-      }
-      if (r) deps.setLastReport(r);
-      await refreshAll();
-      return { r, failure };
-    });
+    const res = await applyAndRefresh('切换订阅', () => deps.api.switchProfile(id));
     if (!res) return false;
-    if (res.failure) {
-      deps.notify('err', `切换订阅失败：${res.failure}`, { durationMs: 6500 });
+    if (!res.report) {
+      deps.notify('err', '切换订阅失败：' + res.error, { durationMs: 6500 });
       return false;
     }
-    if (res.r) {
-      notifyApplied(res.r, `切换到「${p.meta.name}」`, p.meta.name);
-      return res.r.outcome.ok;
-    }
-    return false;
+    notifyApplied(res.report, '切换到「' + p.meta.name + '」', p.meta.name);
+    return res.report.outcome.ok;
   }
 
   /** Refresh/reload a profile by its source (prefer URL for live traffic balance). */
@@ -417,41 +358,29 @@ export function createProfileActions(deps: ProfileActionDeps) {
       return false;
     }
 
-    async function refreshViaUrl(wasActive: boolean): Promise<boolean> {
-      const res = await deps.runExclusive('刷新订阅', async () => {
-        try {
-          const r = await deps.api.refreshProfile(id);
-          deps.setLastReport(r);
-          await refreshAll();
-          return { r, failure: null as string | null };
-        } catch (e) {
-          await refreshAll();
-          return { r: null, failure: errMessage(e) };
-        }
-      });
+    if (p.meta.url) {
+      const wasActive = p.meta.active;
+      const res = await applyAndRefresh('刷新订阅', () => deps.api.refreshProfile(id));
       if (!res) return false;
-      if (res.failure || !res.r) {
-        deps.notify('err', `刷新「${p!.meta.name}」失败：${res.failure ?? '未知错误'}`);
+      const { report } = res;
+      const label = '刷新「' + p.meta.name + '」';
+      if (!report) {
+        deps.notify('err', label + '失败：' + res.error);
         return false;
       }
-      if (res.r.outcome.ok && !wasActive && isKernelServing(deps.getStatus())) {
-        deps.setLastReport(res.r);
-        const step = nextStepHint(deps.getStatus());
+      const status = deps.getStatus();
+      if (report.outcome.ok && !wasActive && isKernelServing(status)) {
+        const step = nextStepHint(status);
+        const engaged = isProxyEngaged(status);
         deps.notify(
-          isProxyEngaged(deps.getStatus()) ? 'ok' : 'info',
-          isProxyEngaged(deps.getStatus())
-            ? `已刷新并切换到「${p!.meta.name}」`
-            : `已刷新并应用「${p!.meta.name}」（${step.text}）`,
-          { detail: step.detail, badges: reportBadges(res.r) },
+          engaged ? 'ok' : 'info',
+          engaged ? '已刷新并切换到「' + p.meta.name + '」' : '已刷新并应用「' + p.meta.name + '」（' + step.text + '）',
+          { detail: step.detail, badges: reportBadges(report) },
         );
-        return true;
+      } else {
+        notifyApplied(report, label, p.meta.name);
       }
-      notifyApplied(res.r, `刷新「${p!.meta.name}」`, p!.meta.name);
-      return res.r.outcome.ok;
-    }
-
-    if (p.meta.url) {
-      return refreshViaUrl(p.meta.active);
+      return report.outcome.ok;
     }
 
     if (p.local_source) {
@@ -514,24 +443,14 @@ export function createProfileActions(deps: ProfileActionDeps) {
       });
       return false;
     }
-    const res = await deps.runExclusive(label, async () => {
-      try {
-        const r = await deps.api.reapplyProfile(id);
-        deps.setLastReport(r);
-        await refreshAll();
-        return { r, failure: null as string | null };
-      } catch (e) {
-        await refreshAll();
-        return { r: null, failure: errMessage(e) };
-      }
-    });
+    const res = await applyAndRefresh(label, () => deps.api.reapplyProfile(id));
     if (!res) return false;
-    if (res.failure || !res.r) {
-      deps.notify('err', `${label}失败：${res.failure ?? '未知错误'}`);
+    if (!res.report) {
+      deps.notify('err', label + '失败：' + res.error);
       return false;
     }
-    notifyApplied(res.r, label, name);
-    return res.r.outcome.ok;
+    notifyApplied(res.report, label, name);
+    return res.report.outcome.ok;
   }
 
   async function adoptById(id: string, name: string): Promise<boolean> {

@@ -4,6 +4,7 @@
 
 import {
   DEFAULT_THEME,
+  THEME_OPTIONS,
   deriveTonal,
   sanitizeTheme,
   type BorderStyle,
@@ -17,6 +18,7 @@ import {
 
 export {
   DEFAULT_THEME,
+  THEME_OPTIONS,
   LIGHT_MAX_SATURATION,
   THEME_PRESETS,
   contrast,
@@ -63,15 +65,7 @@ class ThemeController {
     try {
       // An unparseable or foreign payload sanitizes to the defaults; an older
       // payload keeps its known fields and gets defaults for the new ones.
-      const saved = sanitizeTheme(JSON.parse(raw));
-      this.mode = saved.mode;
-      this.seed = saved.seed;
-      this.pureBlack = saved.pureBlack;
-      this.borderStyle = saved.borderStyle;
-      this.cardRadius = saved.cardRadius;
-      this.density = saved.density;
-      this.fontSize = saved.fontSize;
-      this.motion = saved.motion;
+      Object.assign(this, sanitizeTheme(JSON.parse(raw)));
     } catch {
       /* corrupt payload → keep defaults */
     }
@@ -115,8 +109,9 @@ class ThemeController {
     this.storageHandler = null;
   }
 
-  setMode(mode: ThemeMode): void {
-    this.mode = mode;
+  setOption(key: keyof typeof THEME_OPTIONS, value: string): void {
+    if (!Object.hasOwn(THEME_OPTIONS[key], value)) return;
+    Object.assign(this, { [key]: value });
     this.commit();
   }
 
@@ -132,41 +127,9 @@ class ThemeController {
     this.commit();
   }
 
-  setBorderStyle(v: BorderStyle): void {
-    this.borderStyle = v;
-    this.commit();
-  }
-
-  setCardRadius(v: CardRadius): void {
-    this.cardRadius = v;
-    this.commit();
-  }
-
-  setDensity(v: Density): void {
-    this.density = v;
-    this.commit();
-  }
-
-  setFontSize(v: FontSize): void {
-    this.fontSize = v;
-    this.commit();
-  }
-
-  setMotion(v: Motion): void {
-    this.motion = v;
-    this.commit();
-  }
-
   /** Back to the defaults — including `mode: 'auto'` (follow the system). */
   reset(): void {
-    this.mode = DEFAULT_THEME.mode;
-    this.seed = DEFAULT_THEME.seed;
-    this.pureBlack = DEFAULT_THEME.pureBlack;
-    this.borderStyle = DEFAULT_THEME.borderStyle;
-    this.cardRadius = DEFAULT_THEME.cardRadius;
-    this.density = DEFAULT_THEME.density;
-    this.fontSize = DEFAULT_THEME.fontSize;
-    this.motion = DEFAULT_THEME.motion;
+    Object.assign(this, DEFAULT_THEME);
     this.commit();
   }
 

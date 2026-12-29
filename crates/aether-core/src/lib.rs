@@ -27,6 +27,10 @@ pub mod profile;
 pub mod redact;
 pub mod state;
 
+#[cfg(test)]
+#[path = "../../../tests/support/temp_dir.rs"]
+mod temp_dir;
+
 /// Version of the core crate (exposed to the UI as `core_version`).
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 

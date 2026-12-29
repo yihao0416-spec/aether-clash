@@ -16,17 +16,16 @@
 //! The caller (`commands::kernel_update`) restarts a running kernel afterwards
 //! and restores the previous path if that restart fails.
 
-use std::io::Read;
 use std::path::PathBuf;
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
 use aether_core::hash::sha256_hex;
-use aether_sys::WinHttpGet;
 
 use crate::kernel::KernelManager;
 use crate::paths;
+use crate::update_archive::{normalize_sha256, parse_zip_entries, read_zip_entry, Release, ZipEntry};
 
 /// GitHub "latest release" endpoint for mihomo.
 pub const RELEASES_LATEST: &str = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest";
@@ -165,7 +164,7 @@ fn http_get_for(
     km: &KernelManager,
     url: &str,
     timeout_ms: u32,
-) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+) -> Result<(u16, Vec<u8>), String> {
     let headers = vec![
         ("User-Agent".to_string(), "AetherClash/0.1".to_string()),
         (
@@ -173,29 +172,9 @@ fn http_get_for(
             "application/vnd.github+json".to_string(),
         ),
     ];
-    let getter = WinHttpGet;
     let proxy = (km.active_kernel() != crate::kernel::ActiveKernel::None)
         .then(|| format!("127.0.0.1:{}", km.mixed_port()));
-    let should_fallback = |res: &Result<(u16, Vec<(String, String)>, Vec<u8>), String>| {
-        matches!(res, Err(_) | Ok((502 | 503 | 504, _, _)))
-    };
-    let first = match proxy.as_deref() {
-        Some(p) => getter.get_raw_capped_via(url, &headers, timeout_ms, MAX_ARCHIVE_BYTES, Some(p)),
-        None => getter.get_raw_capped(url, &headers, timeout_ms, MAX_ARCHIVE_BYTES),
-    };
-    if !should_fallback(&first) {
-        return first;
-    }
-    let second =
-        getter.get_raw_direct_capped(url, &headers, timeout_ms.min(8_000), MAX_ARCHIVE_BYTES);
-    if !should_fallback(&second) {
-        return second;
-    }
-    match (first, second) {
-        (_, Ok(ok)) => Ok(ok),
-        (Ok(ok), Err(_)) => Ok(ok),
-        (Err(e), Err(_)) => Err(e),
-    }
+    Release::Kernel.get(url, &headers, timeout_ms, MAX_ARCHIVE_BYTES, proxy.as_deref())
 }
 
 /// Parse the GitHub release JSON for the asset that matches this platform.
@@ -251,26 +230,11 @@ fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
-/// Normalise a SHA-256 string (optional `sha256:` prefix, case-insensitive) to
-/// 64 lowercase hex characters, or `None` when it is not a valid SHA-256 hex.
-fn normalize_sha256(raw: &str) -> Option<String> {
-    let t = raw.trim();
-    let stripped = if t.len() >= 7 && t[..7].eq_ignore_ascii_case("sha256:") {
-        t[7..].trim()
-    } else {
-        t
-    };
-    if stripped.len() != 64 || !stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some(stripped.to_ascii_lowercase())
-}
-
 /// Ask GitHub for the latest mihomo release and compare it with the version
 /// currently configured.
 pub fn check_update(km: &KernelManager) -> Result<KernelUpdateInfo, String> {
     let current = paths::version_of_kernel_path(&km.kernel_exe());
-    let (status, _headers, body) = http_get_for(km, RELEASES_LATEST, 8_000)?;
+    let (status, body) = http_get_for(km, RELEASES_LATEST, 8_000)?;
     if status != 200 {
         return Err(format!("GitHub API returned HTTP {status}"));
     }
@@ -297,7 +261,7 @@ pub fn download_and_install(
         ));
     }
 
-    let (status, _headers, archive) = http_get_for(km, asset_url, 60_000)?;
+    let (status, archive) = http_get_for(km, asset_url, 60_000)?;
     if status != 200 {
         return Err(format!("download failed: HTTP {status}"));
     }
@@ -797,21 +761,14 @@ fn parse_reported_version(output: &str) -> Option<String> {
 }
 
 fn versions_match(reported: &str, expected: &str) -> bool {
-    if paths::parse_version(reported).is_none()
-        || paths::parse_version(reported) != paths::parse_version(expected)
-    {
+    fn pre_part(tag: &str) -> Option<&str> {
+        let version = tag.trim().split('+').next()?;
+        version.split_once('-').map(|(_, pre)| pre)
+    }
+    let Some(actual) = paths::parse_version(reported) else {
         return false;
-    }
-    fn pre_part(tag: &str) -> Option<String> {
-        let t = tag.trim().trim_start_matches(['v', 'V']);
-        let t = t.split('+').next().unwrap_or(&t).to_string();
-        t.split_once('-').map(|(_, pre)| pre.to_string())
-    }
-    match (pre_part(reported), pre_part(expected)) {
-        (None, None) => true,
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    }
+    };
+    Some(actual) == paths::parse_version(expected) && pre_part(reported) == pre_part(expected)
 }
 
 /// Delete older `cores/<version>/` directories once `keep_exe` is verified.
@@ -887,161 +844,21 @@ pub fn prune_old_versions(data_root: &std::path::Path, keep_exe: &std::path::Pat
     removed
 }
 
-/// One central-directory entry we care about.
-#[derive(Debug, Clone)]
-struct ZipEntry {
-    /// Base name in lower case (directories stripped, separators normalised).
-    base_name: String,
-    flags: u16,
-    method: u16,
-    crc32: u32,
-    comp_size: u64,
-    uncomp_size: u64,
-    local_offset: u64,
-}
-
 /// Maximum uncompressed size for a single entry we extract (mihomo.exe is ~61 MiB).
 const MAX_ZIP_ENTRY_UNCOMP_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Walk the central directory of a ZIP archive.
-///
-/// Minimal reader: locates the End-Of-Central-Directory record and iterates the
-/// central directory (authoritative for sizes — local headers may carry data
-/// descriptors with zeroed sizes).
-fn zip_entries(zip: &[u8]) -> Result<Vec<ZipEntry>, String> {
-    let eocd = find_eocd(zip).ok_or_else(|| "not a zip archive (no valid EOCD)".to_string())?;
-    let disk_no = read_u16(zip, eocd + 4)?;
-    let cd_disk = read_u16(zip, eocd + 6)?;
-    let disk_count = read_u16(zip, eocd + 8)?;
-    let count = read_u16(zip, eocd + 10)?;
-    let cd_size = read_u32(zip, eocd + 12)?;
-    let cd_offset = read_u32(zip, eocd + 16)?;
-    if disk_no != 0
-        || cd_disk != 0
-        || disk_count != count
-        || count == 0xFFFF
-        || cd_size == u32::MAX
-        || cd_offset == u32::MAX
-    {
-        return Err("multi-disk or ZIP64 archives are not supported".to_string());
-    }
-    let cd_start = cd_offset as usize;
-    let cd_end = cd_start
-        .checked_add(cd_size as usize)
-        .ok_or_else(|| "central directory size overflow".to_string())?;
-    if cd_end > eocd || cd_end > zip.len() {
-        return Err("central directory lies outside archive bounds".to_string());
-    }
-
-    let mut out = Vec::with_capacity((count as usize).min(4096));
-    let mut cursor = cd_start;
-    for _ in 0..count {
-        if cursor >= cd_end {
-            return Err("central directory entries exceed declared size".to_string());
-        }
-        if read_u32(zip, cursor)? != 0x0201_4b50 {
-            return Err("corrupt central directory".to_string());
-        }
-        let flags = read_u16(zip, cursor + 8)?;
-        let method = read_u16(zip, cursor + 10)?;
-        let crc = read_u32(zip, cursor + 16)?;
-        let comp_size = read_u32(zip, cursor + 20)? as u64;
-        let uncomp_size = read_u32(zip, cursor + 24)? as u64;
-        let name_len = read_u16(zip, cursor + 28)? as usize;
-        let extra_len = read_u16(zip, cursor + 30)? as usize;
-        let comment_len = read_u16(zip, cursor + 32)? as usize;
-        let disk_start = read_u16(zip, cursor + 34)?;
-        let local_offset = read_u32(zip, cursor + 42)? as u64;
-        let entry_end = cursor
-            .checked_add(46 + name_len + extra_len + comment_len)
-            .ok_or_else(|| "zip entry size overflow".to_string())?;
-        if entry_end > cd_end || disk_start != 0 {
-            return Err("truncated or multi-disk zip entry".to_string());
-        }
-        let name_bytes = zip
-            .get(cursor + 46..cursor + 46 + name_len)
-            .ok_or_else(|| "truncated zip entry name".to_string())?;
-        let full = String::from_utf8_lossy(name_bytes).replace('\\', "/");
-        if !full.ends_with('/') {
-            let lower = full.to_ascii_lowercase();
-            let base_name = lower.rsplit('/').next().unwrap_or(&lower).to_string();
-            out.push(ZipEntry {
-                base_name,
-                flags,
-                method,
-                crc32: crc,
-                comp_size,
-                uncomp_size,
-                local_offset,
-            });
-        }
-        cursor = entry_end;
-    }
-    Ok(out)
-}
-
-/// Read the uncompressed bytes of one entry, verifying encryption flag,
-/// declared size, and CRC-32 from the central directory.
-fn read_zip_entry(zip: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, String> {
-    if entry.flags & 0x0001 != 0 {
-        return Err("encrypted zip entries are not supported".to_string());
-    }
-    if entry.comp_size == 0xFFFF_FFFF
-        || entry.uncomp_size == 0xFFFF_FFFF
-        || entry.local_offset == 0xFFFF_FFFF
-    {
-        return Err("zip64 entries are not supported".to_string());
-    }
-    if entry.uncomp_size > MAX_ZIP_ENTRY_UNCOMP_BYTES {
-        return Err(format!(
-            "zip entry too large ({} bytes > {} limit)",
-            entry.uncomp_size, MAX_ZIP_ENTRY_UNCOMP_BYTES
-        ));
-    }
-    let local_off =
-        usize::try_from(entry.local_offset).map_err(|_| "offset overflow".to_string())?;
-    let comp_len = usize::try_from(entry.comp_size).map_err(|_| "size overflow".to_string())?;
-    if read_u32(zip, local_off)? != 0x0403_4b50 {
-        return Err("corrupt local file header".to_string());
-    }
-    let l_name = read_u16(zip, local_off + 26)? as usize;
-    let l_extra = read_u16(zip, local_off + 28)? as usize;
-    let start = local_off
-        .checked_add(30 + l_name + l_extra)
-        .ok_or_else(|| "zip offset overflow".to_string())?;
-    let end = start
-        .checked_add(comp_len)
-        .ok_or_else(|| "zip size overflow".to_string())?;
-    let data = zip
-        .get(start..end)
-        .ok_or_else(|| "truncated zip entry data".to_string())?;
-    let out = match entry.method {
-        0 => data.to_vec(),
-        8 => inflate_raw_bounded(data)?,
-        other => return Err(format!("unsupported zip compression method {other}")),
-    };
-    if out.len() as u64 != entry.uncomp_size {
-        return Err(format!(
-            "zip entry size mismatch: got {} bytes, central directory says {}",
-            out.len(),
-            entry.uncomp_size
-        ));
-    }
-    if crc32(&out) != entry.crc32 {
-        return Err("zip entry CRC32 mismatch (corrupted archive)".to_string());
-    }
-    Ok(out)
+fn read_kernel_entry(zip: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, String> {
+    read_zip_entry(zip, entry, MAX_ZIP_ENTRY_UNCOMP_BYTES).map(|data| data.into_owned())
 }
 
 /// Extract the entry whose base name equals `wanted` (case-insensitive).
 pub fn extract_zip_entry(zip: &[u8], wanted: &str) -> Result<Vec<u8>, String> {
-    let wanted_lower = wanted.to_ascii_lowercase();
-    let entries = zip_entries(zip)?;
+    let entries = parse_zip_entries(zip)?;
     let entry = entries
         .iter()
-        .find(|e| e.base_name == wanted_lower)
+        .find(|e| !e.full_name.ends_with('/') && e.base_name().eq_ignore_ascii_case(wanted))
         .ok_or_else(|| format!("{wanted} not found in archive"))?;
-    read_zip_entry(zip, entry)
+    read_kernel_entry(zip, entry)
 }
 
 /// Extract the mihomo binary from a release archive.
@@ -1051,16 +868,16 @@ pub fn extract_zip_entry(zip: &[u8], wanted: &str) -> Result<Vec<u8>, String> {
 /// installs it under the logical name `mihomo.exe`. Prefer a literal
 /// `mihomo.exe`, otherwise accept the archive's **single** `.exe` entry.
 pub fn extract_kernel_exe(zip: &[u8]) -> Result<Vec<u8>, String> {
-    let entries = zip_entries(zip)?;
-    if let Some(entry) = entries.iter().find(|e| e.base_name == "mihomo.exe") {
-        return read_zip_entry(zip, entry);
+    let entries = parse_zip_entries(zip)?;
+    if let Some(entry) = entries.iter().find(|e| e.base_name().eq_ignore_ascii_case("mihomo.exe")) {
+        return read_kernel_entry(zip, entry);
     }
     let exes: Vec<&ZipEntry> = entries
         .iter()
-        .filter(|e| e.base_name.ends_with(".exe"))
+        .filter(|e| e.base_name().to_ascii_lowercase().ends_with(".exe"))
         .collect();
     match exes.as_slice() {
-        [only] => read_zip_entry(zip, *only),
+        [only] => read_kernel_entry(zip, only),
         [] => Err("archive contains no .exe".to_string()),
         _ => Err(format!(
             "archive contains {} .exe files; refusing to guess",
@@ -1069,127 +886,23 @@ pub fn extract_kernel_exe(zip: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-fn inflate_raw_bounded(data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let decoder = flate2::read::DeflateDecoder::new(data);
-    decoder
-        .take(MAX_ZIP_ENTRY_UNCOMP_BYTES + 1)
-        .read_to_end(&mut out)
-        .map_err(|e| format!("inflate failed: {e}"))?;
-    if out.len() as u64 > MAX_ZIP_ENTRY_UNCOMP_BYTES {
-        return Err("zip entry decompresses past the size limit".to_string());
-    }
-    Ok(out)
-}
-
-fn find_eocd(zip: &[u8]) -> Option<usize> {
-    if zip.len() < 22 {
-        return None;
-    }
-    // The EOCD is at most 22 + 65535 (comment) bytes from the end. Require the
-    // declared comment length to reach exactly EOF so a "PK\x05\x06" byte
-    // sequence inside a zip comment cannot be mistaken for a second EOCD.
-    let min = zip.len().saturating_sub(22 + 65_535);
-    let mut i = zip.len() - 22;
-    loop {
-        if zip[i..i + 4] == [0x50, 0x4b, 0x05, 0x06] {
-            let comment_len = u16::from_le_bytes([zip[i + 20], zip[i + 21]]) as usize;
-            if i + 22 + comment_len == zip.len() {
-                return Some(i);
-            }
-        }
-        if i == min {
-            return None;
-        }
-        i -= 1;
-    }
-}
-
-fn read_u16(buf: &[u8], at: usize) -> Result<u16, String> {
-    let b = buf
-        .get(at..at + 2)
-        .ok_or_else(|| "zip read out of bounds".to_string())?;
-    Ok(u16::from_le_bytes([b[0], b[1]]))
-}
-
-fn read_u32(buf: &[u8], at: usize) -> Result<u32, String> {
-    let b = buf
-        .get(at..at + 4)
-        .ok_or_else(|| "zip read out of bounds".to_string())?;
-    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-/// Build a minimal stored (uncompressed) ZIP around one named entry — test-only
-/// helper so the reader can be exercised without shipping a binary fixture.
-#[cfg(test)]
-fn make_stored_zip(name: &str, contents: &[u8]) -> Vec<u8> {
-    let name_bytes = name.as_bytes();
-    let crc = crc32(contents);
-    let mut out = Vec::new();
-    // Local file header
-    out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-    out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-    out.extend_from_slice(&0u16.to_le_bytes()); // flags
-    out.extend_from_slice(&0u16.to_le_bytes()); // method: stored
-    out.extend_from_slice(&0u16.to_le_bytes()); // mod time
-    out.extend_from_slice(&0u16.to_le_bytes()); // mod date
-    out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&(contents.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(contents.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-    out.extend_from_slice(name_bytes);
-    out.extend_from_slice(contents);
-
-    let cd_offset = out.len() as u32;
-    // Central directory entry
-    out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-    out.extend_from_slice(&20u16.to_le_bytes()); // version made by
-    out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-    out.extend_from_slice(&0u16.to_le_bytes()); // flags
-    out.extend_from_slice(&0u16.to_le_bytes()); // method: stored
-    out.extend_from_slice(&0u16.to_le_bytes()); // mod time
-    out.extend_from_slice(&0u16.to_le_bytes()); // mod date
-    out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&(contents.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(contents.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
-    out.extend_from_slice(&0u16.to_le_bytes()); // disk start
-    out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-    out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-    out.extend_from_slice(&0u32.to_le_bytes()); // local header offset
-    out.extend_from_slice(name_bytes);
-
-    let cd_size = out.len() as u32 - cd_offset;
-    // End of central directory
-    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // this disk
-    out.extend_from_slice(&0u16.to_le_bytes()); // cd disk
-    out.extend_from_slice(&1u16.to_le_bytes()); // entries on this disk
-    out.extend_from_slice(&1u16.to_le_bytes()); // total entries
-    out.extend_from_slice(&cd_size.to_le_bytes());
-    out.extend_from_slice(&cd_offset.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
-    out
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update_archive::{build_stored_zip, crc32};
+
+    fn make_stored_zip(name: &str, contents: &[u8]) -> Vec<u8> {
+        build_stored_zip(&[(name, contents)])
+    }
+
+    #[test]
+    fn release_digest_handles_unexpected_unicode_and_optional_prefix() {
+        assert_eq!(normalize_sha256("下载校验值未填写"), None);
+        assert_eq!(
+            normalize_sha256(&format!(" SHA256: {} ", "Ab".repeat(32))),
+            Some("ab".repeat(32))
+        );
+    }
 
     #[test]
     fn extracts_a_stored_entry() {
@@ -1461,64 +1174,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn make_zip_multi(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut zip = Vec::new();
-        let mut cd = Vec::new();
-        for (name, data) in entries {
-            let offset = zip.len() as u32;
-            let nb = name.as_bytes();
-            let size = data.len() as u32;
-            let crc = crc32(data);
-            zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-            zip.extend_from_slice(&20u16.to_le_bytes());
-            zip.extend_from_slice(&0u16.to_le_bytes());
-            zip.extend_from_slice(&0u16.to_le_bytes());
-            zip.extend_from_slice(&0u16.to_le_bytes());
-            zip.extend_from_slice(&0u16.to_le_bytes());
-            zip.extend_from_slice(&crc.to_le_bytes());
-            zip.extend_from_slice(&size.to_le_bytes());
-            zip.extend_from_slice(&size.to_le_bytes());
-            zip.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-            zip.extend_from_slice(&0u16.to_le_bytes());
-            zip.extend_from_slice(nb);
-            zip.extend_from_slice(data);
-
-            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-            cd.extend_from_slice(&20u16.to_le_bytes());
-            cd.extend_from_slice(&20u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&crc.to_le_bytes());
-            cd.extend_from_slice(&size.to_le_bytes());
-            cd.extend_from_slice(&size.to_le_bytes());
-            cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u32.to_le_bytes());
-            cd.extend_from_slice(&offset.to_le_bytes());
-            cd.extend_from_slice(nb);
-        }
-        let cd_offset = zip.len() as u32;
-        let cd_size = cd.len() as u32;
-        zip.extend_from_slice(&cd);
-        zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-        zip.extend_from_slice(&0u16.to_le_bytes());
-        zip.extend_from_slice(&0u16.to_le_bytes());
-        zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        zip.extend_from_slice(&cd_size.to_le_bytes());
-        zip.extend_from_slice(&cd_offset.to_le_bytes());
-        zip.extend_from_slice(&0u16.to_le_bytes());
-        zip
-    }
-
     #[test]
     fn zip_rejects_crc_and_size_corruption_and_encryption() {
-        let zip = make_zip_multi(&[("mihomo.exe", b"MZ-binary-payload")]);
+        let zip = build_stored_zip(&[("mihomo.exe", b"MZ-binary-payload")]);
         // Locate central directory from EOCD.
         let eocd = zip.len() - 22;
         let cd_off = u32::from_le_bytes(zip[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
@@ -1555,7 +1213,7 @@ mod tests {
     #[test]
     fn zip_handles_backslash_names_and_eocd_signature_inside_comment() {
         let payload = b"MZ backslash";
-        let mut zip = make_zip_multi(&[("folder\\mihomo-windows-amd64-compatible.exe", payload)]);
+        let mut zip = build_stored_zip(&[("folder\\mihomo-windows-amd64-compatible.exe", payload)]);
         // Append an EOCD comment that itself contains a fake "PK\x05\x06" signature.
         let comment = b"note with PK\x05\x06 inside comment";
         let end = zip.len();
@@ -1593,7 +1251,7 @@ mod tests {
         let mut payload = vec![b'x'; 1024 * 1024 + 16];
         payload[0] = b'M';
         payload[1] = b'Z';
-        let zip = make_zip_multi(&[("mihomo-windows-amd64-compatible.exe", &payload)]);
+        let zip = build_stored_zip(&[("mihomo-windows-amd64-compatible.exe", &payload)]);
         let info = KernelUpdateInfo {
             current_version: Some("v1.19.36".into()),
             latest_version: "v1.19.36".into(),

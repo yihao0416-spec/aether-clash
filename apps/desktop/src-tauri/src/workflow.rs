@@ -30,9 +30,8 @@ use aether_core::profile::vpn_scan::{
 };
 use serde::Serialize;
 
-
 use crate::kernel::{
-    cleanup_runtime, free_mixed_port, local_files_of, pick_mixed_port, ApplyOutcome, KernelManager,
+    cleanup_runtime, free_controller_port, free_mixed_port, pick_mixed_port, ApplyOutcome, KernelManager,
 };
 
 /// Outcome of an import/refresh/apply round-trip, surfaced to the UI.
@@ -1144,7 +1143,7 @@ impl Workflow {
 
         // Reserve staging ports before writing a new immutable version so a
         // missing port never leaves an unreferenced version directory behind.
-        let local_files = local_files_of(&rendered.final_yaml);
+        let local_files = &rendered.local_files;
         let own_source = format!("./profiles/{profile_id}/versions/{version_id}/source.yaml");
         let confirmed_restart = force_restart && self.offline() && !write_files
             && previous_active.as_deref() == Some(profile_id)
@@ -1154,12 +1153,13 @@ impl Workflow {
         let staging_ports = if confirmed_restart || (!force_restart && self.offline()) {
             None
         } else {
-            let mixed = free_mixed_port();
-            let controller = (0..16).find_map(|_| free_port().filter(|port| Some(*port) != mixed));
-            match (mixed, controller) {
-                (Some(mixed_port), Some(controller_port)) => Some(StagingPorts { mixed_port, controller_port }),
-                _ => return fail(profile_id, "no free port for staging".to_string()),
-            }
+            let Some(mixed_port) = free_mixed_port() else {
+                return fail(profile_id, "no free mixed port for staging".to_string());
+            };
+            let Some(controller_port) = free_controller_port(mixed_port) else {
+                return fail(profile_id, "no free controller port for staging".to_string());
+            };
+            Some(StagingPorts { mixed_port, controller_port })
         };
 
         // Ensure active-profile metadata can actually be persisted before we
@@ -1223,7 +1223,7 @@ impl Workflow {
             profile_id,
             version_id,
             &rendered.final_yaml,
-            &local_files,
+            local_files,
             staging_ports,
             !force_restart,
         );
@@ -1734,12 +1734,6 @@ fn write_link_with_retry(
     with_io_retry(|| write_local_source_link(profile_dir, link))
 }
 
-fn free_port() -> Option<u16> {
-    std::net::TcpListener::bind(("127.0.0.1", 0))
-        .ok()
-        .and_then(|l| l.local_addr().ok().map(|a| a.port()))
-}
-
 fn fail(profile_id: &str, error: String) -> UpdateReport {
     UpdateReport {
         profile_id: profile_id.to_string(),
@@ -1985,37 +1979,10 @@ pub type SharedWorkflow = Arc<Workflow>;
 mod tests {
     use super::*;
     use crate::kernel::ActiveKernel;
+    use crate::temp_dir::TempDir;
+    use crate::test_controller::TestController;
     use std::fs;
-    use std::path::Path;
     use std::sync::atomic::{AtomicU32, Ordering};
-
-    static TEST_SEQ: AtomicU32 = AtomicU32::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "aether-workflow-test-{}-{}-{}",
-                std::process::id(),
-                tag,
-                n
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            TempDir(dir)
-        }
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn local_workflow(tag: &str) -> (TempDir, Workflow) {
         let tmp = TempDir::new(tag);
@@ -2385,7 +2352,7 @@ mod tests {
         let data = tmp.path().join("data");
         // Pick a free loopback mixed port so tests never collide with a dev
         // instance already listening on 7890.
-        let mixed = free_port()?;
+        let mixed = free_mixed_port().expect("no available TCP+UDP test port");
         let km = KernelManager::new(data.clone(), exe);
         *km.mixed_port.lock().unwrap_or_else(|p| p.into_inner()) = mixed;
         Some((tmp, Workflow::new(data, km)))
@@ -2561,79 +2528,6 @@ mod tests {
         wf.kernel.stop_active();
     }
 
-    struct MockControllerServer {
-        port: u16,
-        stop: Arc<std::sync::atomic::AtomicBool>,
-        handle: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl MockControllerServer {
-        fn start<F>(handler: F) -> Self
-        where
-            F: Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
-        {
-            use std::io::{Read, Write};
-            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let stop_bg = Arc::clone(&stop);
-            let handle = std::thread::spawn(move || {
-                while !stop_bg.load(Ordering::SeqCst) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
-                            let mut buf = [0u8; 4096];
-                            let n = stream.read(&mut buf).unwrap_or(0);
-                            if n == 0 {
-                                continue;
-                            }
-                            let req = String::from_utf8_lossy(&buf[..n]);
-                            let mut parts = req.lines().next().unwrap_or("").split_whitespace();
-                            let method = parts.next().unwrap_or("");
-                            let path = parts.next().unwrap_or("");
-                            let (status, body) = handler(method, path);
-                            let reason = match status {
-                                200 => "OK",
-                                204 => "No Content",
-                                500 => "Internal Server Error",
-                                _ => "ERR",
-                            };
-                            let resp = format!(
-                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            );
-                            let _ = stream.write_all(resp.as_bytes());
-                            let _ = stream.flush();
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-            Self {
-                port,
-                stop,
-                handle: Some(handle),
-            }
-        }
-
-        fn shutdown(&mut self) {
-            self.stop.store(true, Ordering::SeqCst);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
-        }
-    }
-
-    impl Drop for MockControllerServer {
-        fn drop(&mut self) {
-            self.shutdown();
-        }
-    }
-
     #[test]
     fn tun_same_content_skip_requires_live_controller_and_updates_metadata() {
         let (_tmp, wf) = local_workflow("tun-same-content-skip");
@@ -2672,7 +2566,7 @@ mod tests {
             .commit_state(&aether_core::profile::store::StatePointer::new(written, written, 0))
             .unwrap();
 
-        let mut server = MockControllerServer::start(|method, path| match (method, path) {
+        let server = TestController::start(|method, path| match (method, path) {
             ("GET", "/version") => (200, r#"{"version":"v1.19.35"}"#.to_string()),
             _ => (404, "{}".to_string()),
         });
@@ -2710,7 +2604,7 @@ mod tests {
         assert_eq!(ui.total, Some(100));
 
         // Kill the mock TUN controller: same-content skip must NOT fire when unresponsive.
-        server.shutdown();
+        drop(server);
         let r2 = wf.refresh_profile("sub", &g, None);
         assert!(
             !r2.outcome.gates.is_empty() || !r2.outcome.ok,
@@ -2798,7 +2692,7 @@ mod tests {
             .commit_state(&aether_core::profile::store::StatePointer::new(written, written, 0))
             .unwrap();
 
-        let server1 = MockControllerServer::start(move |method, path| match (method, path) {
+        let server1 = TestController::start(move |method, path| match (method, path) {
             ("GET", "/version") => (200, r#"{"version":"v1.19.35"}"#.to_string()),
             ("GET", "/configs") => (
                 200,
@@ -2811,7 +2705,7 @@ mod tests {
             ("PUT", p) if p.starts_with("/configs") => (500, r#"{"message":"reload boom"}"#.to_string()),
             _ => (404, "{}".to_string()),
         });
-        let server2 = Arc::new(MockControllerServer::start(move |method, path| match (method, path) {
+        let server2 = TestController::start(move |method, path| match (method, path) {
             ("GET", "/version") => (200, r#"{"version":"v1.19.35"}"#.to_string()),
             ("GET", "/configs") => (
                 200,
@@ -2822,7 +2716,7 @@ mod tests {
                 r#"{"proxies":{"n2":{"name":"n2","type":"Shadowsocks"}}}"#.to_string(),
             ),
             _ => (404, "{}".to_string()),
-        }));
+        });
         let s2_port = server2.port;
         let stop_calls = Arc::new(AtomicU32::new(0));
         let start_calls = Arc::new(AtomicU32::new(0));

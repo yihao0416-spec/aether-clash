@@ -12,7 +12,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_yaml::Value;
 
 use crate::hash::sha256_hex;
 use crate::profile::local_import::{display_path, source_path_key, MAX_LOCAL_CONFIG_BYTES};
@@ -298,15 +297,7 @@ pub fn discover_vpn_profiles_in(roots: &[VpnProfileRoot]) -> VpnDiscovery {
 /// `true` when the bytes parse as a YAML mapping with at least one Clash
 /// profile-bearing top-level key.
 pub fn is_clash_profile_yaml(bytes: &[u8]) -> bool {
-    let Ok(doc) = serde_yaml::from_slice::<Value>(bytes) else {
-        return false;
-    };
-    let Some(map) = doc.as_mapping() else {
-        return false;
-    };
-    ["proxies", "proxy-providers", "proxy-groups"]
-        .iter()
-        .any(|key| map.contains_key(Value::String((*key).to_string())))
+    super::render::parse_clash_yaml(bytes).is_some()
 }
 
 /// Deterministic profile id for one canonical source path.
@@ -534,35 +525,7 @@ fn push_client_root(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    static TEST_SEQ: AtomicU32 = AtomicU32::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "aether-vpn-scan-test-{}-{}-{}",
-                std::process::id(),
-                tag,
-                n
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            TempDir(dir)
-        }
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::temp_dir::TempDir;
 
     #[test]
     fn recursively_discovers_profiles_and_skips_cache_and_provider_dirs() {

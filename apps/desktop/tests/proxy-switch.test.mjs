@@ -8,17 +8,8 @@
 //      dropped, leaving click #2's selection and toast intact.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import ts from 'typescript';
-
-const source = readFileSync(new URL('../src/lib/proxy-switch.ts', import.meta.url), 'utf8');
-const { outputText } = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-});
-const { verifyProxyReadback, ProxySwitchCoordinator } = await import(
-  `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
-);
+import { verifyProxyReadback, ProxySwitchCoordinator } from '../src/lib/proxy-switch.ts';
 
 const map = (now, extra = {}) => ({
   GLOBAL: { type: 'Selector', now, all: [now, '新加坡', '东京', ...Object.keys(extra)] },

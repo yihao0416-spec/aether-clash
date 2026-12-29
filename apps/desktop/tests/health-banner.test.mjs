@@ -1,13 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import ts from 'typescript';
-
-const source = readFileSync(new URL('../src/lib/health-banner.ts', import.meta.url), 'utf8');
-const { outputText } = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-});
-const {
+import {
   RULE_PROVIDER_WARNING_KEY,
   healthWarningKey,
   initialHealthAlertState,
@@ -15,7 +8,7 @@ const {
   applyHealthCheckResult,
   dismissHealthAlert,
   hydrateRuleWarningAck,
-} = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`);
+} from '../src/lib/health-banner.ts';
 
 test('healthWarningKey groups rule-provider warnings and keeps critical messages distinct', () => {
   assert.equal(

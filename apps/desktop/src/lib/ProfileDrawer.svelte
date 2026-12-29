@@ -19,10 +19,8 @@
     formatBytes,
     formatAgo,
     formatUnixTime,
-    daysUntil,
-    quotaPercent,
-    quotaBarWidth,
-    formatQuotaPercent,
+    expireDate,
+    quotaOf,
   } from './format';
   import Icon from './Icon.svelte';
   import Drawer from './Drawer.svelte';
@@ -85,28 +83,6 @@
     return { groups, nodes };
   });
 
-  function expireDate(ts: number | null | undefined): string {
-    return ts ? new Date(ts * 1000).toLocaleDateString('sv-SE') : '';
-  }
-
-  function quotaOf(
-    ui: {
-      upload?: number | null;
-      download?: number | null;
-      total?: number | null;
-      expire?: number | null;
-    } | null,
-  ) {
-    if (!ui) return null;
-    const used = (ui.upload ?? 0) + (ui.download ?? 0);
-    const total = ui.total ?? 0;
-    const pct = quotaPercent(used, total);
-    const width = quotaBarWidth(used, total);
-    const pctText = formatQuotaPercent(used, total);
-    const days = daysUntil(ui.expire);
-    return { used, total, pct, width, pctText, days };
-  }
-
   async function copyText(text: string, label: string, field: 'url' | 'path'): Promise<void> {
     try {
       await navigator.clipboard.writeText(text);
@@ -155,15 +131,9 @@
 
   async function importUrl(): Promise<void> {
     if (submitting || !!store.busy) return;
-    const name = urlName.trim();
-    const url = urlValue.trim();
-    if (!url) {
-      store.notify('err', '请输入订阅链接');
-      return;
-    }
     submitting = true;
     try {
-      const ok = await store.profileActions.importUrlProfile({ name, url, userAgent: '' });
+      const ok = await store.profileActions.importUrlProfile({ name: urlName, url: urlValue });
       if (ok) {
         urlName = '';
         urlValue = '';

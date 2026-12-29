@@ -14,7 +14,6 @@
 //!   `aether-service.owner`, rolls back every changed file and restarts the app
 //!   on any failure, and records a machine-readable result read on next launch.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +25,7 @@ use aether_sys::WinHttpGet;
 use serde::{Deserialize, Serialize};
 
 use crate::paths;
+use crate::update_archive::{normalize_sha256, parse_zip_entries, read_zip_entry, Release, ZipEntry};
 
 pub const DEFAULT_MANIFEST_URL: &str =
     "https://github.com/yihao0416-spec/aether-clash/releases/latest/download/latest.json";
@@ -565,8 +565,8 @@ impl AppUpdater {
             if total > 0 {
                 s.total_bytes = total;
             }
-            if s.total_bytes > 0 {
-                s.percent = ((downloaded.saturating_mul(100)) / s.total_bytes).min(99) as u8;
+            if let Some(percent) = downloaded.saturating_mul(100).checked_div(s.total_bytes) {
+                s.percent = percent.min(99) as u8;
             }
             true
         };
@@ -888,7 +888,7 @@ impl AppUpdater {
                     if let Ok(log) = std::fs::read_to_string(self.updates_dir.join("update.log")) {
                         if let Some(tail) = log.lines().last() {
                             if !tail.trim().is_empty() {
-                                msg.push_str("\n");
+                                msg.push('\n');
                                 msg.push_str(tail.trim());
                             }
                         }
@@ -945,47 +945,25 @@ impl AppUpdater {
             ),
             ("Accept".to_string(), accept.to_string()),
         ];
-        let getter = WinHttpGet;
-        let should_fallback = |res: &Result<(u16, Vec<(String, String)>, Vec<u8>), String>| {
-            matches!(res, Err(_) | Ok((403 | 429 | 502 | 503 | 504, _, _)))
-        };
-        let first = match proxy {
-            Some(p) => getter.get_raw_capped_via(url, &headers, timeout_ms, max_body, Some(p)),
-            None => getter.get_raw_capped(url, &headers, timeout_ms, max_body),
-        };
-        if !should_fallback(&first) {
-            return first.map(|(status, _, body)| (status, body));
-        }
-        let second = getter.get_raw_direct_capped(url, &headers, timeout_ms.min(6_000), max_body);
-        if !should_fallback(&second) {
-            return second.map(|(status, _, body)| (status, body));
-        }
-        match (first, second) {
-            (_, Ok((status, _, body))) => Ok((status, body)),
-            (Ok((status, _, body)), Err(_)) => Ok((status, body)),
-            (Err(e), Err(_)) => Err(e),
-        }
+        Release::Desktop.get(url, &headers, timeout_ms, max_body, proxy)
     }
 
     fn fetch_manifest(&self, proxy: Option<&str>) -> Result<Option<AppUpdateManifest>, String> {
         let allow_loop = self.allow_loopback_downloads;
-        match self.http_get_with_fallback(
+        if let Ok((200, body)) = self.http_get_with_fallback(
             &self.manifest_url,
             "application/json",
             8_000,
             proxy,
             8 * 1024 * 1024,
         ) {
-            Ok((200, body)) => {
-                let text = String::from_utf8_lossy(&body);
-                let mut m = parse_latest_json(&text)?;
-                self.complete_manifest_sha256(&mut m, proxy)?;
-                if !is_allowed_download_url(&m.download_url, allow_loop) {
-                    return Err("更新包下载地址不受信任或格式无效。".to_string());
-                }
-                return Ok(Some(m));
+            let text = String::from_utf8_lossy(&body);
+            let mut m = parse_latest_json(&text)?;
+            self.complete_manifest_sha256(&mut m, proxy)?;
+            if !is_allowed_download_url(&m.download_url, allow_loop) {
+                return Err("更新包下载地址不受信任或格式无效。".to_string());
             }
-            _ => {}
+            return Ok(Some(m));
         }
 
         let api = self.http_get_with_fallback(
@@ -1322,19 +1300,6 @@ fn is_valid_port_str(p: &str) -> bool {
             .unwrap_or(false)
 }
 
-fn normalize_sha256(raw: &str) -> Option<String> {
-    let t = raw.trim();
-    let stripped = if t.len() >= 7 && t[..7].eq_ignore_ascii_case("sha256:") {
-        t[7..].trim()
-    } else {
-        t
-    };
-    if stripped.len() != 64 || !stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some(stripped.to_ascii_lowercase())
-}
-
 fn sibling_sums_url(download_url: &str) -> Option<String> {
     let trimmed = download_url.trim();
     let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
@@ -1631,82 +1596,6 @@ fn verify_cached_zip(zip_path: &Path, expected_sha256: &str, expected_size: u64)
     Some(actual)
 }
 
-#[derive(Debug, Clone)]
-struct AppZipEntry {
-    full_name: String,
-    flags: u16,
-    method: u16,
-    crc32: u32,
-    comp_size: u64,
-    uncomp_size: u64,
-    local_offset: u64,
-}
-
-fn parse_zip_entries(zip: &[u8]) -> Result<Vec<AppZipEntry>, String> {
-    let eocd = find_eocd(zip).ok_or_else(|| "更新包不是有效的 ZIP 压缩包".to_string())?;
-    let disk_no = read_u16(zip, eocd + 4)?;
-    let cd_disk = read_u16(zip, eocd + 6)?;
-    let disk_count = read_u16(zip, eocd + 8)?;
-    let count = read_u16(zip, eocd + 10)?;
-    let cd_size = read_u32(zip, eocd + 12)?;
-    let cd_offset = read_u32(zip, eocd + 16)?;
-    if disk_no != 0
-        || cd_disk != 0
-        || disk_count != count
-        || count == 0xFFFF
-        || cd_size == u32::MAX
-        || cd_offset == u32::MAX
-    {
-        return Err("更新包不支持多卷或 ZIP64 格式".to_string());
-    }
-    let cd_start = cd_offset as usize;
-    let cd_end = cd_start
-        .checked_add(cd_size as usize)
-        .ok_or_else(|| "更新包中央目录大小溢出".to_string())?;
-    if cd_end > eocd || cd_end > zip.len() {
-        return Err("更新包中央目录超出压缩包范围".to_string());
-    }
-
-    let mut out = Vec::with_capacity((count as usize).min(8192));
-    let mut cursor = cd_start;
-    for _ in 0..count {
-        if cursor >= cd_end || read_u32(zip, cursor)? != 0x0201_4b50 {
-            return Err("更新包 ZIP 中央目录损坏".to_string());
-        }
-        let flags = read_u16(zip, cursor + 8)?;
-        let method = read_u16(zip, cursor + 10)?;
-        let crc32 = read_u32(zip, cursor + 16)?;
-        let comp_size = read_u32(zip, cursor + 20)? as u64;
-        let uncomp_size = read_u32(zip, cursor + 24)? as u64;
-        let name_len = read_u16(zip, cursor + 28)? as usize;
-        let extra_len = read_u16(zip, cursor + 30)? as usize;
-        let comment_len = read_u16(zip, cursor + 32)? as usize;
-        let disk_start = read_u16(zip, cursor + 34)?;
-        let local_offset = read_u32(zip, cursor + 42)? as u64;
-        let entry_end = cursor
-            .checked_add(46 + name_len + extra_len + comment_len)
-            .ok_or_else(|| "更新包 ZIP 条目长度溢出".to_string())?;
-        if entry_end > cd_end || disk_start != 0 {
-            return Err("更新包 ZIP 条目被截断或跨盘".to_string());
-        }
-        let name_bytes = zip
-            .get(cursor + 46..cursor + 46 + name_len)
-            .ok_or_else(|| "更新包 ZIP 条目名被截断".to_string())?;
-        let full_name = String::from_utf8_lossy(name_bytes).replace('\\', "/");
-        out.push(AppZipEntry {
-            full_name,
-            flags,
-            method,
-            crc32,
-            comp_size,
-            uncomp_size,
-            local_offset,
-        });
-        cursor = entry_end;
-    }
-    Ok(out)
-}
-
 fn is_safe_zip_path(name: &str) -> bool {
     if name.is_empty() || name.starts_with('/') || name.contains(':') || name.contains('\0') {
         return false;
@@ -1742,6 +1631,10 @@ fn normalized_entry_name(raw: &str) -> Option<String> {
 }
 
 pub fn validate_app_zip(zip: &[u8]) -> Result<(), String> {
+    validated_entries(zip).map(|_| ())
+}
+
+fn validated_entries(zip: &[u8]) -> Result<Vec<ZipEntry>, String> {
     let entries = parse_zip_entries(zip)?;
     let mut root_exe = false;
     let mut wrapper_dir: Option<String> = None;
@@ -1794,25 +1687,19 @@ pub fn validate_app_zip(zip: &[u8]) -> Result<(), String> {
     }
 
     if root_exe || (wrapper_exe && !multiple_roots) {
-        Ok(())
+        Ok(entries)
     } else {
         Err(format!("更新包中缺少 {APP_EXE_NAME} 主程序文件。"))
     }
 }
 
 fn extract_app_zip(zip: &[u8], dest_dir: &Path) -> Result<(), String> {
-    let entries = parse_zip_entries(zip)?;
+    let entries = validated_entries(zip)?;
     let result = (|| -> Result<(), String> {
         std::fs::create_dir_all(dest_dir).map_err(|e| format!("创建解压目录失败：{e}"))?;
-        let mut seen_targets: Vec<String> = Vec::new();
+        let mut seen_targets = std::collections::HashSet::with_capacity(entries.len());
         let mut total_written: u64 = 0;
         for e in &entries {
-            if e.flags & 0x0001 != 0 {
-                return Err("更新包包含加密条目，拒绝解压。".to_string());
-            }
-            if !is_safe_zip_path(&e.full_name) {
-                return Err(format!("拒绝解压非法路径：{}", e.full_name));
-            }
             let Some(norm) = normalized_entry_name(&e.full_name) else {
                 continue;
             };
@@ -1821,10 +1708,9 @@ fn extract_app_zip(zip: &[u8], dest_dir: &Path) -> Result<(), String> {
                 continue;
             }
             let key = rel.to_ascii_lowercase();
-            if seen_targets.iter().any(|k| k == &key) {
+            if !seen_targets.insert(key) {
                 return Err(format!("更新包包含重复的文件路径：{rel}"));
             }
-            seen_targets.push(key);
             let target = dest_dir.join(rel);
             if norm.ends_with('/') {
                 std::fs::create_dir_all(&target).map_err(|err| format!("创建目录失败：{err}"))?;
@@ -1833,7 +1719,7 @@ fn extract_app_zip(zip: &[u8], dest_dir: &Path) -> Result<(), String> {
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|err| format!("创建目录失败：{err}"))?;
             }
-            let bytes = read_zip_entry(zip, e)?;
+            let bytes = read_zip_entry(zip, e, MAX_ZIP_ENTRY_UNCOMP_BYTES)?;
             total_written = total_written.saturating_add(bytes.len() as u64);
             if total_written > MAX_TOTAL_UNCOMP_BYTES {
                 return Err("更新包解压后总大小超出上限。".to_string());
@@ -1846,53 +1732,6 @@ fn extract_app_zip(zip: &[u8], dest_dir: &Path) -> Result<(), String> {
         let _ = std::fs::remove_dir_all(dest_dir);
     }
     result
-}
-
-fn read_zip_entry(zip: &[u8], entry: &AppZipEntry) -> Result<Vec<u8>, String> {
-    if entry.comp_size == 0xFFFF_FFFF
-        || entry.uncomp_size == 0xFFFF_FFFF
-        || entry.local_offset == 0xFFFF_FFFF
-    {
-        return Err("不支持 ZIP64 条目".to_string());
-    }
-    if entry.uncomp_size > MAX_ZIP_ENTRY_UNCOMP_BYTES {
-        return Err("更新包条目超出解压大小上限".to_string());
-    }
-    let local_off = usize::try_from(entry.local_offset).map_err(|_| "ZIP 偏移溢出".to_string())?;
-    let comp_len = usize::try_from(entry.comp_size).map_err(|_| "ZIP 大小溢出".to_string())?;
-    if read_u32(zip, local_off)? != 0x0403_4b50 {
-        return Err("ZIP 本地文件头损坏".to_string());
-    }
-    let l_name = read_u16(zip, local_off + 26)? as usize;
-    let l_extra = read_u16(zip, local_off + 28)? as usize;
-    let start = local_off
-        .checked_add(30 + l_name + l_extra)
-        .ok_or_else(|| "ZIP 偏移溢出".to_string())?;
-    let end = start
-        .checked_add(comp_len)
-        .ok_or_else(|| "ZIP 大小溢出".to_string())?;
-    let data = zip
-        .get(start..end)
-        .ok_or_else(|| "ZIP 条目数据被截断".to_string())?;
-    let out = match entry.method {
-        0 => data.to_vec(),
-        8 => {
-            let mut out = Vec::new();
-            let dec = flate2::read::DeflateDecoder::new(data);
-            dec.take(MAX_ZIP_ENTRY_UNCOMP_BYTES + 1)
-                .read_to_end(&mut out)
-                .map_err(|e| format!("解压更新包失败：{e}"))?;
-            out
-        }
-        other => return Err(format!("不支持的 ZIP 压缩方式：{other}")),
-    };
-    if out.len() as u64 != entry.uncomp_size {
-        return Err("更新包条目解压后大小与目录记录不一致".to_string());
-    }
-    if crc32(&out) != entry.crc32 {
-        return Err("更新包条目 CRC32 校验失败".to_string());
-    }
-    Ok(out)
 }
 
 fn resolve_payload_dir(stage_dir: &Path) -> Option<PathBuf> {
@@ -1949,8 +1788,6 @@ fn prepare_staging_and_script_with_data(
     version: Option<&str>,
 ) -> Result<(PathBuf, PathBuf, PathBuf), String> {
     let bytes = std::fs::read(zip_path).map_err(|e| format!("读取更新包失败：{e}"))?;
-    validate_app_zip(&bytes)?;
-
     let ts = now_nanos();
     let stage_dir = updates_dir.join(format!("stage-{ts}"));
     extract_app_zip(&bytes, &stage_dir)?;
@@ -2959,85 +2796,6 @@ fn prune_empty_dirs(mut dir: Option<&Path>, install_dir: &Path, data_root: &Path
     }
 }
 
-fn find_eocd(zip: &[u8]) -> Option<usize> {
-    if zip.len() < 22 {
-        return None;
-    }
-    let min = zip.len().saturating_sub(22 + 65_535);
-    let mut i = zip.len() - 22;
-    loop {
-        if zip[i..].starts_with(&[0x50, 0x4b, 0x05, 0x06]) {
-            // EOCD comment length must reach exactly EOF: prevents matching a
-            // fake `PK\x05\x06` signature inside a ZIP comment or entry data.
-            let clen = u16::from_le_bytes([zip[i + 20], zip[i + 21]]) as usize;
-            if i + 22 + clen == zip.len() {
-                return Some(i);
-            }
-        }
-        if i == min {
-            return None;
-        }
-        i -= 1;
-    }
-}
-
-fn read_u16(buf: &[u8], at: usize) -> Result<u16, String> {
-    let b = buf
-        .get(at..at + 2)
-        .ok_or_else(|| "ZIP 读取越界".to_string())?;
-    Ok(u16::from_le_bytes([b[0], b[1]]))
-}
-
-fn read_u32(buf: &[u8], at: usize) -> Result<u32, String> {
-    let b = buf
-        .get(at..at + 4)
-        .ok_or_else(|| "ZIP 读取越界".to_string())?;
-    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-const CRC32_TABLE: [u32; 256] = [
-    0x00000000, 0x77073096, 0xee0e612c, 0x990951ba, 0x076dc419, 0x706af48f, 0xe963a535, 0x9e6495a3,
-    0x0edb8832, 0x79dcb8a4, 0xe0d5e91e, 0x97d2d988, 0x09b64c2b, 0x7eb17cbd, 0xe7b82d07, 0x90bf1d91,
-    0x1db71064, 0x6ab020f2, 0xf3b97148, 0x84be41de, 0x1adad47d, 0x6ddde4eb, 0xf4d4b551, 0x83d385c7,
-    0x136c9856, 0x646ba8c0, 0xfd62f97a, 0x8a65c9ec, 0x14015c4f, 0x63066cd9, 0xfa0f3d63, 0x8d080df5,
-    0x3b6e20c8, 0x4c69105e, 0xd56041e4, 0xa2677172, 0x3c03e4d1, 0x4b04d447, 0xd20d85fd, 0xa50ab56b,
-    0x35b5a8fa, 0x42b2986c, 0xdbbbc9d6, 0xacbcf940, 0x32d86ce3, 0x45df5c75, 0xdcd60dcf, 0xabd13d59,
-    0x26d930ac, 0x51de003a, 0xc8d75180, 0xbfd06116, 0x21b4f4b5, 0x56b3c423, 0xcfba9599, 0xb8bda50f,
-    0x2802b89e, 0x5f058808, 0xc60cd9b2, 0xb10be924, 0x2f6f7c87, 0x58684c11, 0xc1611dab, 0xb6662d3d,
-    0x76dc4190, 0x01db7106, 0x98d220bc, 0xefd5102a, 0x71b18589, 0x06b6b51f, 0x9fbfe4a5, 0xe8b8d433,
-    0x7807c9a2, 0x0f00f934, 0x9609a88e, 0xe10e9818, 0x7f6a0dbb, 0x086d3d2d, 0x91646c97, 0xe6635c01,
-    0x6b6b51f4, 0x1c6c6162, 0x856530d8, 0xf262004e, 0x6c0695ed, 0x1b01a57b, 0x8208f4c1, 0xf50fc457,
-    0x65b0d9c6, 0x12b7e950, 0x8bbeb8ea, 0xfcb9887c, 0x62dd1ddf, 0x15da2d49, 0x8cd37cf3, 0xfbd44c65,
-    0x4db26158, 0x3ab551ce, 0xa3bc0074, 0xd4bb30e2, 0x4adfa541, 0x3dd895d7, 0xa4d1c46d, 0xd3d6f4fb,
-    0x4369e96a, 0x346ed9fc, 0xad678846, 0xda60b8d0, 0x44042d73, 0x33031de5, 0xaa0a4c5f, 0xdd0d7cc9,
-    0x5005713c, 0x270241aa, 0xbe0b1010, 0xc90c2086, 0x5768b525, 0x206f85b3, 0xb966d409, 0xce61e49f,
-    0x5edef90e, 0x29d9c998, 0xb0d09822, 0xc7d7a8b4, 0x59b33d17, 0x2eb40d81, 0xb7bd5c3b, 0xc0ba6cad,
-    0xedb88320, 0x9abfb3b6, 0x03b6e20c, 0x74b1d29a, 0xead54739, 0x9dd277af, 0x04db2615, 0x73dc1683,
-    0xe3630b12, 0x94643b84, 0x0d6d6a3e, 0x7a6a5aa8, 0xe40ecf0b, 0x9309ff9d, 0x0a00ae27, 0x7d079eb1,
-    0xf00f9344, 0x8708a3d2, 0x1e01f268, 0x6906c2fe, 0xf762575d, 0x806567cb, 0x196c3671, 0x6e6b06e7,
-    0xfed41b76, 0x89d32be0, 0x10da7a5a, 0x67dd4acc, 0xf9b9df6f, 0x8ebeeff9, 0x17b7be43, 0x60b08ed5,
-    0xd6d6a3e8, 0xa1d1937e, 0x38d8c2c4, 0x4fdff252, 0xd1bb67f1, 0xa6bc5767, 0x3fb506dd, 0x48b2364b,
-    0xd80d2bda, 0xaf0a1b4c, 0x36034af6, 0x41047a60, 0xdf60efc3, 0xa867df55, 0x316e8eef, 0x4669be79,
-    0xcb61b38c, 0xbc66831a, 0x256fd2a0, 0x5268e236, 0xcc0c7795, 0xbb0b4703, 0x220216b9, 0x5505262f,
-    0xc5ba3bbe, 0xb2bd0b28, 0x2bb45a92, 0x5cb36a04, 0xc2d7ffa7, 0xb5d0cf31, 0x2cd99e8b, 0x5bdeae1d,
-    0x9b64c2b0, 0xec63f226, 0x756aa39c, 0x026d930a, 0x9c0906a9, 0xeb0e363f, 0x72076785, 0x05005713,
-    0x95bf4a82, 0xe2b87a14, 0x7bb12bae, 0x0cb61b38, 0x92d28e9b, 0xe5d5be0d, 0x7cdcefb7, 0x0bdbdf21,
-    0x86d3d2d4, 0xf1d4e242, 0x68ddb3f8, 0x1fda836e, 0x81be16cd, 0xf6b9265b, 0x6fb077e1, 0x18b74777,
-    0x88085ae6, 0xff0f6a70, 0x66063bca, 0x11010b5c, 0x8f659eff, 0xf862ae69, 0x616bffd3, 0x166ccf45,
-    0xa00ae278, 0xd70dd2ee, 0x4e048354, 0x3903b3c2, 0xa7672661, 0xd06016f7, 0x4969474d, 0x3e6e77db,
-    0xaed16a4a, 0xd9d65adc, 0x40df0b66, 0x37d83bf0, 0xa9bcae53, 0xdebb9ec5, 0x47b2cf7f, 0x30b5ffe9,
-    0xbdbdf21c, 0xcabac28a, 0x53b39330, 0x24b4a3a6, 0xbad03605, 0xcdd70693, 0x54de5729, 0x23d967bf,
-    0xb3667a2e, 0xc4614ab8, 0x5d681b02, 0x2a6f2b94, 0xb40bbe37, 0xc30c8ea1, 0x5a05df1b, 0x2d02ef8d,
-];
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut c: u32 = 0xFFFF_FFFF;
-    for &b in data {
-        c = CRC32_TABLE[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
-    }
-    c ^ 0xFFFF_FFFF
-}
-
 fn now_nanos() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3056,84 +2814,9 @@ fn now_iso_approx() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as IoWrite;
-
-    pub(super) struct TempDir(pub(super) PathBuf);
-    impl TempDir {
-        pub(super) fn new(tag: &str) -> Self {
-            let p = std::env::temp_dir().join(format!(
-                "aether-au-{tag}-{}-{}",
-                std::process::id(),
-                now_nanos()
-            ));
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-        pub(super) fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    pub(super) fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut zip = Vec::new();
-        let mut cd = Vec::new();
-        for (name, data) in entries {
-            let offset = zip.len() as u32;
-            let name_bytes = name.as_bytes();
-            let size = data.len() as u32;
-            let crc = crc32(data);
-
-            zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-            zip.extend_from_slice(&20u16.to_le_bytes());
-            zip.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 names
-            zip.extend_from_slice(&0u16.to_le_bytes()); // method = store
-            zip.extend_from_slice(&0u16.to_le_bytes());
-            zip.extend_from_slice(&0u16.to_le_bytes());
-            zip.extend_from_slice(&crc.to_le_bytes());
-            zip.extend_from_slice(&size.to_le_bytes());
-            zip.extend_from_slice(&size.to_le_bytes());
-            zip.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-            zip.extend_from_slice(&0u16.to_le_bytes());
-            zip.extend_from_slice(name_bytes);
-            zip.extend_from_slice(data);
-
-            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-            cd.extend_from_slice(&20u16.to_le_bytes());
-            cd.extend_from_slice(&20u16.to_le_bytes());
-            cd.extend_from_slice(&0x0800u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&crc.to_le_bytes());
-            cd.extend_from_slice(&size.to_le_bytes());
-            cd.extend_from_slice(&size.to_le_bytes());
-            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u32.to_le_bytes());
-            cd.extend_from_slice(&offset.to_le_bytes());
-            cd.extend_from_slice(name_bytes);
-        }
-        let cd_offset = zip.len() as u32;
-        let cd_size = cd.len() as u32;
-        zip.extend_from_slice(&cd);
-        zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-        zip.extend_from_slice(&0u16.to_le_bytes());
-        zip.extend_from_slice(&0u16.to_le_bytes());
-        zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        zip.extend_from_slice(&cd_size.to_le_bytes());
-        zip.extend_from_slice(&cd_offset.to_le_bytes());
-        zip.extend_from_slice(&0u16.to_le_bytes());
-        zip
-    }
+    use crate::temp_dir::TempDir;
+    use crate::update_archive::{build_stored_zip, crc32};
+    use std::io::{Read, Write as IoWrite};
 
     /// Builds a ZIP that uses method 8 (deflate) + data descriptor (flag 0x0808)
     /// like PowerShell's `Compress-Archive` (System.IO.Compression).

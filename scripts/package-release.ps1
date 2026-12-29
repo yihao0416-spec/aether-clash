@@ -300,22 +300,6 @@ function Assert-StageSnapshotUnchanged([string]$StageDir, $BeforeSnap, [string]$
     }
 }
 
-function Find-Makensis([string]$Root) {
-    $candidates = New-Object System.Collections.Generic.List[string]
-    $candidates.Add((Join-Path $Root 'target\installer-tools\nsis\makensis.exe'))
-    $cmd = Get-Command makensis -ErrorAction SilentlyContinue
-    if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) { $candidates.Add($cmd.Source) }
-    $candidates.Add('C:\Program Files (x86)\NSIS\makensis.exe')
-    $candidates.Add('C:\Program Files\NSIS\makensis.exe')
-    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        $candidates.Add((Join-Path $env:LOCALAPPDATA 'Programs\NSIS\makensis.exe'))
-    }
-    foreach ($c in $candidates) {
-        if (Test-Path -LiteralPath $c -PathType Leaf) { return $c }
-    }
-    return $null
-}
-
 try {
     $repoRoot = Split-Path -Parent $PSScriptRoot
     $script:PsExe = (Get-Process -Id $PID).Path

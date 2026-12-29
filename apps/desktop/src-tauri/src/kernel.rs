@@ -20,10 +20,10 @@ use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use aether_core::controller::{ControllerClient, ProxiesResponse};
+use aether_core::controller::{ControllerClient, ProxiesResponse, ProxyPayload};
 use aether_core::hash::sha256_hex;
 use aether_core::profile::render::{detect_kind, SourceKind};
 use aether_core::profile::staging::{
@@ -125,10 +125,12 @@ impl Drop for TransitionGuard<'_> {
     }
 }
 
-fn free_port() -> Option<u16> {
-    TcpListener::bind(("127.0.0.1", 0))
-        .ok()
-        .and_then(|l| l.local_addr().ok().map(|a| a.port()))
+pub(crate) fn free_controller_port(mixed_port: u16) -> Option<u16> {
+    (0..16).find_map(|_| {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
+        let port = listener.local_addr().ok()?.port();
+        (port != mixed_port).then_some(port)
+    })
 }
 
 /// Returns `true` when `port` can be bound on both TCP and UDP on loopback.
@@ -158,7 +160,13 @@ pub fn mixed_port_is_free(port: u16) -> bool {
 /// Prefers `17890..=17990` first so it stays outside Windows' dynamic ephemeral
 /// range (`49152..65535`), where Hyper-V/WSL frequently reserve UDP exclusions.
 pub fn free_mixed_port() -> Option<u16> {
-    for port in 17890..=17990 {
+    // A probe releases both sockets before the child can bind. Avoid offering
+    // the same candidate to concurrent starts in this process.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    const FIRST: u16 = 17890;
+    const COUNT: usize = (17990 - FIRST + 1) as usize;
+    for _ in 0..COUNT {
+        let port = FIRST + (NEXT.fetch_add(1, Ordering::Relaxed) % COUNT) as u16;
         if mixed_port_is_free(port) {
             return Some(port);
         }
@@ -408,6 +416,83 @@ pub enum ActiveKernel {
     Tun,
 }
 
+/// Only simultaneous reads of the same controller can share a response.
+/// The slot holds no data once the last reader leaves.
+#[derive(Default)]
+struct ReadSlot<T>(Mutex<Weak<PendingRead<T>>>);
+
+struct PendingRead<T> {
+    endpoint: (u16, String),
+    result: OnceLock<Result<Arc<T>, String>>,
+}
+
+impl<T> ReadSlot<T> {
+    fn join(&self, endpoint: (u16, String)) -> Arc<PendingRead<T>> {
+        let mut slot = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(read) = slot.upgrade() {
+            if read.endpoint == endpoint && read.result.get().is_none() {
+                return read;
+            }
+        }
+        let read = Arc::new(PendingRead {
+            endpoint,
+            result: OnceLock::new(),
+        });
+        *slot = Arc::downgrade(&read);
+        read
+    }
+
+    fn invalidate(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Weak::new();
+    }
+}
+
+type ProxyMap = BTreeMap<String, serde_json::Value>;
+
+/// Keep just the last wire payload for equality checks, shared by both windows.
+/// A revision is never reused, including when a session ends.
+#[derive(Default)]
+struct ProxyRevision {
+    number: u64,
+    payload: Option<Arc<ProxyPayload>>,
+}
+
+/// Legacy callers get the original map. Windows polling for changes start at 0.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum ProxyList {
+    Full(ProxyMap),
+    Snapshot(u64, Option<ProxyMap>),
+}
+
+impl ProxyList {
+    fn read(
+        payload: Arc<ProxyPayload>,
+        latest: &Mutex<ProxyRevision>,
+        known: Option<u64>,
+    ) -> Result<Self, String> {
+        let decode = || payload.decode().map(|r| r.proxies).map_err(|e| e.to_string());
+        let Some(known) = known else {
+            return decode().map(Self::Full);
+        };
+        {
+            let last = latest.lock().unwrap_or_else(|p| p.into_inner());
+            if known == last.number && last.payload.as_ref() == Some(&payload) {
+                return Ok(Self::Snapshot(known, None));
+            }
+        }
+        // Only publish successfully decoded data. Another window may have
+        // published the same response while we were parsing.
+        let proxies = decode()?;
+        let mut last = latest.lock().unwrap_or_else(|p| p.into_inner());
+        if last.payload.as_ref() != Some(&payload) {
+            last.number += 1;
+            last.payload = Some(payload);
+        }
+        Ok(Self::Snapshot(last.number, Some(proxies)))
+    }
+}
+
 /// The kernel manager owned by the Tauri app state.
 pub struct KernelManager {
     pub data_root: PathBuf,
@@ -431,6 +516,9 @@ pub struct KernelManager {
     /// PID of the helper-owned TUN kernel, captured when the helper reported
     /// the kernel running. Read by `runtime_metrics` without any IPC.
     external_pid: Mutex<Option<u32>>,
+    proxy_reads: ReadSlot<ProxyPayload>,
+    proxy_revision: Mutex<ProxyRevision>,
+    connection_reads: ReadSlot<Vec<serde_json::Value>>,
     /// `> 0` while an intentional transition is in progress (see `TransitionGuard`).
     transitions: AtomicUsize,
     tun_hooks: Mutex<Option<TunHooks>>,
@@ -767,6 +855,9 @@ impl KernelManager {
             external_controller: Mutex::new(None),
             external_started: Mutex::new(None),
             external_pid: Mutex::new(None),
+            proxy_reads: ReadSlot::default(),
+            proxy_revision: Mutex::default(),
+            connection_reads: ReadSlot::default(),
             transitions: AtomicUsize::new(0),
             tun_hooks: Mutex::new(None),
             desired_rule_mode: RwLock::new("rule".to_string()),
@@ -1002,7 +1093,7 @@ impl KernelManager {
     pub fn static_check(&self, data_dir: &Path, config_path: &Path) -> Result<(), String> {
         let _ = ensure_geo_databases(&self.data_root);
         if data_dir != self.data_root {
-            let _ = ensure_geo_databases_from(data_dir, &[self.data_root.clone()]);
+            let _ = ensure_geo_databases_from(data_dir, std::slice::from_ref(&self.data_root));
         }
         let mut cmd = Command::new(self.kernel_exe());
         cmd.arg("-t")
@@ -1042,7 +1133,7 @@ impl KernelManager {
     ) -> Result<KernelProcess, String> {
         let _ = ensure_geo_databases(&self.data_root);
         if data_dir != self.data_root {
-            let _ = ensure_geo_databases_from(data_dir, &[self.data_root.clone()]);
+            let _ = ensure_geo_databases_from(data_dir, std::slice::from_ref(&self.data_root));
         }
         self.spawn_process(data_dir, config_path, controller_port, secret)
     }
@@ -2133,7 +2224,7 @@ impl KernelManager {
     pub fn start_or_reload_main(&self, final_path: &Path) -> Result<(), String> {
         // Determine ports and secret.
         let mixed = self.mixed_port();
-        let controller_port = free_port().ok_or("no free controller port")?;
+        let controller_port = free_controller_port(mixed).ok_or("no free controller port")?;
         let secret = random_secret();
         let config_path = self.prepare_runtime_config(final_path, mixed, controller_port, &secret)?;
 
@@ -2265,7 +2356,7 @@ impl KernelManager {
                 );
             }
             let mut profile = map
-                .get(&Yaml::String("profile".into()))
+                .get("profile")
                 .and_then(|v| v.as_mapping())
                 .cloned()
                 .unwrap_or_default();
@@ -2288,6 +2379,7 @@ impl KernelManager {
                 proc.kill();
             }
         }
+        self.invalidate_reads();
         *self.running_profile.lock().unwrap_or_else(|p| p.into_inner()) = None;
         *self.running_version.lock().unwrap_or_else(|p| p.into_inner()) = None;
         *self.active_profile.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -2336,6 +2428,15 @@ impl KernelManager {
     /// Controller client for the running kernel. `timeout` overrides the 1.5 s
     /// default transport budget (delay probes need it to outwait mihomo).
     fn main_client_with(&self, timeout: Option<Duration>) -> Result<ControllerClient, String> {
+        let (port, secret) = self.main_endpoint()?;
+        match timeout {
+            Some(t) => ControllerClient::new(port, secret, t)
+                .map_err(|e| format!("controller client: {e}")),
+            None => Self::client_for(port, &secret),
+        }
+    }
+
+    fn main_endpoint(&self) -> Result<(u16, String), String> {
         let sidecar = {
             let guard = self.process.lock().unwrap_or_else(|p| p.into_inner());
             guard
@@ -2343,17 +2444,31 @@ impl KernelManager {
                 .map(|proc| (proc.controller_port, proc.secret.clone()))
         };
         // `process` lock released before touching the external endpoint mutex.
-        let (port, secret) = match sidecar {
-            Some(pair) => pair,
-            None => self
-                .external_controller()
-                .ok_or_else(|| "kernel is not running".to_string())?,
-        };
-        match timeout {
-            Some(t) => ControllerClient::new(port, secret.as_str(), t)
-                .map_err(|e| format!("controller client: {e}")),
-            None => Self::client_for(port, secret.as_str()),
-        }
+        sidecar
+            .or_else(|| self.external_controller())
+            .ok_or_else(|| "kernel is not running".to_string())
+    }
+
+    fn read_snapshot<T>(
+        &self,
+        slot: &ReadSlot<T>,
+        fetch: impl FnOnce(&ControllerClient) -> Result<T, CoreError>,
+    ) -> Result<Arc<T>, String> {
+        let read = slot.join(self.main_endpoint()?);
+        // All process and slot locks have been released before network I/O.
+        read.result
+            .get_or_init(|| {
+                let (port, secret) = &read.endpoint;
+                let client = Self::client_for(*port, secret)?;
+                fetch(&client).map(Arc::new).map_err(|e| e.to_string())
+            })
+            .clone()
+    }
+
+    fn invalidate_reads(&self) {
+        self.proxy_reads.invalidate();
+        self.connection_reads.invalidate();
+        self.proxy_revision.lock().unwrap_or_else(|p| p.into_inner()).payload = None;
     }
 
     /// Register the controller endpoint of the helper-owned TUN kernel.
@@ -2362,6 +2477,7 @@ impl KernelManager {
             .external_controller
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some((port, secret));
+        self.invalidate_reads();
         *self
             .external_started
             .lock()
@@ -2374,6 +2490,7 @@ impl KernelManager {
             .external_controller
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
+        self.invalidate_reads();
         *self
             .external_started
             .lock()
@@ -2388,15 +2505,23 @@ impl KernelManager {
             .clone()
     }
 
-    pub fn list_proxies(&self) -> Result<BTreeMap<String, serde_json::Value>, String> {
-        let client = self.main_client()?;
-        let resp = client.proxies().map_err(|e| e.to_string())?;
-        Ok(resp.proxies)
+    fn proxy_payload(&self) -> Result<Arc<ProxyPayload>, String> {
+        self.read_snapshot(&self.proxy_reads, ControllerClient::proxy_payload)
+    }
+
+    pub(crate) fn proxy_list(&self, revision: Option<u64>) -> Result<ProxyList, String> {
+        ProxyList::read(self.proxy_payload()?, &self.proxy_revision, revision)
+    }
+
+    pub fn list_proxies(&self) -> Result<ProxyMap, String> {
+        self.proxy_payload()?.decode().map(|r| r.proxies).map_err(|e| e.to_string())
     }
 
     pub fn select_proxy(&self, group: &str, name: &str) -> Result<(), String> {
         let client = self.main_client()?;
-        client.select_proxy(group, name).map_err(|e| e.to_string())
+        let result = client.select_proxy(group, name).map_err(|e| e.to_string());
+        self.proxy_reads.invalidate();
+        result
     }
 
     pub(crate) fn preview_delays(
@@ -2405,7 +2530,7 @@ impl KernelManager {
         names: &[String],
         url: &str,
     ) -> Result<BTreeMap<String, i64>, String> {
-        let port = free_port().ok_or("没有可用的本地测速端口")?;
+        let port = free_controller_port(0).ok_or("没有可用的本地测速端口")?;
         let secret = random_secret();
         let dir = self.data_root.join("runtime").join(format!("staging-probe-{}", new_session_id()));
         std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
@@ -2487,15 +2612,28 @@ impl KernelManager {
         client.group_delay(group, url, timeout_ms).map_err(|e| e.to_string())
     }
 
+    pub(crate) fn connection_rows(&self) -> Result<Arc<Vec<serde_json::Value>>, String> {
+        self.read_snapshot(&self.connection_reads, |client| {
+            Ok(client.connections()?.connections)
+        })
+    }
+
     pub fn connections(&self) -> Result<serde_json::Value, String> {
-        let client = self.main_client()?;
-        let resp = client.connections().map_err(|e| e.to_string())?;
-        serde_json::to_value(resp).map_err(|e| e.to_string())
+        self.connections_limited(None)
+    }
+
+    pub(crate) fn connections_limited(
+        &self,
+        limit: Option<usize>,
+    ) -> Result<serde_json::Value, String> {
+        Ok(connection_view(self.connection_rows()?, limit))
     }
 
     pub fn close_connections(&self) -> Result<(), String> {
         let client = self.main_client()?;
-        client.close_connections().map_err(|e| e.to_string())
+        let result = client.close_connections().map_err(|e| e.to_string());
+        self.connection_reads.invalidate();
+        result
     }
 
     pub fn patch_mode(&self, mode: &str) -> Result<(), String> {
@@ -2617,6 +2755,35 @@ pub fn cleanup_runtime(data_root: &Path) -> usize {
     removed
 }
 
+/// Keep the full snapshot for statistics and requests. Other windows only
+/// transfer the rows they display, with counts from before truncation.
+fn connection_view(rows: Arc<Vec<serde_json::Value>>, limit: Option<usize>) -> serde_json::Value {
+    let mut snapshot = serde_json::json!({});
+    let rows = if let Some(limit) = limit {
+        let tcp = rows
+            .iter()
+            .filter(|row| {
+                row["metadata"]["network"]
+                    .as_str()
+                    .is_some_and(|network| network.eq_ignore_ascii_case("tcp"))
+            })
+            .count();
+        snapshot["total"] = rows.len().into();
+        snapshot["tcp"] = tcp.into();
+        match Arc::try_unwrap(rows) {
+            Ok(mut owned) => {
+                owned.truncate(limit);
+                owned
+            }
+            Err(shared) => shared[..limit.min(shared.len())].to_vec(),
+        }
+    } else {
+        Arc::unwrap_or_clone(rows)
+    };
+    snapshot["connections"] = serde_json::Value::Array(rows);
+    snapshot
+}
+
 /// Compute local file references for a rendered `final.yaml` (used by callers).
 pub fn local_files_of(final_yaml: &[u8]) -> Vec<String> {
     serde_yaml::from_slice::<Yaml>(final_yaml)
@@ -2632,6 +2799,66 @@ pub fn payload_kind(source: &[u8]) -> SourceKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_catalog_only_omits_the_exact_revision_held_by_the_caller() {
+        use serde_json::json;
+        let latest = Mutex::default();
+        let map = json!({"G":{"now":"A"}});
+        let read = |known, node| {
+            let raw = json!({"proxies":{"G":{"now":node}}}).to_string();
+            let payload = Arc::new(ProxyPayload(raw.into_bytes()));
+            serde_json::to_value(ProxyList::read(payload, &latest, known).unwrap()).unwrap()
+        };
+        assert_eq!(read(None, "A"), map);
+        assert_eq!(read(Some(0), "A"), json!([1, map]));
+        assert_eq!(read(Some(1), "A"), json!([1, null]));
+        assert_eq!(read(Some(0), "A"), json!([1, map]));
+        assert!(ProxyList::read(Arc::default(), &latest, Some(1)).is_err());
+        assert_eq!(read(Some(1), "B"), json!([2, {"G":{"now":"B"}}]));
+        latest.lock().unwrap().payload = None;
+        assert_eq!(read(Some(2), "B"), json!([3, {"G":{"now":"B"}}]));
+    }
+
+    #[test]
+    fn snapshot_reads_only_join_pending_requests_for_the_same_session() {
+        let slot = ReadSlot::<usize>::default();
+        let endpoint = (1234, String::from("first"));
+        let first = slot.join(endpoint.clone());
+        let second = slot.join(endpoint.clone());
+        assert!(Arc::ptr_eq(&first, &second));
+        first.result.set(Err("timeout".into())).unwrap();
+        assert!(second.result.get().unwrap().is_err());
+        let retry = slot.join(endpoint.clone());
+        assert!(!Arc::ptr_eq(&first, &retry));
+        slot.invalidate();
+        let after_write = slot.join(endpoint);
+        assert!(!Arc::ptr_eq(&retry, &after_write));
+        let restarted = slot.join((1234, String::from("next")));
+        assert!(!Arc::ptr_eq(&after_write, &restarted));
+    }
+
+    #[test]
+    fn limited_connection_views_count_all_rows_without_changing_the_full_response() {
+        use serde_json::json;
+        let rows = Arc::new(vec![
+            json!({"id": "one", "metadata": {"network": "udp"}}),
+            json!({"id": "two", "metadata": {"network": "TCP"}}),
+            json!({"id": "three", "metadata": {"network": "tcp"}}),
+        ]);
+        assert_eq!(
+            connection_view(rows.clone(), None),
+            json!({"connections": *rows})
+        );
+        assert_eq!(
+            connection_view(rows.clone(), Some(1)),
+            json!({"connections": [rows[0]], "total": 3, "tcp": 2})
+        );
+        assert_eq!(
+            connection_view(rows, Some(0)),
+            json!({"connections": [], "total": 3, "tcp": 2})
+        );
+    }
 
     #[test]
     fn preview_probe_is_isolated_and_measures_local_nodes() {
@@ -2808,7 +3035,7 @@ rule-providers: {bad: {type: http}}
         std::fs::write(dst.join("Country.mmdb"), &existing).unwrap();
         std::fs::write(src.join("Country.mmdb"), vec![4u8; 2048]).unwrap();
 
-        let copied = ensure_geo_databases_from(&dst, &[src.clone()]);
+        let copied = ensure_geo_databases_from(&dst, std::slice::from_ref(&src));
         assert_eq!(copied, 2);
         assert!(dst.join("geoip.metadb").is_file());
         assert!(dst.join("geosite.dat").is_file());
@@ -3057,82 +3284,29 @@ rule-providers:
         assert!(validate_staging_derivation(&non_zero, &d2).is_err());
     }
 
-    /// Local loopback HTTP stub serving `/version` and `/configs`. `interval_at`
-    /// maps elapsed time since server start to the `geo-update-interval` value.
-    fn spawn_configs_stub(
-        interval_at: Arc<dyn Fn(Duration) -> u64 + Send + Sync>,
-    ) -> (u16, Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
-        use std::io::{Read, Write};
-        use std::sync::atomic::{AtomicBool, Ordering as AOrdering};
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
+    fn configs_stub(interval_at: impl Fn(Duration) -> u64 + Send + 'static) -> crate::test_controller::TestController {
         let started = Instant::now();
-        let handle = std::thread::spawn(move || {
-            while !stop_flag.load(AOrdering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                        let mut buf = Vec::new();
-                        let mut chunk = [0u8; 1024];
-                        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                            match stream.read(&mut chunk) {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                            }
-                        }
-                        let head = String::from_utf8_lossy(&buf);
-                        let path = head
-                            .split_whitespace()
-                            .nth(1)
-                            .unwrap_or("/")
-                            .to_string();
-                        let body = if path.starts_with("/version") {
-                            "{\"version\":\"v1.19.35\",\"meta\":true}".to_string()
-                        } else if path.starts_with("/configs") {
-                            let v = interval_at(started.elapsed());
-                            format!("{{\"geo-update-interval\":{v},\"mode\":\"rule\"}}")
-                        } else {
-                            "{}".to_string()
-                        };
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
-                        let _ = stream.flush();
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
-                }
+        crate::test_controller::TestController::start(move |_, path| match path {
+            "/version" => (200, r#"{"version":"v1.19.35","meta":true}"#.to_string()),
+            "/configs" => {
+                let interval = interval_at(started.elapsed());
+                (200, format!(r#"{{"geo-update-interval":{interval},"mode":"rule"}}"#))
             }
-        });
-        (port, stop, handle)
-    }
-
-    fn stop_configs_stub(stop: Arc<std::sync::atomic::AtomicBool>, h: std::thread::JoinHandle<()>) {
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = h.join();
+            _ => (404, "{}".to_string()),
+        })
     }
 
     #[test]
     fn init_wait_returns_immediately_when_no_provider_blocks() {
-        let (port, stop, handle) = spawn_configs_stub(Arc::new(|_| 24));
+        let server = configs_stub(|_| 24);
         let t0 = Instant::now();
         let res = KernelManager::wait_initialization(
-            port,
+            server.port,
             "secret",
             Duration::from_secs(5),
             || true,
         );
         let elapsed = t0.elapsed();
-        stop_configs_stub(stop, handle);
         assert!(res.is_ok(), "unexpected error: {res:?}");
         assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
     }
@@ -3142,22 +3316,21 @@ rule-providers:
         // Provider stays in initial load (geo-update-interval == 0) for 6.5 s
         // — longer than any quiet window or /version timeout — then finishes
         // (success or 503 both transition to the non-zero default 24).
-        let (port, stop, handle) = spawn_configs_stub(Arc::new(|elapsed| {
+        let server = configs_stub(|elapsed| {
             if elapsed < Duration::from_millis(6500) {
                 0
             } else {
                 24
             }
-        }));
+        });
         let t0 = Instant::now();
         let res = KernelManager::wait_initialization(
-            port,
+            server.port,
             "secret",
             Duration::from_secs(15),
             || true,
         );
         let elapsed = t0.elapsed();
-        stop_configs_stub(stop, handle);
         assert!(res.is_ok(), "expected ready after provider settled, got {res:?}");
         assert!(
             elapsed >= Duration::from_millis(6300),
@@ -3167,10 +3340,10 @@ rule-providers:
 
     #[test]
     fn init_wait_times_out_on_persistent_zero_and_on_child_exit() {
-        let (port, stop, handle) = spawn_configs_stub(Arc::new(|_| 0));
+        let server = configs_stub(|_| 0);
         let t0 = Instant::now();
         let timeout_res = KernelManager::wait_initialization(
-            port,
+            server.port,
             "secret",
             Duration::from_millis(1200),
             || true,
@@ -3182,13 +3355,12 @@ rule-providers:
 
         let t1 = Instant::now();
         let exit_res = KernelManager::wait_initialization(
-            port,
+            server.port,
             "secret",
             Duration::from_secs(30),
             || t1.elapsed() < Duration::from_millis(300),
         );
         let exit_elapsed = t1.elapsed();
-        stop_configs_stub(stop, handle);
         assert!(exit_res.is_err());
         assert!(exit_res.unwrap_err().contains("exited"));
         assert!(exit_elapsed < Duration::from_secs(3));

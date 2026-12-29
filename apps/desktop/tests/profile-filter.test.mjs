@@ -46,6 +46,16 @@ function makeLocalPending(overrides = {}) {
   });
 }
 
+test('equal quotas use the nearest expiry with inclusive 24-hour boundaries', () => {
+  const saved = [800000, 200000, 500000].map((expire) =>
+    makeProfile({ meta: { name: 'Saved', userinfo: { total: 1024, expire } } }));
+  const candidates = [-86401, -86400, 86400, 86401].map((offset) =>
+    makeLocalPending({ meta: { name: 'New', userinfo: { total: 1024, expire: 500000 + offset } } }));
+  const result = partitionProfiles([...saved, ...candidates]);
+  assert.deepEqual(result.discovered, [candidates[0], candidates[3]]);
+  assert.deepEqual(result.skippedDuplicates, [candidates[1], candidates[2]]);
+});
+
 test('excludes local duplicate matching name of existing URL subscription (示例订阅A)', () => {
   const mine = makeProfile({
     meta: {

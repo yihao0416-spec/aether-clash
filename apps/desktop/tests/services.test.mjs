@@ -1,13 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import ts from 'typescript';
-
-const source = readFileSync(new URL('../src/lib/services.ts', import.meta.url), 'utf8');
-const { outputText } = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-});
-const {
+import {
   DEFAULT_SERVICES,
   DEFAULT_PINNED_SERVICES,
   MAX_PINNED_SERVICES,
@@ -16,7 +9,7 @@ const {
   sanitizeServicePrefs,
   resolveVisibleServices,
   resolvePinnedServices,
-} = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`);
+} from '../src/lib/services.ts';
 
 test('DEFAULT_SERVICES ships 12 built-in connectivity targets', () => {
   assert.equal(DEFAULT_SERVICES.length, 12);

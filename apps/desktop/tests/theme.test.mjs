@@ -1,19 +1,8 @@
 // Regression tests for the pure theme engine (`src/lib/theme-tokens.ts`).
-//
-// Same harness as `outbound.test.mjs`: Node's built-in `node:test` + the
-// TypeScript compiler that is already a devDependency (the module has no
-// imports, so the transpiled output can be loaded from a `data:` URL).
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import ts from 'typescript';
-
-const source = readFileSync(new URL('../src/lib/theme-tokens.ts', import.meta.url), 'utf8');
-const { outputText } = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-});
-const {
+import {
   DEFAULT_THEME,
   LIGHT_MAX_SATURATION,
   THEME_PRESETS,
@@ -21,7 +10,7 @@ const {
   deriveTonal,
   sanitizeTheme,
   saturationOf,
-} = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`);
+} from '../src/lib/theme-tokens.ts';
 
 test('the default theme follows the system and is never hard-coded dark', () => {
   // Regression: "恢复默认外观" used to land on 深色.

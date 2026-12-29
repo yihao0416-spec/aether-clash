@@ -5,16 +5,8 @@
   import { listen } from '@tauri-apps/api/event';
   import { store, ruleModeLabel, type Tab } from './lib/store.svelte';
   import { isKernelTransitioning, isProxyEngaged, kernelStatusText } from './lib/profile-lifecycle';
-  import {
-    theme,
-    THEME_PRESETS,
-    type BorderStyle,
-    type CardRadius,
-    type Density,
-    type FontSize,
-    type Motion,
-    type ThemeMode,
-  } from './lib/theme.svelte';
+  import { theme } from './lib/theme.svelte';
+  import ThemeControls from './lib/ThemeControls.svelte';
   import { formatRate } from './lib/format';
   import Icon from './lib/Icon.svelte';
   import UpdateModal from './lib/UpdateModal.svelte';
@@ -24,11 +16,14 @@
   import * as api from './lib/ipc';
   import * as win from './lib/window';
   import Dashboard from './views/Dashboard.svelte';
-  import Proxies from './views/Proxies.svelte';
-  import Profiles from './views/Profiles.svelte';
-  import Traffic from './views/Traffic.svelte';
-  import Logs from './views/Logs.svelte';
-  import Settings from './views/Settings.svelte';
+
+  const pages = {
+    proxies: () => import('./views/Proxies.svelte'),
+    profiles: () => import('./views/Profiles.svelte'),
+    traffic: () => import('./views/Traffic.svelte'),
+    logs: () => import('./views/Logs.svelte'),
+    settings: () => import('./views/Settings.svelte'),
+  };
 
   const NAV: { id: Tab; label: string; icon: string }[] = [
     { id: 'dashboard', label: '仪表盘', icon: 'dashboard' },
@@ -37,37 +32,6 @@
     { id: 'logs', label: '请求', icon: 'logs' },
     { id: 'traffic', label: '流量统计', icon: 'chart' },
     { id: 'settings', label: '设置', icon: 'settings' },
-  ];
-
-  const BORDERS: { id: BorderStyle; label: string }[] = [
-    { id: 'none', label: '无边框' },
-    { id: 'subtle', label: '微边框' },
-    { id: 'outlined', label: '描边' },
-    { id: 'accent', label: '主题色' },
-  ];
-  const RADII: { id: CardRadius; label: string }[] = [
-    { id: 'sharp', label: '利落' },
-    { id: 'standard', label: '标准' },
-    { id: 'rounded', label: '圆润' },
-  ];
-  const MODES: { id: ThemeMode; label: string }[] = [
-    { id: 'auto', label: '跟随系统' },
-    { id: 'light', label: '浅色' },
-    { id: 'dark', label: '深色' },
-  ];
-  const DENSITIES: { id: Density; label: string }[] = [
-    { id: 'compact', label: '紧凑' },
-    { id: 'standard', label: '标准' },
-    { id: 'relaxed', label: '舒展' },
-  ];
-  const FONT_SIZES: { id: FontSize; label: string }[] = [
-    { id: 'small', label: '小' },
-    { id: 'standard', label: '标准' },
-    { id: 'large', label: '大' },
-  ];
-  const MOTIONS: { id: Motion; label: string }[] = [
-    { id: 'standard', label: '标准' },
-    { id: 'reduced', label: '减弱' },
   ];
 
   let collapsed = $state(false);
@@ -393,16 +357,12 @@
           <div class="page-stage">
             {#if store.tab === 'dashboard'}
               <Dashboard />
-            {:else if store.tab === 'proxies'}
-              <Proxies />
-            {:else if store.tab === 'profiles'}
-              <Profiles />
-            {:else if store.tab === 'traffic'}
-              <Traffic />
-            {:else if store.tab === 'logs'}
-              <Logs />
             {:else}
-              <Settings />
+              {#await pages[store.tab]() then page}
+                <page.default />
+              {:catch error}
+                <p class="empty err">页面加载失败，切换页面后可重试。{String(error)}</p>
+              {/await}
             {/if}
           </div>
         {/key}
@@ -433,112 +393,15 @@
         </button>
       </div>
 
-      <div class="field">
-        <span class="muted small">主题模式</span>
-        <div class="seg" role="group" aria-label="主题模式">
-          {#each MODES as m (m.id)}
-            <button type="button" class={theme.mode === m.id ? 'active' : ''} onclick={() => theme.setMode(m.id)}>
-              {m.label}
-            </button>
-          {/each}
-        </div>
-      </div>
-
-      <div class="field">
-        <span class="muted small">主题配色</span>
-        <div class="swatches">
-          {#each THEME_PRESETS as p (p.id)}
-            <button
-              type="button"
-              class="swatch {theme.seed === p.seed ? 'active' : ''}"
-              style={`background:${p.seed}`}
-              title={p.name}
-              aria-label={p.name}
-              aria-pressed={theme.seed === p.seed}
-              onclick={() => theme.setSeed(p.seed)}
-            ></button>
-          {/each}
-          <label class="swatch custom" title="自定义颜色">
-            <input
-              type="color"
-              value={theme.seed}
-              aria-label="自定义主题色"
-              oninput={(e) => theme.setSeed((e.currentTarget as HTMLInputElement).value)}
-            />
-            <Icon name="palette" size={14} />
-          </label>
-        </div>
-      </div>
-
-      <div class="field row">
-        <span class="muted small">纯黑模式（AMOLED）</span>
-        <span class="spacer"></span>
-        <label class="switch">
-          <input
-            type="checkbox"
-            checked={theme.pureBlack}
-            disabled={theme.resolved !== 'dark'}
-            aria-label="纯黑模式"
-            onchange={(e) => theme.setPureBlack((e.currentTarget as HTMLInputElement).checked)}
-          />
-          <span class="track"></span>
-        </label>
-      </div>
-
-      <div class="field">
-        <span class="muted small">卡片边框</span>
-        <div class="seg" role="group" aria-label="卡片边框">
-          {#each BORDERS as b (b.id)}
-            <button type="button" class={theme.borderStyle === b.id ? 'active' : ''} onclick={() => theme.setBorderStyle(b.id)}>
-              {b.label}
-            </button>
-          {/each}
-        </div>
-      </div>
-
-      <div class="field">
-        <span class="muted small">卡片圆角</span>
-        <div class="seg" role="group" aria-label="卡片圆角">
-          {#each RADII as r (r.id)}
-            <button type="button" class={theme.cardRadius === r.id ? 'active' : ''} onclick={() => theme.setCardRadius(r.id)}>
-              {r.label}
-            </button>
-          {/each}
-        </div>
-      </div>
-
-      <div class="field">
-        <span class="muted small">界面密度</span>
-        <div class="seg" role="group" aria-label="界面密度">
-          {#each DENSITIES as d (d.id)}
-            <button type="button" class={theme.density === d.id ? 'active' : ''} onclick={() => theme.setDensity(d.id)}>
-              {d.label}
-            </button>
-          {/each}
-        </div>
-      </div>
-
-      <div class="field">
-        <span class="muted small">字体大小</span>
-        <div class="seg" role="group" aria-label="字体大小">
-          {#each FONT_SIZES as f (f.id)}
-            <button type="button" class={theme.fontSize === f.id ? 'active' : ''} onclick={() => theme.setFontSize(f.id)}>
-              {f.label}
-            </button>
-          {/each}
-        </div>
-      </div>
-
-      <div class="field">
-        <span class="muted small">界面动效</span>
-        <div class="seg" role="group" aria-label="界面动效">
-          {#each MOTIONS as m (m.id)}
-            <button type="button" class={theme.motion === m.id ? 'active' : ''} onclick={() => theme.setMotion(m.id)}>
-              {m.label}
-            </button>
-          {/each}
-        </div>
-      </div>
+      <ThemeControls>
+        {#snippet field(title, hint, control, inline)}
+          <div class="field" class:row={inline}>
+            <span class="muted small">{title}</span>
+            {#if inline}<span class="spacer"></span>{/if}
+            {@render control()}
+          </div>
+        {/snippet}
+      </ThemeControls>
 
       <button type="button" class="sm" onclick={() => theme.reset()}>
         <Icon name="reset" size={13} />恢复默认外观
@@ -1380,49 +1243,6 @@
   .field.row {
     flex-direction: row;
     align-items: center;
-  }
-
-  .swatches {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-
-  .swatch {
-    width: 28px;
-    height: 28px;
-    border-radius: 50%;
-    border: 2px solid transparent;
-    padding: 0;
-    cursor: pointer;
-    position: relative;
-    transition: transform 0.2s var(--ease-bounce), border-color 0.16s ease, box-shadow 0.16s ease;
-  }
-
-  .swatch:hover {
-    transform: scale(1.16);
-  }
-
-  .swatch.active {
-    border-color: var(--text-strong);
-    box-shadow: 0 0 0 2px var(--card) inset;
-    transform: scale(1.08);
-  }
-
-  .swatch.custom {
-    display: grid;
-    place-items: center;
-    background: var(--card-2);
-    color: var(--muted);
-    overflow: hidden;
-  }
-
-  .swatch.custom input {
-    position: absolute;
-    inset: 0;
-    opacity: 0;
-    cursor: pointer;
-    padding: 0;
   }
 
   /* ---- floating toast ---- */

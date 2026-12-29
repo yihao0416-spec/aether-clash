@@ -83,6 +83,30 @@ export interface OutboundTarget {
 
 export type NodeSortMode = 'default' | 'delay' | 'region';
 
+export const SORT_OPTIONS = [
+  { value: 'default', label: '默认排序' },
+  { value: 'delay', label: '延迟优先' },
+  { value: 'region', label: '地区 A-Z' },
+];
+
+export interface GroupView {
+  name: string;
+  entry: ProxyEntry;
+}
+
+export function standaloneNodeNames(map: ProxyMap, query = ''): string[] {
+  return Object.keys(map).filter((name) => {
+    const entry = map[name];
+    return entry.type && !isGroupEntry(entry) && !SPECIAL_TYPES.has(entry.type)
+      && (!query || name.toLowerCase().includes(query));
+  });
+}
+
+export function visibleMember(map: ProxyMap, group: string, name: string, query: string): boolean {
+  return !(group === GLOBAL_GROUP && isGroupEntry(map[name])) &&
+    (!query || name.toLowerCase().includes(query));
+}
+
 function unresolvedTarget(
   mode: RuleMode,
   entry: string | null,
@@ -122,7 +146,9 @@ export function groupProbeTargets(map: ProxyMap, group: string): string[] {
     const entry = map[name];
     if (!entry || SPECIAL_TYPES.has(entry.type ?? '')) continue;
     if (isGroupEntry(entry)) {
-      if (group !== GLOBAL_GROUP) queue.push(...(entry.all ?? []));
+      if (group !== GLOBAL_GROUP) {
+        for (const member of entry.all ?? []) queue.push(member);
+      }
     } else {
       targets.push(name);
     }
@@ -130,56 +156,56 @@ export function groupProbeTargets(map: ProxyMap, group: string): string[] {
   return targets;
 }
 
-export function orderedProxyGroups(map: ProxyMap) {
-  const groups = Object.entries(map)
-    .filter(([, entry]) => isGroupEntry(entry))
-    .map(([name, entry]) => ({ name, entry }));
+export function orderedProxyGroups(map: ProxyMap): GroupView[] {
+  const groups = Object.keys(map)
+    .filter((name) => isGroupEntry(map[name]))
+    .map((name) => ({ name, entry: map[name] }));
   const priority = (name: string) => name === GLOBAL_GROUP ? 0 : name === PRIMARY_GROUP ? 1 : 2;
   return groups.sort((left, right) => priority(left.name) - priority(right.name));
 }
 
 export function selectedProxyMember(map: ProxyMap, group: string): string | null {
-  let current = map[group]?.now;
-  const visited = new Set<string>();
-  for (let depth = 0; current && depth < MAX_DEPTH; depth += 1) {
-    if (visited.has(current)) return null;
-    visited.add(current);
-    const next = map[current]?.now;
-    if (!next) return current;
-    current = next;
-  }
-  return current ?? null;
+  if (!isGroupEntry(map[group])) return null;
+  const target = follow(map, 'rule', group);
+  // A child group waiting for its first health check is still selected.
+  if (target.unresolved === 'empty' && target.chain.length > 1) return target.chain.at(-1) ?? null;
+  return target.node;
 }
 
 export function sortProxyMembers(
   members: string[],
   mode: NodeSortMode,
-  delays: Record<string, number>,
+  delays: Record<string, number> = {},
   selected: string | null = null,
 ): string[] {
-  return members
-    .map((name, index) => ({ name, index }))
-    .sort((left, right) => {
-      const leftSelected = left.name === selected;
-      const rightSelected = right.name === selected;
-      if (leftSelected !== rightSelected) return leftSelected ? -1 : 1;
-
-      if (mode === 'delay') {
-        const leftDelay = delays[left.name];
-        const rightDelay = delays[right.name];
-        const leftKnown = leftDelay !== undefined && leftDelay >= 0;
-        const rightKnown = rightDelay !== undefined && rightDelay >= 0;
-        if (leftKnown !== rightKnown) return leftKnown ? -1 : 1;
-        if (leftKnown && rightKnown && leftDelay !== rightDelay) return leftDelay - rightDelay;
-      } else if (mode === 'region') {
-        const region = (name: string) => name.match(/^([A-Za-z]{2,3})\b\s+/)?.[1].toUpperCase() ?? 'ZZZ';
-        const regionOrder = region(left.name).localeCompare(region(right.name));
-        if (regionOrder !== 0) return regionOrder;
-      }
-
-      return left.index - right.index;
-    })
-    .map(({ name }) => name);
+  // Array.sort is stable. Equal delays and regions retain subscription order.
+  let sorted: string[];
+  if (mode === 'region') {
+    sorted = members.map((name) => ({
+      name,
+      region: name.match(/^([A-Za-z]{2,3})\b\s+/)?.[1].toUpperCase() ?? 'ZZZ',
+    })).sort((a, b) => a.region.localeCompare(b.region)).map(({ name }) => name);
+  } else if (mode === 'delay') {
+    // Read each latency only once, even when the list needs many comparisons.
+    const timed = members.map((name) => {
+      const ms = delays[name];
+      return { name, delay: ms >= 0 ? ms : Infinity };
+    });
+    sorted = timed.sort((a, b) => a.delay - b.delay).map(({ name }) => name);
+  } else {
+    sorted = members.slice();
+  }
+  if (selected !== null) {
+    const index = sorted.indexOf(selected);
+    if (index >= 0 && sorted.lastIndexOf(selected) !== index) {
+      const rest = sorted.filter((member) => member !== selected);
+      return Array(sorted.length - rest.length).fill(selected).concat(rest);
+    } else if (index > 0) {
+      sorted.splice(index, 1);
+      sorted.unshift(selected);
+    }
+  }
+  return sorted;
 }
 
 function isBuiltin(entry: ProxyEntry | undefined, name: string): boolean {
@@ -240,7 +266,6 @@ function pickRuleEntry(proxies: ProxyMap): string | null {
   for (const name of groups) {
     for (const member of proxies[name]?.all ?? []) referenced.add(member);
   }
-  const roots = new Set(groups.filter((name) => !referenced.has(name)));
 
   // The `MATCH` target is normally a primary `select` group that directly lists
   // real proxy nodes (e.g. `示例节点™-智能优选` or `Proxy`), whereas narrow service
@@ -252,19 +277,19 @@ function pickRuleEntry(proxies: ProxyMap): string | null {
   let bestScore = -1;
   let bestMembers = -1;
   let bestRoot = -1;
-  for (const name of groups.slice().sort()) {
+  for (const name of groups.sort()) {
     const entry = proxies[name];
     const allMembers = entry?.all ?? [];
     const members = allMembers.length;
-    const directRealNodes = allMembers.filter(
+    const hasDirectNodes = allMembers.some(
       (m) => !isGroupEntry(proxies[m]) && !isBuiltin(proxies[m], m),
-    ).length;
+    );
     const target = follow(proxies, 'rule', name);
-    const isRoot = roots.has(name) ? 1 : 0;
+    const isRoot = referenced.has(name) ? 0 : 1;
     const score =
       (entry?.type === 'Selector' ? 100 : 0) +
       (target.isNode ? 20 : target.node !== null ? 10 : 0) +
-      (directRealNodes > 0 ? 15 : 0);
+      (hasDirectNodes ? 15 : 0);
     if (
       score > bestScore ||
       (score === bestScore && members > bestMembers) ||

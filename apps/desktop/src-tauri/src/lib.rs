@@ -29,7 +29,14 @@ pub mod prefs;
 mod proxy_preview;
 pub mod traffic_stats;
 pub mod tun_config;
+mod update_archive;
 pub mod workflow;
+
+#[cfg(test)]
+#[path = "../../../../tests/support/temp_dir.rs"]
+mod temp_dir;
+#[cfg(test)]
+mod test_controller;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1886,10 +1893,8 @@ fn spawn_stats_sampler(app: AppHandle) {
             break;
         };
         if state.workflow.kernel.active_kernel() != kernel::ActiveKernel::None {
-            if let Ok(value) = state.workflow.kernel.connections() {
-                if let Some(conns) = value.get("connections").and_then(|v| v.as_array()) {
-                    state.stats.observe_connections(conns);
-                }
+            if let Ok(rows) = state.workflow.kernel.connection_rows() {
+                state.stats.observe_connections(&rows);
             }
         }
         if let Err(e) = state.stats.flush_if_due(false) {
@@ -2451,6 +2456,7 @@ mod floating_size_tests {
 #[cfg(test)]
 mod obs_collector_attach_tests {
     use super::*;
+    use crate::temp_dir::TempDir;
     use aether_core::state::KernelState;
     use aether_sys::proxy_policy::RestoreOutcome;
     use aether_sys::{ProxyEndpoint, ProxySnapshot, SysError, TunStatus};
@@ -2458,29 +2464,6 @@ mod obs_collector_attach_tests {
     use std::path::PathBuf;
     use std::sync::atomic::AtomicI32;
     use std::time::{Duration, Instant};
-
-    struct TempRoot(PathBuf);
-
-    impl TempRoot {
-        fn new(tag: &str) -> Self {
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "aether-obs-attach-{}-{}-{}",
-                tag,
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::SeqCst)
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempRoot {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[derive(Default)]
     struct MemoryProxyInner {
@@ -2540,7 +2523,7 @@ mod obs_collector_attach_tests {
 
     struct SyntheticState {
         state: AppState,
-        root: TempRoot,
+        root: TempDir,
         proxy: MemoryProxy,
     }
 
@@ -2554,13 +2537,13 @@ mod obs_collector_attach_tests {
 
     impl SyntheticState {
         fn new(tag: &str) -> Self {
-            let root = TempRoot::new(tag);
+            let root = TempDir::new(tag);
             let km = KernelManager::new(
-                root.0.clone(),
-                root.0.join("cores").join("v1.19.36").join("mihomo.exe"),
+                root.path().to_path_buf(),
+                root.path().join("cores").join("v1.19.36").join("mihomo.exe"),
             );
-            let workflow = Arc::new(Workflow::new(root.0.clone(), km));
-            let stats = Arc::new(traffic_stats::TrafficStats::open(&root.0));
+            let workflow = Arc::new(Workflow::new(root.path().to_path_buf(), km));
+            let stats = Arc::new(traffic_stats::TrafficStats::open(root.path()));
             let mut rings = obs::Rings::default();
             rings.stats = Some(Arc::clone(&stats));
             let proxy = MemoryProxy::default();
@@ -2582,8 +2565,8 @@ mod obs_collector_attach_tests {
                 prefs: Mutex::new(prefs::AppPrefs::default()),
                 stats,
                 app_updater: Arc::new(app_update::AppUpdater::new(
-                    root.0.clone(),
-                    root.0.join("install"),
+                    root.path().to_path_buf(),
+                    root.path().join("install"),
                 )),
                 pending_main_bounds: Mutex::new(None),
                 bounds_seq: AtomicU64::new(0),
@@ -2766,9 +2749,9 @@ mod obs_collector_attach_tests {
     #[test]
     fn obs_autostart_style_attach_starts_collectors_and_prunes_once_under_held_lock() {
         let s = SyntheticState::new("autostart");
-        let old_dir = s.root.0.join("cores").join("v1.19.34");
-        write_core_binary(&s.root.0, "v1.19.34");
-        write_core_binary(&s.root.0, "v1.19.36");
+        let old_dir = s.root.path().join("cores").join("v1.19.34");
+        write_core_binary(s.root.path(), "v1.19.34");
+        write_core_binary(s.root.path(), "v1.19.36");
 
         // Nothing running yet: attach must not start sessions or prune.
         assert!(!s.collectors.is_active());
@@ -2799,7 +2782,7 @@ mod obs_collector_attach_tests {
 
         assert!(active, "autostart success must start collectors");
         assert!(old_pruned, "verified controller prunes older versions once");
-        assert!(s.root.0.join("cores").join("v1.19.36").join("mihomo.exe").is_file());
+        assert!(s.root.path().join("cores").join("v1.19.36").join("mihomo.exe").is_file());
         assert_collects_from(&s, 11, 22, "autostart-up");
         assert!(fake.connected.load(Ordering::SeqCst) >= 2);
 
@@ -2856,14 +2839,14 @@ mod obs_collector_attach_tests {
 
         // Rollback succeeded by stopping (nothing was running before): stop
         // collectors without touching kernel binaries.
-        write_core_binary(&s.root.0, "v1.19.34");
-        write_core_binary(&s.root.0, "v1.19.36");
+        write_core_binary(s.root.path(), "v1.19.34");
+        write_core_binary(s.root.path(), "v1.19.36");
         apply_outside_webview(&s, "tray kernel start", || {
             s.state.workflow.kernel.clear_external_controller();
             make_report(false, false, Some("start failed"))
         });
         assert!(!s.collectors.is_active());
-        assert!(s.root.0.join("cores").join("v1.19.34").join("mihomo.exe").is_file());
+        assert!(s.root.path().join("cores").join("v1.19.34").join("mihomo.exe").is_file());
 
         // Failed rollback (rollback_failed=true): locked cleanup runs, stops
         // collectors, restores snapshot via memory proxy, converges to Direct.

@@ -1,19 +1,8 @@
 // Regression tests for the pure formatting helpers (`src/lib/format.ts`).
-//
-// Same harness as the other suites: Node's built-in `node:test` plus the
-// TypeScript compiler already in devDependencies; the module has no imports so
-// the transpiled output loads straight from a `data:` URL.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import ts from 'typescript';
-
-const source = readFileSync(new URL('../src/lib/format.ts', import.meta.url), 'utf8');
-const { outputText } = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-});
-const {
+import {
   formatCompactRate,
   splitCompactRate,
   splitBytes,
@@ -23,10 +12,21 @@ const {
   quotaBarWidth,
   formatQuotaPercent,
   smoothTraffic,
+  trafficChart,
   slugifyId,
-} = await import(
-  `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
-);
+} from '../src/lib/format.ts';
+
+test('traffic charts share a scale and preserve the raw readings at both baselines', () => {
+  const points = [{ up: 0, down: 20 }, { up: 2048, down: 10 }, { up: 0, down: 0 }];
+  const dashboard = trafficChart(points, 35);
+  const traffic = trafficChart(points, 34.5);
+  assert.equal(dashboard.maxRate, 2048 * 1.3);
+  assert.equal(traffic.down.coords[1].raw, 10);
+  assert.equal(dashboard.up.tip.x, 99);
+  assert.equal(dashboard.up.tip.y - traffic.up.tip.y, 0.5);
+  assert.equal(trafficChart(points.slice(0, 1), 35).up.line, '');
+  assert.equal(trafficChart([], 35).down.tip, null);
+});
 
 test('formatCompactRate keeps the floating ball read-out short and bounded', () => {
   // Invalid / idle samples always read as zero — never "NaN", "-1B" or "∞".

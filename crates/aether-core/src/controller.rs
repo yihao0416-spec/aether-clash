@@ -135,13 +135,14 @@ fn parse_http_response(raw: &[u8]) -> CoreResult<HttpResponse> {
             headers.push((k.trim().to_string(), v.trim().to_string()));
         }
     }
-    let mut body = raw[split..].to_vec();
     let chunked = headers
         .iter()
         .any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked"));
-    if chunked {
-        body = decode_chunked(&body)?;
-    }
+    let body = if chunked {
+        decode_chunked(&raw[split..])?
+    } else {
+        raw[split..].to_vec()
+    };
     Ok(HttpResponse {
         status,
         headers,
@@ -216,6 +217,16 @@ pub struct KernelVersion {
 pub struct ProxiesResponse {
     #[serde(default)]
     pub proxies: BTreeMap<String, Value>,
+}
+
+/// Compare complete controller responses before decoding a large proxy tree.
+#[derive(Default, PartialEq, Eq)]
+pub struct ProxyPayload(pub Vec<u8>);
+
+impl ProxyPayload {
+    pub fn decode(&self) -> CoreResult<ProxiesResponse> {
+        Ok(serde_json::from_slice(&self.0)?)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -334,7 +345,11 @@ impl ControllerClient {
 
     /// `GET /proxies`.
     pub fn proxies(&self) -> CoreResult<ProxiesResponse> {
-        self.send_json("GET", "/proxies", None)
+        self.proxy_payload()?.decode()
+    }
+
+    pub fn proxy_payload(&self) -> CoreResult<ProxyPayload> {
+        Ok(ProxyPayload(self.send("GET", "/proxies", None)?.body))
     }
 
     /// `PUT /proxies/:name` — select a node in a group (or expand `GLOBAL`).

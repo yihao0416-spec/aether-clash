@@ -112,6 +112,12 @@ pub struct TrafficStatsView {
     pub updated_at: u64,
 }
 
+struct Baseline {
+    up: u64,
+    down: u64,
+    observed: bool,
+}
+
 struct Inner {
     total: Totals,
     session: Totals,
@@ -121,8 +127,7 @@ struct Inner {
     nodes: HashMap<String, RankEntry>,
     domains: HashMap<String, RankEntry>,
     rules: HashMap<String, RankEntry>,
-    /// Connection id → last seen `(upload, download)` cumulative values.
-    seen: HashMap<String, (u64, u64)>,
+    seen: HashMap<String, Baseline>,
     dirty: bool,
     /// Bumped on every in-memory mutation; a flush only clears `dirty` when no
     /// newer mutation happened while its bytes were being written.
@@ -151,7 +156,7 @@ impl TrafficStats {
         for d in persisted.days {
             if is_valid_day_key(&d.date) {
                 days.insert(
-                    d.date.clone(),
+                    d.date,
                     Totals {
                         up: d.up,
                         down: d.down,
@@ -162,7 +167,7 @@ impl TrafficStats {
         let today_date = if persisted.today_date.is_empty() {
             aether_sys::local_date_string()
         } else {
-            persisted.today_date.clone()
+            persisted.today_date
         };
         prune_days_map(&mut days, &today_date);
         let to_map = |v: Vec<RankEntry>| -> HashMap<String, RankEntry> {
@@ -222,26 +227,42 @@ impl TrafficStats {
     /// the byte delta — never another count.
     pub fn observe_connections(&self, connections: &[Value]) {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let mut alive: Vec<String> = Vec::with_capacity(connections.len());
+        let mut changed = false;
         for conn in connections {
             let Some(id) = conn.get("id").and_then(|v| v.as_str()) else {
                 continue;
             };
-            let up = conn.get("upload").and_then(|v| v.as_u64()).unwrap_or(0);
-            let down = conn.get("download").and_then(|v| v.as_u64()).unwrap_or(0);
-            let prev = g.seen.get(id).copied();
-            let is_new = prev.is_none();
-            let (dup, ddown) = match prev {
-                Some((pu, pd)) => (up.saturating_sub(pu), down.saturating_sub(pd)),
-                None => (up, down),
+            let up = conn.get("upload").and_then(Value::as_u64);
+            let down = conn.get("download").and_then(Value::as_u64);
+            let (dup, ddown, add_count) = if let Some(prev) = g.seen.get_mut(id) {
+                prev.observed = true;
+                // A missing counter in a partial sample must not reset its baseline.
+                let up = up.unwrap_or(prev.up);
+                let down = down.unwrap_or(prev.down);
+                let delta = (
+                    up.saturating_sub(prev.up),
+                    down.saturating_sub(prev.down),
+                    0,
+                );
+                prev.up = up;
+                prev.down = down;
+                delta
+            } else {
+                let (up, down) = (up.unwrap_or_default(), down.unwrap_or_default());
+                g.seen.insert(
+                    id.to_owned(),
+                    Baseline {
+                        up,
+                        down,
+                        observed: true,
+                    },
+                );
+                (up, down, 1)
             };
-            alive.push(id.to_string());
-            g.seen.insert(id.to_string(), (up, down));
-            // Nothing changed for an already-counted connection: skip.
-            if !is_new && dup == 0 && ddown == 0 {
+            if (dup, ddown, add_count) == (0, 0, 0) {
                 continue;
             }
-            let add_count: u64 = if is_new { 1 } else { 0 };
+            changed = true;
 
             // Proxy node: the leaf outbound in `chains`. mihomo returns chains
             // from the final outbound back to the top-level group, e.g.
@@ -253,9 +274,7 @@ impl TrafficStats {
                 .and_then(|a| a.first())
                 .and_then(|v| v.as_str())
             {
-                if !node.is_empty() {
-                    add_rank(&mut g.nodes, node, dup, ddown, add_count);
-                }
+                add_rank(&mut g.nodes, node, dup, ddown, add_count);
             }
             if let Some(meta) = conn.get("metadata") {
                 let host = meta
@@ -276,26 +295,30 @@ impl TrafficStats {
                     .get("rulePayload")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let label = if payload.is_empty() {
-                    rule.to_string()
+                if payload.is_empty() {
+                    add_rank(&mut g.rules, rule, dup, ddown, add_count);
                 } else {
-                    format!("{rule} {payload}")
-                };
-                if !label.is_empty() {
-                    add_rank(&mut g.rules, &label, dup, ddown, add_count);
+                    add_rank(
+                        &mut g.rules,
+                        &format!("{rule} {payload}"),
+                        dup,
+                        ddown,
+                        add_count,
+                    );
                 }
             }
+        }
+        g.seen
+            .retain(|_, entry| std::mem::take(&mut entry.observed));
+        if changed {
+            // Aggregate the whole snapshot before eviction: several small
+            // transfers to the same host can add up to a top-ranked entry.
+            prune_ranks(&mut g.nodes);
+            prune_ranks(&mut g.domains);
+            prune_ranks(&mut g.rules);
             g.updated_at = now_epoch_secs();
             g.dirty = true;
             g.revision = g.revision.wrapping_add(1);
-        }
-        prune_ranks(&mut g.nodes);
-        prune_ranks(&mut g.domains);
-        prune_ranks(&mut g.rules);
-        // Prune closed connections so `seen` cannot grow without bound.
-        if g.seen.len() > alive.len() {
-            let keep: std::collections::HashSet<&str> = alive.iter().map(|s| s.as_str()).collect();
-            g.seen.retain(|k, _| keep.contains(k.as_str()));
         }
     }
 
@@ -309,7 +332,6 @@ impl TrafficStats {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         roll_day(&mut g, &today);
         let days = day_window(&today, &g.days, g.today);
-        prune_days_map(&mut g.days, &today);
         TrafficStatsView {
             session: g.session,
             today: g.today,
@@ -336,7 +358,7 @@ impl TrafficStats {
         // or runs after us and snapshots the post-reset counters. It can never
         // write pre-reset bytes after our reset.
         let _io = self.write_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let snapshot = {
+        let (snapshot, revision) = {
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             g.total = Totals::default();
             g.session = Totals::default();
@@ -349,18 +371,14 @@ impl TrafficStats {
             g.updated_at = now_epoch_secs();
             g.dirty = true;
             g.revision = g.revision.wrapping_add(1);
-            Persisted {
-                total: g.total,
+            let snapshot = Persisted {
                 today_date: g.today_date.clone(),
-                today: g.today,
-                days: Vec::new(),
-                nodes: Vec::new(),
-                domains: Vec::new(),
-                rules: Vec::new(),
                 updated_at: g.updated_at,
-            }
+                ..Persisted::default()
+            };
+            (snapshot, g.revision)
         };
-        self.write_snapshot(&snapshot)
+        self.write_snapshot(&snapshot, revision)
     }
 
     /// Persist when dirty and the flush interval elapsed (or `force` is set).
@@ -374,16 +392,24 @@ impl TrafficStats {
             // finished day into history instead of merging it into the new day.
             let today = aether_sys::local_date_string();
             roll_day(&mut g, &today);
-            prune_days_map(&mut g.days, &today);
             if !g.dirty || (!force && g.last_flush.elapsed() < FLUSH_INTERVAL) {
                 return Ok(());
             }
+            prune_days_map(&mut g.days, &today);
             (
                 Persisted {
                     total: g.total,
                     today_date: g.today_date.clone(),
                     today: g.today,
-                    days: keep_days(&g.days, &g.today_date),
+                    days: g
+                        .days
+                        .iter()
+                        .map(|(date, totals)| DayBucket {
+                            date: date.clone(),
+                            up: totals.up,
+                            down: totals.down,
+                        })
+                        .collect(),
                     nodes: ranked(&g.nodes),
                     domains: ranked(&g.domains),
                     rules: ranked(&g.rules),
@@ -392,24 +418,21 @@ impl TrafficStats {
                 g.revision,
             )
         };
-        self.write_snapshot(&snapshot)?;
-        {
-            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            // Only mark clean when nothing new arrived during the disk write.
-            if g.revision == revision {
-                g.dirty = false;
-            }
-            g.last_flush = Instant::now();
-        }
-        Ok(())
+        self.write_snapshot(&snapshot, revision)
     }
 
     /// Write `snapshot` atomically to `self.path`. Caller must hold `write_lock`.
     /// Leaves `dirty` set on failure so a later flush retries.
-    fn write_snapshot(&self, snapshot: &Persisted) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(&snapshot)
+    fn write_snapshot(&self, snapshot: &Persisted, revision: u64) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(snapshot)
             .map_err(|e| format!("encode traffic stats: {e}"))?;
         atomic_write(&self.path, &bytes).map_err(|e| format!("write traffic stats: {e}"))?;
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        // Samples arriving while the file was written still need a flush.
+        if g.revision == revision {
+            g.dirty = false;
+        }
+        g.last_flush = Instant::now();
         Ok(())
     }
 
@@ -421,7 +444,6 @@ impl TrafficStats {
 /// Roll the "today" bucket over when the local date changed.
 fn roll_day(g: &mut Inner, today: &str) {
     if g.today_date == today {
-        prune_days_map(&mut g.days, today);
         return;
     }
     let prev_date = std::mem::replace(&mut g.today_date, today.to_string());
@@ -435,9 +457,6 @@ fn roll_day(g: &mut Inner, today: &str) {
     g.revision = g.revision.wrapping_add(1);
 }
 
-/// Accumulate one connection delta into a bounded ranking map. Existing entries
-/// always accept bytes; inserting a new key evicts the lowest-ranked entry when
-/// `MAX_RANKS` is exceeded, so `map.len()` never exceeds `MAX_RANKS`.
 fn add_rank(map: &mut HashMap<String, RankEntry>, name: &str, up: u64, down: u64, count: u64) {
     if name.is_empty() {
         return;
@@ -448,9 +467,6 @@ fn add_rank(map: &mut HashMap<String, RankEntry>, name: &str, up: u64, down: u64
         entry.count = entry.count.saturating_add(count);
         return;
     }
-    // Insert into a bounded map, then evict the lowest-ranked overflow entries.
-    // For the tiny maps involved (≤ MAX_RANKS + 1 per snapshot), a single sort
-    // is cheaper and simpler than maintaining a second heap structure.
     map.insert(
         name.to_string(),
         RankEntry {
@@ -460,28 +476,21 @@ fn add_rank(map: &mut HashMap<String, RankEntry>, name: &str, up: u64, down: u64
             count,
         },
     );
-    if map.len() > MAX_RANKS {
-        prune_ranks(map);
-    }
+}
+
+fn rank_order(a: &RankEntry, b: &RankEntry) -> std::cmp::Ordering {
+    b.up.saturating_add(b.down)
+        .cmp(&a.up.saturating_add(a.down))
+        .then_with(|| a.name.cmp(&b.name))
 }
 
 fn prune_ranks(map: &mut HashMap<String, RankEntry>) {
     if map.len() <= MAX_RANKS {
         return;
     }
-    let mut entries: Vec<(&str, u64)> = map
-        .values()
-        .map(|e| (e.name.as_str(), e.up.saturating_add(e.down)))
-        .collect();
-    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    let evict: Vec<String> = entries
-        .into_iter()
-        .skip(MAX_RANKS)
-        .map(|(name, _)| name.to_string())
-        .collect();
-    for key in evict {
-        map.remove(&key);
-    }
+    let mut entries: Vec<_> = std::mem::take(map).into_iter().collect();
+    entries.select_nth_unstable_by(MAX_RANKS, |a, b| rank_order(&a.1, &b.1));
+    *map = entries.into_iter().take(MAX_RANKS).collect();
 }
 
 /// `YYYY-MM-DD` date strings only (rejects arbitrary strings in a corrupt file).
@@ -536,60 +545,14 @@ fn day_window(
 
 fn ranked(map: &HashMap<String, RankEntry>) -> Vec<RankEntry> {
     let mut v: Vec<RankEntry> = map.values().cloned().collect();
-    v.sort_by(|a, b| {
-        (b.up.saturating_add(b.down))
-            .cmp(&a.up.saturating_add(a.down))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    v.truncate(MAX_RANKS);
+    v.sort_unstable_by(rank_order);
     v
-}
-
-/// Finished days to persist: only the ones still inside the rolling window
-/// ending at `today`, so the file cannot accumulate months of stale buckets.
-fn keep_days(days: &BTreeMap<String, Totals>, today: &str) -> Vec<DayBucket> {
-    aether_sys::date_window(today, KEEP_DAYS)
-        .into_iter()
-        .filter_map(|date| {
-            days.get(&date).map(|t| DayBucket {
-                date,
-                up: t.up,
-                down: t.down,
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    static TEST_SEQ: AtomicU32 = AtomicU32::new(0);
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "aether-stats-test-{}-{}-{}",
-                std::process::id(),
-                tag,
-                n
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("create temp dir");
-            TempDir(dir)
-        }
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::temp_dir::TempDir;
 
     fn conn_json(id: &str, up: u64, down: u64, node: &str, host: &str, rule: &str) -> Value {
         serde_json::json!({
@@ -857,6 +820,42 @@ mod tests {
         let v = stats.view();
         let names: Vec<&str> = v.nodes.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, vec!["big", "mid", "small"]);
+    }
+
+    #[test]
+    fn ranks_include_all_deltas_for_a_name_before_trimming_the_snapshot() {
+        let dir = TempDir::new("rank-aggregate");
+        let stats = TrafficStats::open(dir.path());
+        let mut batch: Vec<_> = (0..MAX_RANKS)
+            .map(|i| conn_json(&i.to_string(), 10, 0, "node", &format!("h{i:03}"), "rule"))
+            .collect();
+        batch.push(conn_json("a", 6, 0, "node", "shared", "rule"));
+        batch.push(conn_json("b", 6, 0, "node", "shared", "rule"));
+        stats.observe_connections(&batch);
+        let ranks = stats.view().domains;
+        assert_eq!(ranks.len(), MAX_RANKS);
+        assert_eq!(ranks[0].name, "shared");
+        assert_eq!((ranks[0].up, ranks[0].count), (12, 2));
+        assert_eq!(ranks.last().unwrap().name, "h198");
+    }
+
+    #[test]
+    fn partial_counters_and_duplicate_ids_do_not_replay_bytes_or_hide_closed_connections() {
+        let dir = TempDir::new("partial");
+        let stats = TrafficStats::open(dir.path());
+        let open = conn_json("a", 100, 50, "node", "host", "rule");
+        let closed = conn_json("b", 10, 5, "node", "host", "rule");
+        stats.observe_connections(&[open.clone(), closed]);
+        let mut partial = open;
+        partial.as_object_mut().unwrap().remove("upload");
+        partial["download"] = 60.into();
+        stats.observe_connections(&[partial.clone(), partial]);
+        stats.observe_connections(&[
+            conn_json("a", 110, 70, "node", "host", "rule"),
+            conn_json("b", 3, 1, "node", "host", "rule"),
+        ]);
+        let node = &stats.view().nodes[0];
+        assert_eq!((node.up, node.down, node.count), (123, 76, 3));
     }
 
     #[test]

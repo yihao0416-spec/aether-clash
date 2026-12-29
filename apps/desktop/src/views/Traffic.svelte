@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { store } from '../lib/store.svelte';
-  import { formatBytes, formatRate, formatUnixTime, smoothTraffic } from '../lib/format';
+  import { formatBytes, formatRate, formatUnixTime, trafficChart } from '../lib/format';
   import Icon from '../lib/Icon.svelte';
+  import TrafficChart from '../lib/TrafficChart.svelte';
   import Flag from '../lib/Flag.svelte';
   import { detectCountryCode, stripFlagEmoji } from '../lib/flags';
   import type { TrafficRankEntry } from '../lib/ipc';
@@ -15,7 +16,6 @@
   ];
 
   let dim = $state<Dim>('nodes');
-  let hoverIdx = $state<number | null>(null);
   let hoverDay = $state<number | null>(null);
   let refreshing = $state(false);
   let resetting = $state(false);
@@ -50,7 +50,6 @@
   let stats = $derived(store.stats);
   let kernelUp = $derived(store.kernelIsRunning());
   let latest = $derived(store.traffic.length ? store.traffic[store.traffic.length - 1] : null);
-  let peakDown = $derived(store.traffic.length ? Math.max(...store.traffic.map((p) => p.down)) : 0);
 
   function splitRate(bps: number): { val: string; unit: string } {
     const text = formatRate(bps);
@@ -62,85 +61,7 @@
   let upRate = $derived(splitRate(latest?.up ?? 0));
   let downRate = $derived(splitRate(latest?.down ?? 0));
 
-  function scrubIndex(e: PointerEvent, count: number): number | null {
-    if (count < 2) return null;
-    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    if (rect.width <= 0) return null;
-    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-    return Math.round(ratio * (count - 1));
-  }
-
-  /**
-   * Catmull-Rom → cubic Bézier with control points clamped to each segment's
-   * y-range: smooth curves without overshoot / phantom spikes.
-   */
-  function smoothPath(pts: { x: number; y: number }[]): string {
-    if (pts.length < 2) return '';
-    const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
-    let d = `M${pts[0].x.toFixed(2)},${pts[0].y.toFixed(2)}`;
-    for (let i = 0; i < pts.length - 1; i += 1) {
-      const p0 = pts[i - 1] ?? pts[i];
-      const p1 = pts[i];
-      const p2 = pts[i + 1];
-      const p3 = pts[i + 2] ?? p2;
-      const lo = Math.min(p1.y, p2.y);
-      const hi = Math.max(p1.y, p2.y);
-      const c1x = p1.x + (p2.x - p0.x) / 6;
-      const c1y = clamp(p1.y + (p2.y - p0.y) / 6, lo, hi);
-      const c2x = p2.x - (p3.x - p1.x) / 6;
-      const c2y = clamp(p2.y - (p3.y - p1.y) / 6, lo, hi);
-      d += ` C${c1x.toFixed(2)},${c1y.toFixed(2)} ${c2x.toFixed(2)},${c2y.toFixed(2)} ${p2.x.toFixed(2)},${p2.y.toFixed(2)}`;
-    }
-    return d;
-  }
-
-  /** Live rate chart (same 60-point ring and smoothing as the dashboard). */
-  let chart = $derived.by(() => {
-    const pts = store.traffic;
-    const w = 100;
-    const h = 40;
-    if (pts.length < 2) {
-      return {
-        downLine: '',
-        downArea: '',
-        upLine: '',
-        upArea: '',
-        downPts: [] as { x: number; y: number; raw: number }[],
-        upPts: [] as { x: number; y: number; raw: number }[],
-        maxRate: 1024,
-        hasFlow: false,
-      };
-    }
-    // 5-point binomial smoothing + 30% headroom, so a lone 12 KB/s sample is a
-    // soft rounded mound rather than a needle.
-    const peak = pts.reduce((m, p) => Math.max(m, p.up, p.down), 0);
-    const max = Math.max(1024, peak * 1.3);
-    const build = (pick: (p: (typeof pts)[number]) => number) => {
-      const raws = pts.map(pick);
-      const values = smoothTraffic(raws);
-      const coords = values.map((v, i) => ({
-        x: 1 + (i / (values.length - 1)) * 98,
-        y: 34.5 - Math.min(1, v / max) * 29,
-        raw: raws[i],
-      }));
-      const line = smoothPath(coords);
-      return { line, area: `${line} L${coords[coords.length - 1].x.toFixed(2)},${h} L${coords[0].x.toFixed(2)},${h} Z`, coords };
-    };
-    const down = build((p) => p.down);
-    const up = build((p) => p.up);
-    return {
-      downLine: down.line,
-      downArea: down.area,
-      upLine: up.line,
-      upArea: up.area,
-      downPts: down.coords,
-      upPts: up.coords,
-      maxRate: max,
-      hasFlow: peak > 0,
-    };
-  });
-  let upTip = $derived(chart.upPts.length ? chart.upPts[chart.upPts.length - 1] : null);
-  let downTip = $derived(chart.downPts.length ? chart.downPts[chart.downPts.length - 1] : null);
+  let chart = $derived(trafficChart(store.traffic, 34.5));
 
   /** 7-day bar chart scale (bytes). */
   let dayMax = $derived(
@@ -215,7 +136,7 @@
         <span class="sep">/</span>
         <span class="rate-part down">{downRate.val}<span class="unit">{downRate.unit}</span></span>
       </strong>
-      <span class="kpi-sub muted small">下行峰值 {formatRate(peakDown)}</span>
+      <span class="kpi-sub muted small">下行峰值 {formatRate(chart.peakDown)}</span>
     </div>
   </div>
 
@@ -227,59 +148,11 @@
           <span class="badge soft-ok live-pill"><span class="dot ok pulse"></span>实时</span>
         {/if}
         <span class="spacer"></span>
-        {#if chart.downLine}
+        {#if chart.down.line}
           <span class="muted small num">量程 {formatRate(chart.maxRate)}</span>
         {/if}
       </div>
-      <div
-        class="chart-wrap"
-        class:interactive={!!chart.downLine}
-        role="presentation"
-        onpointermove={(e) => (hoverIdx = scrubIndex(e, chart.downPts.length))}
-        onpointerleave={() => (hoverIdx = null)}
-      >
-        {#if chart.downLine}
-          <svg class="chart" viewBox="0 0 100 40" preserveAspectRatio="none" role="img" aria-label="实时速率趋势图">
-            <defs>
-              <linearGradient id="tDown" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" style="stop-color: var(--down); stop-opacity: 0.30" />
-                <stop offset="100%" style="stop-color: var(--down); stop-opacity: 0" />
-              </linearGradient>
-              <linearGradient id="tUp" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" style="stop-color: var(--up); stop-opacity: 0.28" />
-                <stop offset="100%" style="stop-color: var(--up); stop-opacity: 0" />
-              </linearGradient>
-            </defs>
-            <line x1="0" y1="10" x2="100" y2="10" class="chart-grid" vector-effect="non-scaling-stroke" />
-            <line x1="0" y1="20" x2="100" y2="20" class="chart-grid" vector-effect="non-scaling-stroke" />
-            <line x1="0" y1="30" x2="100" y2="30" class="chart-grid" vector-effect="non-scaling-stroke" />
-            <path d={chart.downArea} fill="url(#tDown)" />
-            <path d={chart.upArea} fill="url(#tUp)" />
-            <path d={chart.downLine} fill="none" style="stroke: var(--down)" stroke-width="1.4" vector-effect="non-scaling-stroke" />
-            <path d={chart.upLine} fill="none" style="stroke: var(--up)" stroke-width="1.3" vector-effect="non-scaling-stroke" />
-          </svg>
-          {#if !chart.hasFlow}
-            <div class="idle-overlay muted small">
-              <span class="dot ok pulse"></span>
-              <span>实时监控中 · 产生流量后自动绘制波动</span>
-            </div>
-          {/if}
-          {#if hoverIdx !== null && chart.upPts[hoverIdx] && chart.downPts[hoverIdx]}
-            {@const u = chart.upPts[hoverIdx]}
-            {@const d = chart.downPts[hoverIdx]}
-            {@const tipLeft = Math.min(82, Math.max(18, u.x))}
-            <span class="scrub-line" style={`left:${u.x}%`}></span>
-            <span class="scrub-dot up" style={`left:${u.x}%;top:${(u.y / 40) * 100}%`}></span>
-            <span class="scrub-dot down" style={`left:${d.x}%;top:${(d.y / 40) * 100}%`}></span>
-            <span class="scrub-tip num" style={`left:${tipLeft}%`}>↑ {formatRate(u.raw)} · ↓ {formatRate(d.raw)}</span>
-          {:else if kernelUp && upTip && downTip}
-            <span class="live-beacon up" style={`left:${upTip.x}%;top:${(upTip.y / 40) * 100}%`}></span>
-            <span class="live-beacon down" style={`left:${downTip.x}%;top:${(downTip.y / 40) * 100}%`}></span>
-          {/if}
-        {:else}
-          <span class="muted small">{kernelUp ? '正在采集实时速率样本…' : '启动内核后显示实时速率'}</span>
-        {/if}
-      </div>
+      <TrafficChart {chart} running={kernelUp} mode="detail" />
       <div class="legend muted small">
         <span><i class="swatch up"></i>上行</span>
         <span><i class="swatch down"></i>下行</span>
@@ -479,116 +352,6 @@
   .live-pill {
     padding: 1px 8px;
     font-size: calc(10.5px * var(--ui-scale));
-  }
-
-  .chart-wrap {
-    position: relative;
-    width: 100%;
-    height: 138px;
-    background: var(--card-2);
-    border-radius: var(--radius-inner);
-    overflow: hidden;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .chart-wrap.interactive {
-    cursor: crosshair;
-  }
-
-  .chart {
-    width: 100%;
-    height: 100%;
-    display: block;
-  }
-
-  .chart-grid {
-    stroke: var(--line-strong);
-    stroke-opacity: 0.24;
-    stroke-width: 1;
-    stroke-dasharray: 2 3;
-  }
-
-  .idle-overlay {
-    position: absolute;
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    padding: 5px 12px;
-    border-radius: 999px;
-    background: var(--card);
-    border: 1px solid var(--line);
-    box-shadow: var(--shadow-sm);
-    pointer-events: none;
-  }
-
-  .scrub-line {
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    width: 1px;
-    background: var(--line-strong);
-    transform: translateX(-0.5px);
-    pointer-events: none;
-  }
-
-  .scrub-dot {
-    position: absolute;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    transform: translate(-50%, -50%);
-    box-shadow: 0 0 0 2px var(--card);
-    pointer-events: none;
-  }
-
-  .scrub-dot.up { background: var(--up); }
-  .scrub-dot.down { background: var(--down); }
-
-  .scrub-tip {
-    position: absolute;
-    top: 8px;
-    transform: translateX(-50%);
-    padding: 3px 9px;
-    border-radius: 999px;
-    background: var(--card);
-    border: 1px solid var(--line-strong);
-    box-shadow: var(--shadow-sm);
-    font-size: calc(11px * var(--ui-scale));
-    font-weight: 600;
-    color: var(--text-strong);
-    white-space: nowrap;
-    max-width: calc(100% - 16px);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    pointer-events: none;
-  }
-
-  .live-beacon {
-    position: absolute;
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    transform: translate(-50%, -50%);
-    pointer-events: none;
-  }
-
-  .live-beacon::after {
-    content: '';
-    position: absolute;
-    inset: -3px;
-    border-radius: 50%;
-    border: 1.5px solid currentColor;
-    animation: beacon-ring 2s ease-out infinite;
-  }
-
-  .live-beacon.up { background: var(--up); color: var(--up); }
-  .live-beacon.down { background: var(--down); color: var(--down); }
-
-  @keyframes beacon-ring {
-    0% { transform: scale(0.7); opacity: 0.75; }
-    100% { transform: scale(2.2); opacity: 0; }
   }
 
   .legend {

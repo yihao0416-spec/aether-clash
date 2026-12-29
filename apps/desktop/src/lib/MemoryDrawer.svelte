@@ -94,9 +94,6 @@
     return `约 ${secs} 秒前`;
   });
 
-  let conns = $derived(store.connections);
-  let tcpCount = $derived(conns.filter((c) => (c.metadata?.network ?? '').toLowerCase() === 'tcp').length);
-  let udpCount = $derived(conns.length - tcpCount);
   let groupCount = $derived(
     Object.values(store.proxyCatalog).filter((p) => Array.isArray(p.all) && p.all.length > 0).length,
   );
@@ -131,7 +128,7 @@
   }
 
   async function closeAllConnections(): Promise<void> {
-    if (!kernelRunning || !conns.length) return;
+    if (!kernelRunning || !store.connectionCount) return;
     try {
       await api.closeConnections();
       await Promise.all([store.refreshConnections(), store.refreshMetrics()]);
@@ -143,6 +140,7 @@
 
   onMount(() => {
     void store.refreshMetrics();
+    void store.refreshConnections();
   });
 </script>
 
@@ -272,9 +270,9 @@
         <span class="info-ico"><Icon name="plug" size={16} /></span>
         <div class="info-text">
           <strong>活动连接与会话</strong>
-          <span class="muted small">TCP {tcpCount} · UDP {udpCount} · 策略组 {groupCount}</span>
+          <span class="muted small">TCP {store.tcpCount} · UDP {store.udpCount} · 策略组 {groupCount}</span>
         </div>
-        <strong class="info-val num">{conns.length} 条</strong>
+        <strong class="info-val num">{store.connectionCount} 条</strong>
       </div>
     </section>
 
@@ -311,7 +309,7 @@
             <button
               type="button"
               class="sm"
-              disabled={!kernelRunning || !conns.length}
+              disabled={!kernelRunning || !store.connectionCount}
               onclick={() => void closeAllConnections()}
             >
               断开全部连接

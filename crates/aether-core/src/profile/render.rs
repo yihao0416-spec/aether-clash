@@ -21,7 +21,7 @@
 //! kernel runs with `-d <data_root>` and staging can mirror the same relative
 //! layout (see [`super::staging`]).
 
-use base64::Engine;
+use base64::{engine::general_purpose, Engine};
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value as Yaml;
 use std::collections::HashSet;
@@ -96,38 +96,57 @@ pub fn try_base64_decode(input: &str) -> Option<Vec<u8>> {
     if cleaned.is_empty() {
         return None;
     }
-    let engine = base64::engine::general_purpose::STANDARD;
-    engine
-        .decode(&cleaned)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&cleaned))
-        .ok()
+    let engine = match (cleaned.contains(['-', '_']), cleaned.len() % 4 == 0) {
+        (false, true) => general_purpose::STANDARD,
+        (false, false) => general_purpose::STANDARD_NO_PAD,
+        (true, true) => general_purpose::URL_SAFE,
+        (true, false) => general_purpose::URL_SAFE_NO_PAD,
+    };
+    engine.decode(cleaned).ok()
 }
 
-fn yaml_mapping_has_clash_keys(map: &serde_yaml::Mapping) -> bool {
+pub(super) fn parse_clash_yaml(bytes: &[u8]) -> Option<Yaml> {
+    let doc: Yaml = serde_yaml::from_str(std::str::from_utf8(bytes).ok()?).ok()?;
+    let map = doc.as_mapping()?;
     ["proxies", "proxy-providers", "proxy-groups"]
         .iter()
-        .any(|k| map.contains_key(&Yaml::String((*k).to_string())))
+        .any(|k| map.contains_key(*k))
+        .then_some(doc)
+}
+
+struct ParsedSource {
+    kind: SourceKind,
+    decoded: Option<Vec<u8>>,
+    doc: Yaml,
+}
+
+fn parse_source(source: &[u8]) -> ParsedSource {
+    if let Some(doc) = parse_clash_yaml(source) {
+        return ParsedSource {
+            kind: SourceKind::ClashYaml,
+            decoded: None,
+            doc,
+        };
+    }
+    if let Some(decoded) = std::str::from_utf8(source).ok().and_then(try_base64_decode) {
+        if let Some(doc) = parse_clash_yaml(&decoded) {
+            return ParsedSource {
+                kind: SourceKind::ClashYamlBase64,
+                decoded: Some(decoded),
+                doc,
+            };
+        }
+    }
+    ParsedSource {
+        kind: SourceKind::NodeList,
+        decoded: None,
+        doc: Yaml::Null,
+    }
 }
 
 /// Classify a payload. Never fails: anything unrecognised is a `NodeList`.
 pub fn detect_kind(source: &[u8]) -> SourceKind {
-    if let Ok(text) = std::str::from_utf8(source) {
-        if let Ok(Yaml::Mapping(map)) = serde_yaml::from_str::<Yaml>(text) {
-            if yaml_mapping_has_clash_keys(&map) {
-                return SourceKind::ClashYaml;
-            }
-        }
-        if let Some(decoded) = try_base64_decode(text) {
-            if let Ok(decoded_text) = std::str::from_utf8(&decoded) {
-                if let Ok(Yaml::Mapping(map)) = serde_yaml::from_str::<Yaml>(decoded_text) {
-                    if yaml_mapping_has_clash_keys(&map) {
-                        return SourceKind::ClashYamlBase64;
-                    }
-                }
-            }
-        }
-    }
-    SourceKind::NodeList
+    parse_source(source).kind
 }
 
 /// Deep-merge YAML values: mappings merge recursively; everything else
@@ -157,7 +176,7 @@ pub fn local_file_paths(doc: &Yaml) -> Vec<String> {
     };
     for section in ["proxy-providers", "rule-providers"] {
         let Some(providers) = map
-            .get(&Yaml::String(section.to_string()))
+            .get(section)
             .and_then(|v| v.as_mapping())
         else {
             continue;
@@ -167,7 +186,7 @@ pub fn local_file_paths(doc: &Yaml) -> Vec<String> {
                 continue;
             };
             let is_file = pmap
-                .get(&Yaml::String("type".to_string()))
+                .get("type")
                 .and_then(|v| v.as_str())
                 .map(|s| s == "file")
                 .unwrap_or(false);
@@ -175,7 +194,7 @@ pub fn local_file_paths(doc: &Yaml) -> Vec<String> {
                 continue;
             }
             if let Some(path) = pmap
-                .get(&Yaml::String("path".to_string()))
+                .get("path")
                 .and_then(|v| v.as_str())
             {
                 out.push(path.to_string());
@@ -193,7 +212,7 @@ fn inject_runtime(map: &mut serde_yaml::Mapping, runtime: &RuntimeSettings) {
     let s = |v: &str| Yaml::String(v.to_string());
     // Remove airport-supplied listener ports that would conflict with mixed-port.
     for key in ["port", "socks-port", "redir-port", "tproxy-port"] {
-        map.remove(&Yaml::String(key.to_string()));
+        map.remove(key);
     }
     map.insert(
         Yaml::String("mixed-port".into()),
@@ -211,7 +230,7 @@ fn inject_runtime(map: &mut serde_yaml::Mapping, runtime: &RuntimeSettings) {
     }
 
     let mut profile = map
-        .get(&Yaml::String("profile".into()))
+        .get("profile")
         .and_then(|v| v.as_mapping())
         .cloned()
         .unwrap_or_default();
@@ -315,7 +334,7 @@ fn yaml_key(key: &str) -> Yaml {
 fn inline_proxy_names(map: &serde_yaml::Mapping) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    if let Some(seq) = map.get(&yaml_key("proxies")).and_then(Yaml::as_sequence) {
+    if let Some(seq) = map.get("proxies").and_then(Yaml::as_sequence) {
         for proxy in seq {
             if let Some(name) = proxy.get("name").and_then(Yaml::as_str) {
                 if !name.is_empty() && seen.insert(name.to_string()) {
@@ -334,7 +353,7 @@ fn inline_proxy_names(map: &serde_yaml::Mapping) -> Vec<String> {
 fn eligible_provider_names(map: &serde_yaml::Mapping) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(providers) = map
-        .get(&yaml_key("proxy-providers"))
+        .get("proxy-providers")
         .and_then(Yaml::as_mapping)
     {
         for (key, value) in providers {
@@ -343,7 +362,7 @@ fn eligible_provider_names(map: &serde_yaml::Mapping) -> Vec<String> {
                 continue;
             }
             let vehicle = value
-                .get(&yaml_key("type"))
+                .get("type")
                 .and_then(Yaml::as_str)
                 .unwrap_or("");
             if matches!(vehicle, "file" | "http" | "inline") {
@@ -441,17 +460,17 @@ fn default_rule_group(groups: &serde_yaml::Sequence) -> Option<&str> {
     let mut candidates: Vec<(&str, bool)> = Vec::new();
     for group in groups {
         let Some(map) = group.as_mapping() else { continue };
-        let Some(name) = map.get(&yaml_key("name")).and_then(Yaml::as_str) else {
+        let Some(name) = map.get("name").and_then(Yaml::as_str) else {
             continue;
         };
         if name.is_empty() || name.contains(',') {
             continue;
         }
         let kind = map
-            .get(&yaml_key("type"))
+            .get("type")
             .and_then(Yaml::as_str)
             .unwrap_or("");
-        if let Some(proxies) = map.get(&yaml_key("proxies")).and_then(Yaml::as_sequence) {
+        if let Some(proxies) = map.get("proxies").and_then(Yaml::as_sequence) {
             for member in proxies.iter().filter_map(Yaml::as_str) {
                 referenced.insert(member);
             }
@@ -474,12 +493,21 @@ fn default_rule_group(groups: &serde_yaml::Sequence) -> Option<&str> {
         .map(|(name, _)| *name)
 }
 
-fn needs_default_rules(map: &serde_yaml::Mapping) -> bool {
-    match map.get(&yaml_key("rules")) {
+fn missing_or_empty(map: &serde_yaml::Mapping, key: &str) -> bool {
+    match map.get(key) {
         None | Some(Yaml::Null) => true,
         Some(Yaml::Sequence(seq)) => seq.is_empty(),
         _ => false,
     }
+}
+
+fn default_match(map: &serde_yaml::Mapping) -> Yaml {
+    let target = map
+        .get("proxy-groups")
+        .and_then(Yaml::as_sequence)
+        .and_then(default_rule_group)
+        .unwrap_or("DIRECT");
+    Yaml::String(format!("MATCH,{target}"))
 }
 
 /// Build default groups from the *final* effective `proxies` and
@@ -496,7 +524,7 @@ fn fill_default_clash_groups(map: &mut serde_yaml::Mapping) {
     occupied.extend(proxy_names.iter().cloned());
     occupied.extend(provider_names.iter().cloned());
     if let Some(providers) = map
-        .get(&yaml_key("proxy-providers"))
+        .get("proxy-providers")
         .and_then(Yaml::as_mapping)
     {
         for provider in providers.values() {
@@ -516,48 +544,39 @@ fn fill_default_clash_groups(map: &mut serde_yaml::Mapping) {
 
 /// Render `final.yaml` (and the normalised `source.yaml`) for one candidate.
 pub fn render(input: &RenderInput<'_>) -> CoreResult<Rendered> {
+    let ParsedSource { kind, decoded, doc } = prepare(input)?;
+    Ok(Rendered {
+        final_yaml: serde_yaml::to_string(&doc)?.into_bytes(),
+        source_yaml: decoded.unwrap_or_else(|| input.source.to_vec()),
+        kind,
+        local_files: local_file_paths(&doc),
+    })
+}
+
+/// The effective config for in-memory consumers such as the offline preview.
+pub fn render_document(input: &RenderInput<'_>) -> CoreResult<Yaml> {
+    Ok(prepare(input)?.doc)
+}
+
+fn prepare(input: &RenderInput<'_>) -> CoreResult<ParsedSource> {
     if input.profile_id.is_empty() || input.version_dir.is_empty() {
         return Err(CoreError::InvalidInput(
             "profile_id and version_dir must not be empty".to_string(),
         ));
     }
-    let kind = detect_kind(input.source);
-
-    let (mut doc, source_yaml): (Yaml, Vec<u8>) = match kind {
-        SourceKind::ClashYaml => {
-            let text = std::str::from_utf8(input.source)
-                .map_err(|_| CoreError::InvalidInput("source is not UTF-8".into()))?;
-            let doc: Yaml = serde_yaml::from_str(text)?;
-            (doc, input.source.to_vec())
-        }
-        SourceKind::ClashYamlBase64 => {
-            let text = std::str::from_utf8(input.source)
-                .map_err(|_| CoreError::InvalidInput("source is not UTF-8".into()))?;
-            let decoded = try_base64_decode(text)
-                .ok_or_else(|| CoreError::InvalidInput("base64 decode failed".into()))?;
-            let decoded_text = std::str::from_utf8(&decoded)
-                .map_err(|_| CoreError::InvalidInput("decoded source is not UTF-8".into()))?;
-            let doc: Yaml = serde_yaml::from_str(decoded_text)?;
-            (doc, decoded)
-        }
-        SourceKind::NodeList => (
-            Yaml::Mapping(node_list_skeleton(
-                input.profile_id,
-                input.version_dir,
-                input.runtime,
-            )),
-            input.source.to_vec(),
-        ),
-    };
-
-    let Yaml::Mapping(map) = &mut doc else {
-        return Err(CoreError::InvalidInput(
-            "rendered document is not a YAML mapping".to_string(),
-        ));
-    };
-
-    if matches!(kind, SourceKind::ClashYaml | SourceKind::ClashYamlBase64) {
+    let ParsedSource {
+        kind,
+        decoded,
+        mut doc,
+    } = parse_source(input.source);
+    if let Some(map) = doc.as_mapping_mut() {
         inject_runtime(map, input.runtime);
+    } else {
+        doc = Yaml::Mapping(node_list_skeleton(
+            input.profile_id,
+            input.version_dir,
+            input.runtime,
+        ));
     }
 
     let mut override_sets_groups = false;
@@ -565,8 +584,8 @@ pub fn render(input: &RenderInput<'_>) -> CoreResult<Rendered> {
     if let Some(override_text) = input.override_yaml {
         if let Some(overlay) = parse_override(override_text)? {
             if let Some(overlay_map) = overlay.as_mapping() {
-                override_sets_groups = overlay_map.contains_key(&yaml_key("proxy-groups"));
-                override_sets_rules = overlay_map.contains_key(&yaml_key("rules"));
+                override_sets_groups = overlay_map.contains_key("proxy-groups");
+                override_sets_rules = overlay_map.contains_key("rules");
             }
             deep_merge(&mut doc, &overlay);
         }
@@ -578,63 +597,27 @@ pub fn render(input: &RenderInput<'_>) -> CoreResult<Rendered> {
     let map = doc
         .as_mapping_mut()
         .expect("document mapping checked before override merge");
-    match kind {
-        SourceKind::ClashYaml | SourceKind::ClashYamlBase64 => {
-            if !override_sets_groups {
-                let groups_missing_or_empty = match map.get(&yaml_key("proxy-groups")) {
-                    None | Some(Yaml::Null) => true,
-                    Some(Yaml::Sequence(seq)) => seq.is_empty(),
-                    _ => false,
-                };
-                if groups_missing_or_empty {
-                    fill_default_clash_groups(map);
-                }
-            }
-
-            if !override_sets_rules && needs_default_rules(map) {
-                let target = map
-                    .get(&yaml_key("proxy-groups"))
-                    .and_then(Yaml::as_sequence)
-                    .and_then(default_rule_group)
-                    .unwrap_or("DIRECT");
-                map.insert(
-                    yaml_key("rules"),
-                    Yaml::Sequence(vec![Yaml::String(format!("MATCH,{target}"))]),
-                );
-            }
+    if kind != SourceKind::NodeList {
+        if !override_sets_groups && missing_or_empty(map, "proxy-groups") {
+            fill_default_clash_groups(map);
         }
-        SourceKind::NodeList => {
-            // Skeleton rules end with `MATCH,🚀 节点选择`. When override replaces
-            // `proxy-groups` without providing its own `rules`, repoint that last
-            // automatic MATCH at the final effective group and keep the other
-            // conservative DIRECT rules untouched. Without overrides nothing is
-            // touched, so `final.yaml` stays byte-for-byte identical.
-            if !override_sets_rules && override_sets_groups {
-                let target = map
-                    .get(&yaml_key("proxy-groups"))
-                    .and_then(Yaml::as_sequence)
-                    .and_then(default_rule_group)
-                    .unwrap_or("DIRECT")
-                    .to_string();
-                if let Some(Yaml::Sequence(rules)) = map.get_mut(&yaml_key("rules")) {
-                    if let Some(last @ Yaml::String(_)) = rules.last_mut() {
-                        if last.as_str().is_some_and(|s| s.starts_with("MATCH,")) {
-                            *last = Yaml::String(format!("MATCH,{target}"));
-                        }
-                    }
+        if !override_sets_rules && missing_or_empty(map, "rules") {
+            map.insert(yaml_key("rules"), Yaml::Sequence(vec![default_match(map)]));
+        }
+    } else if override_sets_groups && !override_sets_rules {
+        // The skeleton ends with an automatic MATCH. Repoint only that rule,
+        // keeping the preceding conservative DIRECT rules intact.
+        let target = default_match(map);
+        if let Some(Yaml::Sequence(rules)) = map.get_mut("rules") {
+            if let Some(last) = rules.last_mut() {
+                if last.as_str().is_some_and(|s| s.starts_with("MATCH,")) {
+                    *last = target;
                 }
             }
         }
     }
 
-    let local_files = local_file_paths(&doc);
-    let final_yaml = serde_yaml::to_string(&doc)?.into_bytes();
-    Ok(Rendered {
-        final_yaml,
-        source_yaml,
-        kind,
-        local_files,
-    })
+    Ok(ParsedSource { kind, decoded, doc })
 }
 
 /// Validate an override document without applying it.
@@ -717,6 +700,22 @@ rules:
     }
 
     #[test]
+    fn unpadded_base64_yaml_keeps_the_decoded_profile() {
+        let yaml = b"proxies: []\n# ";
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(yaml);
+        assert_eq!(detect_kind(encoded.as_bytes()), SourceKind::ClashYamlBase64);
+        let out = render(&RenderInput {
+            profile_id: "test",
+            version_dir: "v0001",
+            source: encoded.as_bytes(),
+            runtime: &runtime(),
+            override_yaml: None,
+        })
+        .unwrap();
+        assert_eq!(out.source_yaml, yaml);
+    }
+
+    #[test]
     fn detects_node_list_and_base64_node_list() {
         let uris = "ss://YWVzLTI1Ni1nY206cHc@hk.example.com:443#HK-01\nvmess://eyJhZGQiOiJ4In0=\n";
         assert_eq!(detect_kind(uris.as_bytes()), SourceKind::NodeList);
@@ -741,7 +740,7 @@ rules:
 
         let doc: Yaml = serde_yaml::from_slice(&out.final_yaml).unwrap();
         let map = doc.as_mapping().unwrap();
-        let get = |k: &str| map.get(&Yaml::String(k.to_string())).cloned();
+        let get = |k: &str| map.get(k).cloned();
         assert_eq!(get("mixed-port"), Some(Yaml::Number(7890u64.into())));
         // conflicting airport listeners removed
         assert!(get("port").is_none());

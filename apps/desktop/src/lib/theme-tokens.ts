@@ -5,12 +5,22 @@
 // The reactive controller lives in `theme.svelte.ts` and re-exports everything
 // here, so views keep importing from `../lib/theme.svelte`.
 
-export type ThemeMode = 'auto' | 'light' | 'dark';
-export type BorderStyle = 'none' | 'subtle' | 'outlined' | 'accent';
-export type CardRadius = 'sharp' | 'standard' | 'rounded';
-export type Density = 'compact' | 'standard' | 'relaxed';
-export type FontSize = 'small' | 'standard' | 'large';
-export type Motion = 'standard' | 'reduced';
+/** Both appearance pickers and persisted-value validation use this option list. */
+export const THEME_OPTIONS = {
+  mode: { auto: '跟随系统', light: '浅色', dark: '深色' },
+  borderStyle: { none: '无边框', subtle: '微边框', outlined: '描边', accent: '主题色' },
+  cardRadius: { sharp: '利落', standard: '标准', rounded: '圆润' },
+  density: { compact: '紧凑', standard: '标准', relaxed: '舒展' },
+  fontSize: { small: '小', standard: '标准', large: '大' },
+  motion: { standard: '标准', reduced: '减弱' },
+} as const;
+
+export type ThemeMode = keyof typeof THEME_OPTIONS.mode;
+export type BorderStyle = keyof typeof THEME_OPTIONS.borderStyle;
+export type CardRadius = keyof typeof THEME_OPTIONS.cardRadius;
+export type Density = keyof typeof THEME_OPTIONS.density;
+export type FontSize = keyof typeof THEME_OPTIONS.fontSize;
+export type Motion = keyof typeof THEME_OPTIONS.motion;
 
 export interface ThemePreset {
   id: string;
@@ -69,12 +79,6 @@ const LIGHT_MIN_SATURATION = 0.34;
 const DARK_MAX_SATURATION = 0.92;
 const DARK_MIN_SATURATION = 0.45;
 
-const MODES: ThemeMode[] = ['auto', 'light', 'dark'];
-const BORDERS: BorderStyle[] = ['none', 'subtle', 'outlined', 'accent'];
-const RADII: CardRadius[] = ['sharp', 'standard', 'rounded'];
-const DENSITIES: Density[] = ['compact', 'standard', 'relaxed'];
-const FONT_SIZES: FontSize[] = ['small', 'standard', 'large'];
-const MOTIONS: Motion[] = ['standard', 'reduced'];
 const SEED_RE = /^#[0-9a-fA-F]{6}$/;
 
 /**
@@ -86,15 +90,15 @@ const SEED_RE = /^#[0-9a-fA-F]{6}$/;
 export function sanitizeTheme(raw: unknown): ThemeSettings {
   const out: ThemeSettings = { ...DEFAULT_THEME };
   if (!raw || typeof raw !== 'object') return out;
-  const p = raw as Partial<Record<keyof ThemeSettings, unknown>>;
-  if (MODES.includes(p.mode as ThemeMode)) out.mode = p.mode as ThemeMode;
+  const p = raw as Record<string, unknown>;
   if (typeof p.seed === 'string' && SEED_RE.test(p.seed)) out.seed = p.seed;
   if (typeof p.pureBlack === 'boolean') out.pureBlack = p.pureBlack;
-  if (BORDERS.includes(p.borderStyle as BorderStyle)) out.borderStyle = p.borderStyle as BorderStyle;
-  if (RADII.includes(p.cardRadius as CardRadius)) out.cardRadius = p.cardRadius as CardRadius;
-  if (DENSITIES.includes(p.density as Density)) out.density = p.density as Density;
-  if (FONT_SIZES.includes(p.fontSize as FontSize)) out.fontSize = p.fontSize as FontSize;
-  if (MOTIONS.includes(p.motion as Motion)) out.motion = p.motion as Motion;
+  for (const [key, labels] of Object.entries(THEME_OPTIONS)) {
+    const value = p[key];
+    if (typeof value === 'string' && Object.hasOwn(labels, value)) {
+      Object.assign(out, { [key]: value });
+    }
+  }
   return out;
 }
 

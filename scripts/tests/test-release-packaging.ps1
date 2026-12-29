@@ -15,7 +15,6 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $testRoot = Join-Path $repoRoot ('target\release-tests\run-' + [Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Force -Path $testRoot | Out-Null
 
 $psExe = (Get-Process -Id $PID).Path
 if ([string]::IsNullOrWhiteSpace($psExe)) { $psExe = 'powershell.exe' }
@@ -158,48 +157,49 @@ function Get-ExpectedHighlights([string]$NotesPath) {
 $expectedVersion = Get-WorkspaceVersion $repoRoot
 $expectedTag = "v$expectedVersion"
 
-$realMihomoZip = Join-Path $repoRoot 'target\resource-verify-29e9aa6b2e6c49ce815d2e4994d5c1bb\mihomo.zip'
-if (-not (Test-Path -LiteralPath $realMihomoZip -PathType Leaf)) {
-    $cand = Get-ChildItem -LiteralPath (Join-Path $repoRoot 'target') -Filter 'mihomo.zip' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cand) { $realMihomoZip = $cand.FullName }
-}
-if (-not (Test-Path -LiteralPath $realMihomoZip -PathType Leaf)) {
-    throw 'Pinned local mihomo.zip not found under target\resource-verify-* for offline tests.'
-}
+$resources = [IO.File]::ReadAllText((Join-Path $repoRoot 'scripts\release-resources.lock.json')) | ConvertFrom-Json
+$cache = Join-Path $repoRoot 'target\release-cache'
+$legacy = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'target') -Directory -Filter 'resource-verify-*')
+$coreCandidates = @((Join-Path $cache "core\$($resources.core.asset)"))
+$coreCandidates += @($legacy | ForEach-Object { Join-Path $_.FullName 'mihomo.zip' })
+$realMihomoZip = $coreCandidates | Where-Object {
+    (Test-Path -LiteralPath $_ -PathType Leaf) -and
+    (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash -eq $resources.core.archive_sha256
+} | Select-Object -First 1
+if (-not $realMihomoZip) { throw "Missing pinned offline core archive: $($resources.core.asset)" }
 
 $realDesktopExe = Join-Path $repoRoot 'target\release\aether-clash-desktop.exe'
 . (Join-Path $repoRoot 'scripts\release-pe-lib.ps1')
 
-$staticServiceSrc = $null
 $dynamicServiceSrc = $null
 $staticServiceSrc = Join-Path $repoRoot 'target\release\aether-service.exe'
 Assert-True (Test-Path $staticServiceSrc) 'target\release\aether-service.exe must exist and be static CRT for tests'
 Assert-NoVcRuntimeImports $staticServiceSrc | Out-Null
 
-$dynCandidates = New-Object System.Collections.Generic.List[string]
-foreach ($fixed in @(
+# Compiler versions change file sizes and build directory hashes. Identify the
+# fixture using the same import table that the release check consumes.
+$dynCandidates = Get-ChildItem -Path @(
     (Join-Path $repoRoot 'target\local-build\smoke\aether-service.exe'),
-    (Join-Path $repoRoot 'target\release\build\aether-service\2a6772fea9b22dce\out\aether_service.exe')
-)) { if (Test-Path $fixed) { $dynCandidates.Add($fixed) } }
-$buildDir = Join-Path $repoRoot 'target\release\build'
-if (Test-Path $buildDir) {
-    foreach ($f in Get-ChildItem $buildDir -Recurse -Filter 'aether_service*.exe' -File -ErrorAction SilentlyContinue) {
-        if ($f.Length -eq 206848 -or $f.Length -eq 344064) { $dynCandidates.Add($f.FullName) }
+    (Join-Path $repoRoot 'target\debug\aether-service.exe'),
+    (Join-Path $repoRoot 'target\release\build\aether-service*\*\out\aether_service*.exe'),
+    (Join-Path $repoRoot 'target\release\build\aether-service*\out\aether_service*.exe')
+) -File -ErrorAction SilentlyContinue
+foreach ($file in $dynCandidates) {
+    if ((Get-PeImportedDlls $file.FullName) -contains 'VCRUNTIME140.dll') {
+        $dynamicServiceSrc = $file.FullName
+        break
     }
-}
-foreach ($cand in $dynCandidates) {
-    $dlls = @(Get-PeImportedDlls $cand)
-    if ($dlls -contains 'VCRUNTIME140.dll') { $dynamicServiceSrc = $cand; break }
 }
 if (-not $dynamicServiceSrc) { throw 'Could not find a dynamic-CRT (VCRUNTIME140) PE fixture under target.' }
 
 $sharedDir = Join-Path $testRoot 'shared'
 $sharedGeoSrc = Join-Path $sharedDir 'geo-src'
 New-Item -ItemType Directory -Force -Path $sharedGeoSrc | Out-Null
-$geoLockObj = [IO.File]::ReadAllText((Join-Path $repoRoot 'scripts\release-resources.lock.json')) | ConvertFrom-Json
-foreach ($gf in @($geoLockObj.geo.files)) {
+$geoDirs = @((Join-Path $cache 'geo'), (Join-Path $repoRoot 'data'), (Join-Path $repoRoot 'publish\data'))
+$geoDirs += @($legacy | ForEach-Object { Join-Path $_.FullName 'geo' })
+foreach ($gf in @($resources.geo.files)) {
     $found = $null
-    foreach ($dir in @((Join-Path $repoRoot 'data'), (Join-Path $repoRoot 'publish\data'), (Join-Path $repoRoot 'target\resource-verify-29e9aa6b2e6c49ce815d2e4994d5c1bb\geo'))) {
+    foreach ($dir in $geoDirs) {
         foreach ($n in @($gf.source, $gf.name)) {
             $cand = Join-Path $dir $n
             if (Test-Path -LiteralPath $cand -PathType Leaf) {
@@ -589,30 +589,33 @@ Invoke-Test 'package-release installer stub: makensis /D & charset args exact, p
     Assert-True (-not (Test-Path (Join-Path $fx 'target\installer-tools\nsis\makensis-args.txt'))) 'makensis must NOT run when WebView2 file is missing'
 }
 
-Invoke-Test 'End-to-end REAL makensis + REAL installer.nsi in isolated fixture (interface contract)' {
-    $realNsisDir = Join-Path $repoRoot 'target\installer-tools\nsis'
-    $realNsi = Join-Path $repoRoot 'scripts\installer.nsi'
-    if (-not (Test-Path (Join-Path $realNsisDir 'makensis.exe')) -or -not (Test-Path $realNsi)) {
-        Write-Host '  (skipped: local makensis or installer.nsi not present)'
-        return
+$makensis = Find-Makensis $repoRoot
+if (-not $makensis) {
+    Write-Host '[SKIP] No makensis available for installer integration'
+} else {
+    Invoke-Test 'End-to-end REAL makensis + REAL installer.nsi in isolated fixture (interface contract)' {
+        $realNsisDir = Join-Path $repoRoot 'target\installer-tools\nsis'
+        $realNsi = Join-Path $repoRoot 'scripts\installer.nsi'
+        $fx = New-FixtureRepo 'pkg-inst-real'
+        Copy-Item -LiteralPath $realNsi -Destination (Join-Path $fx 'scripts\installer.nsi') -Force
+        if (Test-Path -LiteralPath (Join-Path $realNsisDir 'makensis.exe')) {
+            Copy-Item -LiteralPath $realNsisDir -Destination (Join-Path $fx 'target\installer-tools\nsis') -Recurse -Force
+        }
+        [void](Write-StubPrepareWebview $fx)
+        $argsDefault = @('-SkipBuild', '-ResourceCacheDir', (Join-Path $fx 'cache'), '-LocalCoreAssetPath', $realMihomoZip, '-GeoSourceDir', $sharedGeoSrc, '-Offline')
+        $r = Invoke-ScriptProcess (Join-Path $fx 'scripts\package-release.ps1') $argsDefault 300
+        Assert-True ($r.ExitCode -eq 0) "Real makensis + installer.nsi run failed: $($r.StdErr)`n$($r.StdOut)"
+        $setups = @(Get-ChildItem (Join-Path $fx 'release-artifacts') -Filter '*.exe')
+        Assert-True ($setups.Count -eq 1) 'Real installer exe missing in fixture release-artifacts'
+        $setupBytes = [IO.File]::ReadAllBytes($setups[0].FullName)
+        Assert-True ($setupBytes[0] -eq 0x4D -and $setupBytes[1] -eq 0x5A) 'Real setup is not MZ'
+        Assert-True ($setupBytes.Length -gt (20 * 1024 * 1024)) "Real setup looks too small to contain payload (stub WebView2 is 4KB): $($setupBytes.Length) bytes"
+        $sumsTxt = [IO.File]::ReadAllText((Join-Path $fx "release-artifacts\SHA256SUMS.txt"))
+        Assert-True ($sumsTxt.Contains($setups[0].Name)) "SHA256SUMS.txt missing installer entry"
+        $latest = [IO.File]::ReadAllText((Join-Path $fx 'release-artifacts\latest.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json
+        Assert-True ($latest.installerSha256 -eq (Get-FileHash $setups[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()) 'Real installer sha mismatch in latest.json'
+        Assert-True (Test-Path (Join-Path $fx ('publish\' + $setups[0].Name))) 'Real installer not copied to fixture publish'
     }
-    $fx = New-FixtureRepo 'pkg-inst-real'
-    Copy-Item -LiteralPath $realNsi -Destination (Join-Path $fx 'scripts\installer.nsi') -Force
-    Copy-Item -LiteralPath $realNsisDir -Destination (Join-Path $fx 'target\installer-tools\nsis') -Recurse -Force
-    [void](Write-StubPrepareWebview $fx)
-    $argsDefault = @('-SkipBuild', '-ResourceCacheDir', (Join-Path $fx 'cache'), '-LocalCoreAssetPath', $realMihomoZip, '-GeoSourceDir', $sharedGeoSrc, '-Offline')
-    $r = Invoke-ScriptProcess (Join-Path $fx 'scripts\package-release.ps1') $argsDefault 300
-    Assert-True ($r.ExitCode -eq 0) "Real makensis + installer.nsi run failed: $($r.StdErr)`n$($r.StdOut)"
-    $setups = @(Get-ChildItem (Join-Path $fx 'release-artifacts') -Filter '*.exe')
-    Assert-True ($setups.Count -eq 1) 'Real installer exe missing in fixture release-artifacts'
-    $setupBytes = [IO.File]::ReadAllBytes($setups[0].FullName)
-    Assert-True ($setupBytes[0] -eq 0x4D -and $setupBytes[1] -eq 0x5A) 'Real setup is not MZ'
-    Assert-True ($setupBytes.Length -gt (20 * 1024 * 1024)) "Real setup looks too small to contain payload (stub WebView2 is 4KB): $($setupBytes.Length) bytes"
-    $sumsTxt = [IO.File]::ReadAllText((Join-Path $fx "release-artifacts\SHA256SUMS.txt"))
-    Assert-True ($sumsTxt.Contains($setups[0].Name)) "SHA256SUMS.txt missing installer entry"
-    $latest = [IO.File]::ReadAllText((Join-Path $fx 'release-artifacts\latest.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json
-    Assert-True ($latest.installerSha256 -eq (Get-FileHash $setups[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()) 'Real installer sha mismatch in latest.json'
-    Assert-True (Test-Path (Join-Path $fx ('publish\' + $setups[0].Name))) 'Real installer not copied to fixture publish'
 }
 
 Remove-SafeTree $testRoot

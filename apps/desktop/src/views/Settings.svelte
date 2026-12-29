@@ -2,16 +2,8 @@
   import { onMount } from 'svelte';
   import * as api from '../lib/ipc';
   import { store } from '../lib/store.svelte';
-  import {
-    theme,
-    THEME_PRESETS,
-    type BorderStyle,
-    type CardRadius,
-    type Density,
-    type FontSize,
-    type Motion,
-    type ThemeMode,
-  } from '../lib/theme.svelte';
+  import { theme, THEME_PRESETS, THEME_OPTIONS } from '../lib/theme.svelte';
+  import ThemeControls from '../lib/ThemeControls.svelte';
   import Icon from '../lib/Icon.svelte';
   import BrandMark from '../lib/BrandMark.svelte';
   import type { CloseAction, FloatingStyle, TunStatus } from '../lib/ipc';
@@ -25,37 +17,6 @@
     { id: 'ask', label: '每次询问', hint: '点击关闭时弹出选择框' },
     { id: 'tray', label: '最小化到托盘', hint: '关闭窗口后继续在后台运行' },
     { id: 'exit', label: '直接退出', hint: '还原系统代理并停止内核后退出' },
-  ];
-
-  const THEME_MODES: { id: ThemeMode; label: string }[] = [
-    { id: 'auto', label: '跟随系统' },
-    { id: 'light', label: '浅色' },
-    { id: 'dark', label: '深色' },
-  ];
-  const BORDERS: { id: BorderStyle; label: string }[] = [
-    { id: 'none', label: '无边框' },
-    { id: 'subtle', label: '微边框' },
-    { id: 'outlined', label: '描边' },
-    { id: 'accent', label: '主题色' },
-  ];
-  const RADII: { id: CardRadius; label: string }[] = [
-    { id: 'sharp', label: '利落' },
-    { id: 'standard', label: '标准' },
-    { id: 'rounded', label: '圆润' },
-  ];
-  const DENSITIES: { id: Density; label: string }[] = [
-    { id: 'compact', label: '紧凑' },
-    { id: 'standard', label: '标准' },
-    { id: 'relaxed', label: '舒展' },
-  ];
-  const FONT_SIZES: { id: FontSize; label: string }[] = [
-    { id: 'small', label: '小' },
-    { id: 'standard', label: '标准' },
-    { id: 'large', label: '大' },
-  ];
-  const MOTIONS: { id: Motion; label: string }[] = [
-    { id: 'standard', label: '标准' },
-    { id: 'reduced', label: '减弱' },
   ];
 
   let autostart = $state(false);
@@ -326,7 +287,7 @@
     [
       modeLabelText,
       themeName,
-      BORDERS.find((b) => b.id === theme.borderStyle)?.label ?? theme.borderStyle,
+      THEME_OPTIONS.borderStyle[theme.borderStyle],
     ].join(' · '),
   );
   let kernelSummary = $derived.by(() => {
@@ -394,159 +355,17 @@
     <div class="acc-body" id="acc-appearance" inert={!openSections.appearance}>
       <div class="acc-inner">
         <div class="acc-content">
-          <div class="setting-row">
-            <div>
-              <strong>主题模式</strong>
-              <p class="hint" style="margin:2px 0 0">跟随 Windows 的深浅色设置，或手动固定</p>
-            </div>
-            <div class="seg" role="group" aria-label="主题模式">
-              {#each THEME_MODES as m (m.id)}
-                <button
-                  type="button"
-                  class={theme.mode === m.id ? 'active' : ''}
-                  onclick={() => theme.setMode(m.id)}
-                >
-                  {m.label}
-                </button>
-              {/each}
-            </div>
-          </div>
-
-          <div class="setting-row">
-            <div>
-              <strong>主题配色</strong>
-              <p class="hint" style="margin:2px 0 0">选择预设色板，或用取色器自定义强调色</p>
-            </div>
-            <div class="swatches">
-              {#each THEME_PRESETS as p (p.id)}
-                <button
-                  type="button"
-                  class="swatch {theme.seed === p.seed ? 'active' : ''}"
-                  style={`background:${p.seed}`}
-                  title={p.name}
-                  aria-label={p.name}
-                  aria-pressed={theme.seed === p.seed}
-                  onclick={() => theme.setSeed(p.seed)}
-                ></button>
-              {/each}
-              <label class="swatch custom" title="自定义颜色">
-                <input
-                  type="color"
-                  value={theme.seed}
-                  aria-label="自定义主题色"
-                  oninput={(e) => theme.setSeed((e.currentTarget as HTMLInputElement).value)}
-                />
-                <Icon name="palette" size={14} />
-              </label>
-            </div>
-          </div>
-
-          <div class="setting-row">
-            <div>
-              <strong>纯黑模式（AMOLED）</strong>
-              <p class="hint" style="margin:2px 0 0">深色模式下把画布换成纯黑，适合 OLED 屏幕</p>
-            </div>
-            <label class="switch">
-              <input
-                type="checkbox"
-                checked={theme.pureBlack}
-                disabled={theme.resolved !== 'dark'}
-                aria-label="纯黑模式"
-                onchange={(e) => theme.setPureBlack((e.currentTarget as HTMLInputElement).checked)}
-              />
-              <span class="track"></span>
-            </label>
-          </div>
-
-          <div class="setting-row">
-            <div>
-              <strong>卡片边框</strong>
-              <p class="hint" style="margin:2px 0 0">整站卡片的描边样式</p>
-            </div>
-            <div class="seg" role="group" aria-label="卡片边框">
-              {#each BORDERS as b (b.id)}
-                <button
-                  type="button"
-                  class={theme.borderStyle === b.id ? 'active' : ''}
-                  onclick={() => theme.setBorderStyle(b.id)}
-                >
-                  {b.label}
-                </button>
-              {/each}
-            </div>
-          </div>
-
-          <div class="setting-row">
-            <div>
-              <strong>卡片圆角</strong>
-              <p class="hint" style="margin:2px 0 0">三档圆角实时预览</p>
-            </div>
-            <div class="seg" role="group" aria-label="卡片圆角">
-              {#each RADII as r (r.id)}
-                <button
-                  type="button"
-                  class={theme.cardRadius === r.id ? 'active' : ''}
-                  onclick={() => theme.setCardRadius(r.id)}
-                >
-                  {r.label}
-                </button>
-              {/each}
-            </div>
-          </div>
-
-          <div class="setting-row">
-            <div>
-              <strong>界面密度</strong>
-              <p class="hint" style="margin:2px 0 0">卡片间距与内边距、表格行高</p>
-            </div>
-            <div class="seg" role="group" aria-label="界面密度">
-              {#each DENSITIES as d (d.id)}
-                <button
-                  type="button"
-                  class={theme.density === d.id ? 'active' : ''}
-                  onclick={() => theme.setDensity(d.id)}
-                >
-                  {d.label}
-                </button>
-              {/each}
-            </div>
-          </div>
-
-          <div class="setting-row">
-            <div>
-              <strong>字体大小</strong>
-              <p class="hint" style="margin:2px 0 0">整站文字与图标标签的字号层级</p>
-            </div>
-            <div class="seg" role="group" aria-label="字体大小">
-              {#each FONT_SIZES as f (f.id)}
-                <button
-                  type="button"
-                  class={theme.fontSize === f.id ? 'active' : ''}
-                  onclick={() => theme.setFontSize(f.id)}
-                >
-                  {f.label}
-                </button>
-              {/each}
-            </div>
-          </div>
-
-          <div class="setting-row">
-            <div>
-              <strong>界面动效</strong>
-              <p class="hint" style="margin:2px 0 0">「减弱」关闭过渡与动画，更省电</p>
-            </div>
-            <div class="seg" role="group" aria-label="界面动效">
-              {#each MOTIONS as m (m.id)}
-                <button
-                  type="button"
-                  class={theme.motion === m.id ? 'active' : ''}
-                  onclick={() => theme.setMotion(m.id)}
-                >
-                  {m.label}
-                </button>
-              {/each}
-            </div>
-          </div>
+          <ThemeControls>
+            {#snippet field(title, hint, control)}
+              <div class="setting-row">
+                <div>
+                  <strong>{title}</strong>
+                  <p class="hint">{hint}</p>
+                </div>
+                {@render control()}
+              </div>
+            {/snippet}
+          </ThemeControls>
 
           <!-- tiny live preview so the effect of the controls is visible in place -->
           <div class="preview-row">
@@ -1250,7 +1069,7 @@
 
   /* The segmented control gets a fixed share of the row, so the label column
      never stretches and the segments stay readable. */
-  .setting-row .seg {
+  .setting-row :global(.seg) {
     flex: 0 0 320px;
     max-width: 46%;
   }
@@ -1374,52 +1193,6 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-  }
-
-  .swatches {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    justify-content: flex-end;
-  }
-
-  .swatch {
-    width: 26px;
-    height: 26px;
-    border-radius: 50%;
-    border: 2px solid transparent;
-    padding: 0;
-    cursor: pointer;
-    position: relative;
-    transition: transform 0.2s var(--ease-bounce), border-color 0.16s ease, box-shadow 0.16s ease;
-  }
-
-  .swatch:hover {
-    transform: scale(1.16);
-  }
-
-  .swatch.active {
-    border-color: var(--text-strong);
-    box-shadow: 0 0 0 2px var(--card) inset;
-    transform: scale(1.08);
-  }
-
-  .swatch.custom {
-    display: grid;
-    place-items: center;
-    background: var(--card-2);
-    color: var(--muted);
-    overflow: hidden;
-  }
-
-  .swatch.custom input {
-    position: absolute;
-    inset: 0;
-    opacity: 0;
-    cursor: pointer;
-    padding: 0;
-    width: 100%;
-    height: 100%;
   }
 
   .preview-row {
@@ -1600,7 +1373,7 @@
       gap: 10px;
     }
 
-    .setting-row .seg {
+    .setting-row :global(.seg) {
       flex: none;
       max-width: none;
       width: 100%;
@@ -1612,8 +1385,5 @@
       width: 100%;
     }
 
-    .swatches {
-      justify-content: flex-start;
-    }
   }
 </style>

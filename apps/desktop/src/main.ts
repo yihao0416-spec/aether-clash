@@ -1,7 +1,5 @@
 import { mount } from 'svelte';
 import './app.css';
-import App from './App.svelte';
-import FloatingBall from './views/FloatingBall.svelte';
 
 const target = document.getElementById('app');
 if (!target) {
@@ -17,10 +15,9 @@ if (isFloating) {
   document.documentElement.classList.add('floating-view');
 }
 
-// Two separate `mount` calls keep the component types distinct (a union of two
-// component types does not satisfy `mount`'s generic signature).
+// Each WebView loads only its own shell. The shared store and styles are cached.
 const app = isFloating
-  ? mount(FloatingBall, { target })
-  : mount(App, { target });
+  ? mount((await import('./views/FloatingBall.svelte')).default, { target })
+  : mount((await import('./App.svelte')).default, { target });
 
 export default app;

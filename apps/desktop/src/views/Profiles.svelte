@@ -14,10 +14,8 @@
     formatBytes,
     formatUnixTime,
     formatAgo,
-    daysUntil,
-    quotaPercent,
-    quotaBarWidth,
-    formatQuotaPercent,
+    expireDate,
+    quotaOf,
   } from '../lib/format';
   import Icon from '../lib/Icon.svelte';
   import type { UpdateReport, VpnScanReport } from '../lib/ipc';
@@ -92,10 +90,6 @@
     detailsOpen = { ...detailsOpen, [id]: !detailsOpen[id] };
   }
 
-  function expireDate(ts: number | null | undefined): string {
-    return ts ? new Date(ts * 1000).toLocaleDateString('sv-SE') : '';
-  }
-
   function toggleAddMenu(): void {
     addMenuOpen = !addMenuOpen;
   }
@@ -167,16 +161,9 @@
 
   async function importUrl(): Promise<void> {
     if (submitting || !!store.busy) return;
-    const name = urlName.trim();
-    const url = urlValue.trim();
-    const userAgent = urlAgent.trim();
-    if (!url) {
-      store.notify('err', '请输入订阅链接');
-      return;
-    }
     submitting = true;
     try {
-      const ok = await store.profileActions.importUrlProfile({ name, url, userAgent });
+      const ok = await store.profileActions.importUrlProfile({ name: urlName, url: urlValue, userAgent: urlAgent });
       if (ok) {
         urlName = '';
         urlValue = '';
@@ -190,14 +177,9 @@
 
   async function importPaste(): Promise<void> {
     if (submitting || !!store.busy) return;
-    const content = pasteContent.trim();
-    if (!content) {
-      store.notify('err', '请粘贴订阅内容（Clash YAML / Base64 / 节点链接）');
-      return;
-    }
     submitting = true;
     try {
-      const ok = await store.profileActions.importPastedProfile({ name: pasteName.trim(), content });
+      const ok = await store.profileActions.importPastedProfile({ name: pasteName, content: pasteContent });
       if (ok) {
         pasteName = '';
         pasteContent = '';
@@ -535,16 +517,6 @@
     await store.profileActions.reapplyById(id);
   }
 
-  function quota(ui: { upload?: number | null; download?: number | null; total?: number | null; expire?: number | null } | null) {
-    if (!ui) return null;
-    const used = (ui.upload ?? 0) + (ui.download ?? 0);
-    const total = ui.total ?? 0;
-    const pct = quotaPercent(used, total);
-    const width = quotaBarWidth(used, total);
-    const pctText = formatQuotaPercent(used, total);
-    const days = daysUntil(ui.expire);
-    return { used, total, pct, width, pctText, days };
-  }
 </script>
 
 <svelte:window onkeydown={onWindowKeydown} />
@@ -647,7 +619,7 @@
   {:else}
     <div class="profiles">
       {#each myProfiles as p (p.meta.id)}
-        {@const q = quota(p.meta.userinfo)}
+        {@const q = quotaOf(p.meta.userinfo)}
         {@const link = p.local_source}
         {@const isExpanded = !!detailsOpen[p.meta.id]}
         {@const expDate = expireDate(p.meta.userinfo?.expire)}
@@ -865,7 +837,7 @@
       {:else}
         <div class="profiles">
           {#each discoveredProfiles as p (p.meta.id)}
-            {@const q = quota(p.meta.userinfo)}
+            {@const q = quotaOf(p.meta.userinfo)}
             {@const link = p.local_source}
             {@const isExpanded = !!detailsOpen[p.meta.id]}
             {@const expDate = expireDate(p.meta.userinfo?.expire)}

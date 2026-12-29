@@ -263,6 +263,9 @@ export interface ConnectionEntry {
 
 export interface ConnectionsResponse {
   connections: ConnectionEntry[];
+  /** Full counts when the caller requests a limited set of rows. */
+  total?: number;
+  tcp?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -645,6 +648,12 @@ export function listProxies(): Promise<ProxyMap> {
   return invoke<ProxyMap>('list_proxies');
 }
 
+export async function proxySnapshot(revision: number): Promise<[number, ProxyMap | null]> {
+  const result = await invoke<ProxyMap | [number, ProxyMap | null]>('list_proxies', { revision });
+  // An older host may return the full catalog regardless of the revision.
+  return Array.isArray(result) ? result : [0, result];
+}
+
 export function selectProxy(group: string, name: string): Promise<void> {
   return invoke<void>('select_proxy', { group, name });
 }
@@ -673,8 +682,8 @@ export function groupDelay(
   return invoke<Record<string, number>>('group_delay', { group, url, timeoutMs: timeoutMs ?? null });
 }
 
-export function connections(): Promise<ConnectionsResponse> {
-  return invoke<ConnectionsResponse>('connections');
+export function connections(limit?: number): Promise<ConnectionsResponse> {
+  return invoke<ConnectionsResponse>('connections', { limit });
 }
 
 export function closeConnections(): Promise<void> {

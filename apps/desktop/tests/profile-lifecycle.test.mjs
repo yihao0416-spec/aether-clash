@@ -242,6 +242,25 @@ test('importUrlProfile cleans up failed fresh profile, refreshes inside lock, re
   assert.match(lastNote.text + lastNote.detail, /timeout/);
 });
 
+test('a conflicting generated ID cannot overwrite or clean up an existing profile', async () => {
+  const deps = makeDeps([makeProfile({ meta: { id: 'existing' } })]);
+  deps.makeId = () => 'existing';
+  const actions = createProfileActions(deps);
+  assert.equal(await actions.importPastedProfile({ name: 'new', content: 'yaml' }), false);
+  assert.equal(deps.calls.some(([op]) => ['importPasted', 'removeProfile'].includes(op)), false);
+});
+
+test('a failed rollback reports both errors and refreshes the remaining profiles', async () => {
+  const deps = makeDeps();
+  deps.nextUrlResult(() => makeReport(false, 'fetch error'));
+  deps.api.removeProfile = async () => { throw new Error('disk busy'); };
+  const actions = createProfileActions(deps);
+  assert.equal(await actions.importUrlProfile({ name: 'sub', url: 'https://x.invalid/sub' }), false);
+  assert.match(deps.notes.at(-1).text, /fetch error/);
+  assert.match(deps.notes.at(-1).detail, /disk busy/);
+  assert.ok(deps.calls.some(([op]) => op === 'refreshProfiles'));
+});
+
 test('importUrlProfile cleans up when backend throws, returns false', async () => {
   const deps = makeDeps();
   deps.api.refreshProfile = async () => {

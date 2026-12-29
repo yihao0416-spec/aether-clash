@@ -1,23 +1,60 @@
 // Regression tests for the outbound resolver (`src/lib/outbound.ts`).
-//
-// No test runner is installed, so this uses Node's built-in `node:test` and
-// compiles the TypeScript module on the fly with the TypeScript compiler that
-// is already a devDependency (`transpileModule` erases the type-only import of
-// `./ipc`, so the emitted module is self-contained and can be imported from a
-// `data:` URL). Run with `npm test`.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import ts from 'typescript';
+import { gridWindow, visibleRows } from '../src/lib/visible-rows.ts';
+import {
+  acceptBallProbe,
+  groupProbeTargets,
+  resolveOutbound,
+  MAX_DEPTH,
+  orderedProxyGroups,
+  selectedProxyMember,
+  sortProxyMembers,
+  standaloneNodeNames,
+  visibleMember,
+} from '../src/lib/outbound.ts';
 
-const source = readFileSync(new URL('../src/lib/outbound.ts', import.meta.url), 'utf8');
-const { outputText } = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+test('virtual rows cover the viewport, preserve focus and clamp after filtering', () => {
+  for (const columns of [1, 2, 5]) {
+    const { cells, template } = gridWindow(10003, columns, 9200, 420, 84, 8, 1);
+    const items = cells.map((cell) => cell.index);
+    assert.deepEqual(items.slice(0, 3), [0, 1, 2]);
+    assert.ok(items.includes(100 * columns));
+    assert.ok(items.includes(105 * columns - 1));
+    assert.equal(new Set(items).size, items.length);
+    assert.ok(items.length <= 10 * columns + 3);
+    const tracks = template.split(' ').map(parseFloat);
+    assert.ok(tracks.length <= 15);
+    const offset = (row) => tracks.slice(0, row).reduce((sum, size) => sum + size + 8, 0);
+    assert.equal(offset(tracks.length), Math.ceil(10003 / columns) * 92);
+    for (const { index, row } of cells) {
+      assert.equal(offset(row - 1), Math.floor(index / columns) * 92);
+    }
+    assert.equal(gridWindow(101, columns, 500000, 420, 84, 8, 201).cells.at(-1).index, 100);
+    const small = gridWindow(3, columns, 500000, 420, 84, 8, null);
+    assert.equal(small.template, null);
+    assert.deepEqual(small.cells.map((cell) => cell.index), [0, 1, 2]);
+  }
+  assert.deepEqual(visibleRows(0, 0, 220, 30), { start: 0, end: 0 });
 });
-const { acceptBallProbe, groupProbeTargets, resolveOutbound, MAX_DEPTH, orderedProxyGroups, selectedProxyMember, sortProxyMembers } = await import(
-  `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
-);
+
+test('filtered grids distinguish leaf nodes from nested and special entries', () => {
+  const map = {
+    GLOBAL: { type: 'Selector', now: 'Sub', all: ['Sub', 'JP One', 'DIRECT'] },
+    Sub: { type: 'URLTest', all: ['JP One'] },
+    'JP One': { type: 'ss' },
+    DIRECT: { type: 'Direct' },
+  };
+  assert.equal(visibleMember(map, 'GLOBAL', 'Sub', 'sub'), false);
+  assert.equal(visibleMember(map, 'Other', 'Sub', 'sub'), true);
+  assert.deepEqual(standaloneNodeNames(map, 'jp'), ['JP One']);
+  assert.equal(selectedProxyMember(map, 'GLOBAL'), 'Sub');
+  assert.equal(selectedProxyMember(map, 'Sub'), null);
+  const members = ['slow', 'active', 'fast', 'active'];
+  assert.deepEqual(sortProxyMembers(members, 'delay', { fast: 3, slow: 8 }, 'active'),
+    ['active', 'active', 'fast', 'slow']);
+});
 
 test('floating probes respect newer results and only tolerate transient background failures', () => {
   assert.equal(acceptBallProbe(-1, 100_000, 27, 99_000, false), false);

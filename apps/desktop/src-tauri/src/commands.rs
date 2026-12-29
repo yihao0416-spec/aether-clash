@@ -16,6 +16,16 @@ use tauri::{Emitter, Manager};
 use crate::workflow::{LocalImportReport, UpdateReport, VpnScanReport};
 use crate::AppState;
 
+/// Keep filesystem and controller reads off the WebView and async workers.
+async fn on_worker<T: Send + 'static>(
+    app: tauri::AppHandle,
+    task: impl FnOnce(&AppState) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || task(app.state::<AppState>().inner()))
+        .await
+        .map_err(|e| format!("后台任务失败：{e}"))?
+}
+
 /// Broadcast a lightweight state-change ping so every open window (main window
 /// and floating ball) refreshes immediately after any mutation.
 pub(crate) fn notify_state_changed(app: &tauri::AppHandle) {
@@ -174,8 +184,7 @@ pub fn core_lock() -> String {
 
 #[tauri::command]
 pub async fn list_profiles(app: tauri::AppHandle) -> Result<Vec<ProfileSummary>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
+    on_worker(app, move |state| {
         let wf = &state.workflow;
         let list = wf.list_profiles().map_err(|e| e.to_string())?;
         let mut out = Vec::new();
@@ -202,7 +211,6 @@ pub async fn list_profiles(app: tauri::AppHandle) -> Result<Vec<ProfileSummary>,
         Ok(out)
     })
     .await
-    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 #[tauri::command]
@@ -213,15 +221,13 @@ pub async fn save_profile(
     url: Option<String>,
     user_agent: Option<String>,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
+    on_worker(app, move |state| {
         let mut meta = ProfileMeta::new(id, name);
         meta.url = url;
         meta.user_agent = user_agent;
         state.workflow.save_profile_meta(meta)
     })
     .await
-    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 /// `async` + `spawn_blocking`: deleting the active profile stops the kernel and
@@ -303,19 +309,26 @@ fn should_stop_for_removed_profile(
     }
 }
 
-#[tauri::command]
-pub async fn switch_profile(app: tauri::AppHandle, id: String) -> Result<UpdateReport, String> {
-    tauri::async_runtime::spawn_blocking(move || -> Result<UpdateReport, String> {
-        let state = app.state::<AppState>();
-        let _op = begin_runtime_op(&state)?;
-        let report = state.workflow.switch_profile(&id);
-        attach_obs_after_locked(&state, &report);
+/// Apply and reattach observations under the same runtime lock, including
+/// failed updates that rolled back to the last working configuration.
+async fn apply_profile_change(
+    app: tauri::AppHandle,
+    change: impl FnOnce(&AppState) -> UpdateReport + Send + 'static,
+) -> Result<UpdateReport, String> {
+    on_worker(app.clone(), move |state| {
+        let _op = begin_runtime_op(state)?;
+        let report = change(state);
+        attach_obs_after_locked(state, &report);
         crate::request_tray_sync(&app);
         notify_state_changed(&app);
         Ok(report)
     })
     .await
-    .map_err(|e| format!("后台任务失败：{e}"))?
+}
+
+#[tauri::command]
+pub async fn switch_profile(app: tauri::AppHandle, id: String) -> Result<UpdateReport, String> {
+    apply_profile_change(app, move |state| state.workflow.switch_profile(&id)).await
 }
 
 #[tauri::command]
@@ -325,54 +338,32 @@ pub async fn import_pasted(
     name: String,
     content: String,
 ) -> Result<UpdateReport, String> {
-    tauri::async_runtime::spawn_blocking(move || -> Result<UpdateReport, String> {
-        let state = app.state::<AppState>();
-        let _op = begin_runtime_op(&state)?;
-        let report = state.workflow.import_pasted(&id, &name, &content, None);
-        attach_obs_after_locked(&state, &report);
-        crate::request_tray_sync(&app);
-        notify_state_changed(&app);
-        Ok(report)
+    apply_profile_change(app, move |state| {
+        state.workflow.import_pasted(&id, &name, &content, None)
     })
     .await
-    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 #[tauri::command]
 pub async fn refresh_profile(app: tauri::AppHandle, id: String) -> Result<UpdateReport, String> {
-    tauri::async_runtime::spawn_blocking(move || -> Result<UpdateReport, String> {
-        let state = app.state::<AppState>();
-        let getter = subscription_getter(&state);
-        let _op = begin_runtime_op(&state)?;
-        let report = state.workflow.refresh_profile(&id, &getter, None);
-        attach_obs_after_locked(&state, &report);
-        crate::request_tray_sync(&app);
-        notify_state_changed(&app);
-        Ok(report)
+    apply_profile_change(app, move |state| {
+        let getter = subscription_getter(state);
+        state.workflow.refresh_profile(&id, &getter, None)
     })
     .await
-    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 #[tauri::command]
 pub async fn refresh_profile_metadata(app: tauri::AppHandle, id: String) -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        let getter = subscription_getter(&state);
-        state.workflow.refresh_profile_metadata(&id, &getter)
+    on_worker(app, move |state| {
+        state.workflow.refresh_profile_metadata(&id, &subscription_getter(state))
     })
     .await
-    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 #[tauri::command]
 pub async fn scan_vpn_profiles(app: tauri::AppHandle) -> Result<VpnScanReport, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        state.workflow.scan_vpn_profiles()
-    })
-    .await
-    .map_err(|e| format!("后台任务失败：{e}"))
+    on_worker(app, move |state| Ok(state.workflow.scan_vpn_profiles())).await
 }
 
 /// Re-read the local file linked to `id`; changed content becomes a pending
@@ -382,24 +373,14 @@ pub async fn sync_local_file(
     app: tauri::AppHandle,
     id: String,
 ) -> Result<LocalImportReport, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        state.workflow.sync_local_file(&id)
-    })
-    .await
-    .map_err(|e| format!("后台任务失败：{e}"))
+    on_worker(app, move |state| Ok(state.workflow.sync_local_file(&id))).await
 }
 
 /// Move a locally discovered profile into the user's own subscription list
 /// (`我的订阅`) without restarting or switching the active kernel.
 #[tauri::command]
 pub async fn adopt_local_profile(app: tauri::AppHandle, id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        state.workflow.adopt_local_profile(&id)
-    })
-    .await
-    .map_err(|e| format!("后台任务失败：{e}"))?
+    on_worker(app, move |state| state.workflow.adopt_local_profile(&id)).await
 }
 
 /// After an apply attempt: on success — or after a successful rollback that
@@ -479,32 +460,15 @@ pub async fn save_override(
     id: String,
     text: Option<String>,
 ) -> Result<UpdateReport, String> {
-    tauri::async_runtime::spawn_blocking(move || -> Result<UpdateReport, String> {
-        let state = app.state::<AppState>();
-        let _op = begin_runtime_op(&state)?;
-        let report = state.workflow.save_override(&id, text.as_deref());
-        attach_obs_after_locked(&state, &report);
-        crate::request_tray_sync(&app);
-        notify_state_changed(&app);
-        Ok(report)
+    apply_profile_change(app, move |state| {
+        state.workflow.save_override(&id, text.as_deref())
     })
     .await
-    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 #[tauri::command]
 pub async fn reapply_profile(app: tauri::AppHandle, id: String) -> Result<UpdateReport, String> {
-    tauri::async_runtime::spawn_blocking(move || -> Result<UpdateReport, String> {
-        let state = app.state::<AppState>();
-        let _op = begin_runtime_op(&state)?;
-        let report = state.workflow.reapply_override(&id);
-        attach_obs_after_locked(&state, &report);
-        crate::request_tray_sync(&app);
-        notify_state_changed(&app);
-        Ok(report)
-    })
-    .await
-    .map_err(|e| format!("后台任务失败：{e}"))?
+    apply_profile_change(app, move |state| state.workflow.reapply_override(&id)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -589,13 +553,9 @@ pub fn kernel_running(state: tauri::State<'_, AppState>) -> bool {
 #[tauri::command]
 pub async fn list_proxies(
     app: tauri::AppHandle,
-) -> Result<std::collections::BTreeMap<String, serde_json::Value>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        state.workflow.kernel.list_proxies()
-    })
-    .await
-    .map_err(|e| format!("后台任务失败：{e}"))?
+    revision: Option<u64>,
+) -> Result<crate::kernel::ProxyList, String> {
+    on_worker(app, move |state| state.workflow.kernel.proxy_list(revision)).await
 }
 
 #[tauri::command]
@@ -684,13 +644,11 @@ pub async fn group_delay(
 }
 
 #[tauri::command]
-pub async fn connections(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        state.workflow.kernel.connections()
-    })
-    .await
-    .map_err(|e| format!("后台任务失败：{e}"))?
+pub async fn connections(
+    app: tauri::AppHandle,
+    limit: Option<usize>,
+) -> Result<serde_json::Value, String> {
+    on_worker(app, move |state| state.workflow.kernel.connections_limited(limit)).await
 }
 
 #[tauri::command]
@@ -995,12 +953,7 @@ fn uninitialized_rule_provider_message(
 
 #[tauri::command]
 pub async fn close_connections(app: tauri::AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        state.workflow.kernel.close_connections()
-    })
-    .await
-    .map_err(|e| format!("后台任务失败：{e}"))?
+    on_worker(app, move |state| state.workflow.kernel.close_connections()).await
 }
 
 /// `async` + `spawn_blocking`: serialised with the proxy-mode operations (a
@@ -1028,12 +981,7 @@ pub async fn patch_mode(app: tauri::AppHandle, mode: String) -> Result<(), Strin
 
 #[tauri::command]
 pub async fn get_rule_mode(app: tauri::AppHandle) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        state.workflow.kernel.rule_mode()
-    })
-    .await
-    .map_err(|e| format!("后台任务失败：{e}"))?
+    on_worker(app, move |state| state.workflow.kernel.rule_mode()).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1427,13 +1375,10 @@ pub async fn app_update_check(
 pub async fn app_update_download(
     app: tauri::AppHandle,
 ) -> Result<crate::app_update::AppUpdateSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        let proxy = running_proxy_hint(&state);
-        state.app_updater.start_download(proxy)
+    on_worker(app, |state| {
+        state.app_updater.start_download(running_proxy_hint(state))
     })
     .await
-    .map_err(|e| format!("后台任务失败：{e}"))?
 }
 
 static APP_UPDATE_EXIT_SCHEDULED: std::sync::atomic::AtomicBool =
@@ -1520,12 +1465,10 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 pub async fn kernel_version_info(
     app: tauri::AppHandle,
 ) -> Result<crate::kernel_update::KernelVersionInfo, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        crate::kernel_update::version_info(&state.workflow.kernel)
+    on_worker(app, |state| {
+        Ok(crate::kernel_update::version_info(&state.workflow.kernel))
     })
     .await
-    .map_err(|e| format!("后台任务失败：{e}"))
 }
 
 /// Profile id of the currently active subscription (if any).
@@ -2308,36 +2251,8 @@ pub fn reset_traffic_stats(state: tauri::State<'_, AppState>) -> Result<(), Stri
 mod tests {
     use super::*;
     use crate::kernel::ActiveKernel;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    static TEST_SEQ: AtomicU32 = AtomicU32::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "aether-commands-test-{}-{}-{}",
-                std::process::id(),
-                tag,
-                n
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("create temp dir");
-            TempDir(dir)
-        }
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::temp_dir::TempDir;
+    use std::path::Path;
 
     #[test]
     fn version_reported_is_compares_numerically() {
@@ -3005,60 +2920,33 @@ mod tests {
 
     #[test]
     fn rule_provider_loopback_http_client_warns_then_clears_after_recovery() {
-        use std::io::{BufRead, BufReader, Write};
+        use crate::test_controller::TestController;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
 
         let recovered = Arc::new(AtomicBool::new(false));
         let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let port = listener.local_addr().unwrap().port();
-
         let recovered_srv = Arc::clone(&recovered);
         let paths_srv = Arc::clone(&seen_paths);
-        let handle = std::thread::spawn(move || {
-            for _ in 0..4 {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut request_line = String::new();
-                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-                    continue;
+        let server = TestController::start(move |_, path| {
+            paths_srv.lock().unwrap().push(path.to_string());
+            let body = match path {
+                "/configs" => r#"{"mode":"rule"}"#.to_string(),
+                "/providers/rules" if recovered_srv.load(Ordering::SeqCst) => {
+                    r#"{"providers":{"rp1":{"type":"Rule","vehicleType":"HTTP","ruleCount":0,"updatedAt":"2026-12-25T12:00:00Z"},"rp2":{"type":"Rule","vehicleType":"File","ruleCount":0,"updatedAt":"0001-01-01T00:00:00Z"}}}"#
+                        .to_string()
                 }
-                let path = request_line.split_whitespace().nth(1).unwrap_or("").to_string();
-                paths_srv.lock().unwrap().push(path.clone());
-                // Drain headers so the request is fully read.
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                        break;
-                    }
+                "/providers/rules" => {
+                    r#"{"providers":{"rp1":{"type":"Rule","vehicleType":"HTTP","ruleCount":0,"updatedAt":"0001-01-01T00:00:00Z"},"rp2":{"type":"Rule","vehicleType":"File","ruleCount":0,"updatedAt":"0001-01-01T00:00:00Z"},"rp3":{"type":"Rule","vehicleType":"HTTP","ruleCount":0,"updatedAt":""}}}"#
+                        .to_string()
                 }
-                let body = match path.as_str() {
-                    "/configs" => r#"{"mode":"rule"}"#.to_string(),
-                    "/providers/rules" if recovered_srv.load(Ordering::SeqCst) => {
-                        r#"{"providers":{"rp1":{"type":"Rule","vehicleType":"HTTP","ruleCount":0,"updatedAt":"2026-12-25T12:00:00Z"},"rp2":{"type":"Rule","vehicleType":"File","ruleCount":0,"updatedAt":"0001-01-01T00:00:00Z"}}}"#
-                            .to_string()
-                    }
-                    "/providers/rules" => {
-                        r#"{"providers":{"rp1":{"type":"Rule","vehicleType":"HTTP","ruleCount":0,"updatedAt":"0001-01-01T00:00:00Z"},"rp2":{"type":"Rule","vehicleType":"File","ruleCount":0,"updatedAt":"0001-01-01T00:00:00Z"},"rp3":{"type":"Rule","vehicleType":"HTTP","ruleCount":0,"updatedAt":""}}}"#
-                            .to_string()
-                    }
-                    _ => r#"{}"#.to_string(),
-                };
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-            }
+                _ => r#"{}"#.to_string(),
+            };
+            (200, body)
         });
 
         let client = aether_core::controller::ControllerClient::new(
-            port,
+            server.port,
             "loopback-test-secret",
             std::time::Duration::from_secs(5),
         )
@@ -3071,7 +2959,7 @@ mod tests {
         recovered.store(true, Ordering::SeqCst);
         assert_eq!(probe_rule_provider_warning(&client), None);
 
-        handle.join().unwrap();
+        drop(server);
         let paths = seen_paths.lock().unwrap();
         assert_eq!(paths.as_slice(), ["/configs", "/providers/rules", "/configs", "/providers/rules"]);
     }

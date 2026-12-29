@@ -16,23 +16,22 @@
   import { cubicOut } from 'svelte/easing';
   import { listen } from '@tauri-apps/api/event';
   import * as api from '../lib/ipc';
-  import { DELAY_TIMEOUT_MS, type FloatingStyle, type ProxyEntry, type RuleMode } from '../lib/ipc';
+  import { DELAY_TIMEOUT_MS, type FloatingStyle, type RuleMode } from '../lib/ipc';
   import { store, modeLabel, ruleModeLabel } from '../lib/store.svelte';
   import { isKernelTransitioning, isProxyEngaged, kernelStatusText, proxySwitchActive } from '../lib/profile-lifecycle';
   import { formatBytes, formatRate, formatCompactRate, delayClass } from '../lib/format';
   import {
     GLOBAL_GROUP,
     isGroupEntry,
-    orderedProxyGroups,
-    resolveOutbound,
     acceptBallProbe,
     selectedProxyMember,
     sortProxyMembers,
+    visibleMember,
     SPECIAL_TYPES,
     type NodeSortMode,
   } from '../lib/outbound';
-  import { ProxySwitchCoordinator } from '../lib/proxy-switch';
   import Icon from '../lib/Icon.svelte';
+  import { gridWindow } from '../lib/visible-rows';
   import Flag from '../lib/Flag.svelte';
   import FloatingCatWidget from '../lib/FloatingCatWidget.svelte';
   import { detectCountryCode, stripFlagEmoji } from '../lib/flags';
@@ -104,11 +103,6 @@
     return INFO_PSEUDO_RE.test(name);
   }
 
-  const switcher = new ProxySwitchCoordinator({
-    session: () => store.sessionId,
-    select: (group, name) => store.runVoid('切换节点', () => api.selectProxy(group, name)),
-    list: () => api.listProxies(),
-  });
   let note = $state<string | null>(null);
   let noteTimer: ReturnType<typeof setTimeout> | null = null;
   let delayTimer: ReturnType<typeof setInterval> | null = null;
@@ -177,7 +171,7 @@
   /** Guards every delayed answer: only the newest probe may commit. */
   let delaySeq = 0;
   /** Exit key of the probe in flight / last started (plain: no rendering). */
-  let probeKey = '';
+  let collecting = $state(false);
   let disposed = false;
 
   let isCompactPanel = $derived(panelW <= 355);
@@ -324,16 +318,10 @@
           : 'idle',
   );
   let latest = $derived(store.traffic.length ? store.traffic[store.traffic.length - 1] : null);
-  let outbound = $derived(resolveOutbound(store.proxies, store.ruleMode));
+  let outbound = $derived(store.outbound);
   let probeTarget = $derived(outbound.probe);
 
-  /** Every proxy group ordered identically to the main window (`GLOBAL` first). */
-  let groups = $derived(
-    orderedProxyGroups(store.proxies).map(({ name, entry }) => ({
-      name,
-      now: entry.now ?? '—',
-    })),
-  );
+  let groups = $derived(kernelRunning ? store.proxyGroups : []);
 
   /**
    * The group a click on a node actually modifies: the entry group of the
@@ -351,59 +339,47 @@
 
   let testingGroup = $derived(!!targetGroup && !!store.testingProxyGroups[targetGroup]);
 
-  /**
-   * Members of the target group:
-   * - hide sub-groups inside `GLOBAL` (consistent with 代理 page);
-   * - filter by inline search query;
-   * - follow the shared `store.nodeSortMode` (`default` / `delay` / `region`)
-   *   and `store.proxyDelays` synced with the main window;
-   * - keep real proxy nodes above groups/`DIRECT`/quota pseudo-nodes.
-   */
+  // Partition in subscription order. Only the real nodes participate in
+  // delay/region sorting. Keep the active exit above the other tiers.
   let members = $derived.by(() => {
-    if (!targetGroup) return [];
-    const entry = store.proxies[targetGroup];
-    const q = nodeQuery.trim().toLowerCase();
-    const raw = entry?.all ?? [];
-    const filtered = raw.filter((name) => {
-      if (targetGroup === GLOBAL_GROUP && isGroupEntry(store.proxies[name])) return false;
-      if (q && !name.toLowerCase().includes(q)) return false;
-      return true;
-    });
-    const selected =
-      kernelRunning && (targetGroup !== GLOBAL_GROUP || store.ruleMode === 'global')
-        ? selectedProxyMember(store.proxies, targetGroup)
-        : null;
-
-    const toMeta = (name: string, index: number) => {
-      const node = store.proxies[name];
-      const special = !!node?.type && SPECIAL_TYPES.has(node.type);
-      const group = isGroupEntry(node);
-      const info = !special && !group && isInfoPseudoNode(name);
-      const tier = info ? 3 : special ? 2 : group ? 1 : 0;
-      return { name, type: node?.type ?? '', special, group, info, tier, delay: delays[name], index };
-    };
-
-    const metaList = filtered.map(toMeta);
-    const metaByName = new Map(metaList.map((m) => [m.name, m]));
-    const realNames = metaList.filter((m) => m.tier === 0).map((m) => m.name);
-    const otherItems = metaList
-      .filter((m) => m.tier > 0)
-      .sort((a, b) => {
-        const aSel = a.name === selected ? 0 : 1;
-        const bSel = b.name === selected ? 0 : 1;
-        if (aSel !== bSel) return aSel - bSel;
-        if (a.tier !== b.tier) return a.tier - b.tier;
-        return a.index - b.index;
-      });
-
-    const sortedReal = sortProxyMembers(realNames, sortMode, delays, selected)
-      .map((name) => metaByName.get(name))
-      .filter((m): m is NonNullable<typeof m> => !!m);
-
-    if (selected && otherItems.length && otherItems[0].name === selected) {
-      return [otherItems[0], ...sortedReal, ...otherItems.slice(1)];
+    if (!expanded || !targetGroup) return [];
+    const map = store.proxies;
+    const query = nodeQuery.trim().toLowerCase();
+    const selected = kernelRunning && (targetGroup !== GLOBAL_GROUP || store.ruleMode === 'global')
+      ? selectedProxyMember(map, targetGroup) : null;
+    const nodes: string[] = [];
+    const nested: string[] = [];
+    const special: string[] = [];
+    const info: string[] = [];
+    for (const name of map[targetGroup]?.all ?? []) {
+      if (!visibleMember(map, targetGroup, name, query)) continue;
+      const entry = map[name];
+      if (isGroupEntry(entry)) nested.push(name);
+      else if (SPECIAL_TYPES.has(entry?.type ?? '')) special.push(name);
+      else if (isInfoPseudoNode(name)) info.push(name);
+      else nodes.push(name);
     }
-    return [...sortedReal, ...otherItems];
+    const names = sortProxyMembers(nodes, sortMode, sortMode === 'delay' ? delays : undefined, selected);
+    const others = nested.concat(special, info);
+    const index = selected === null ? -1 : others.indexOf(selected);
+    if (index >= 0) names.unshift(...others.splice(index, 1));
+    return names.concat(others);
+  });
+
+  let nodeGrid: HTMLDivElement | undefined = $state();
+  let nodeTop = $state(0);
+  let nodeHeight = $state(300);
+  let nodeFocus = $state<number | null>(null);
+  let nodeColumns = $derived(isTwoColNodes ? 2 : 1);
+  let layout = $derived(gridWindow(
+    members.length, nodeColumns, nodeTop, nodeHeight, 34, isTwoColNodes ? 4 : 3, nodeFocus,
+  ));
+
+  $effect(() => {
+    void nodeQuery;
+    void targetGroup;
+    if (nodeGrid) nodeGrid.scrollTop = 0;
+    nodeTop = 0;
   });
 
   // Auto-measure when opened in delay-sort mode (mirrors ProxyDrawer).
@@ -457,18 +433,10 @@
     }
   }
 
-  /**
-   * Re-measure only when the exit changes (session / outbound mode / node).
-   * The proxy map is replaced on every poll, so comparing the resolved exit —
-   * not the map — is what keeps this from probing every 2.5 s.
-   */
+  // Start one probe after each activation and whenever the resolved exit changes.
+  let probeKey = $derived(collecting ? exitKey() : null);
   $effect(() => {
-    const key = exitKey();
-    if (key === probeKey) return;
-    probeKey = key;
-    // `measure` reads more reactive state than the key above: run it untracked
-    // so this effect can never re-trigger itself through its own writes.
-    untrack(() => void measure());
+    if (probeKey !== null) untrack(() => void measure());
   });
 
   function delayText(ms: number | null): string {
@@ -518,13 +486,14 @@
     return `${state} · 延迟 ${d} · 下载 ${formatRate(latest?.down ?? 0)} · 上传 ${formatRate(latest?.up ?? 0)} · 点击展开`;
   });
 
-  async function setExpanded(next: boolean): Promise<void> {
+  async function setExpanded(next: boolean, notifyBackend = true): Promise<void> {
     if (expanded === next) return;
     onPointerCancel();
     resizeQueued = null;
     expanded = next;
     store.setPollSurface(next ? 'floating-expanded' : 'floating-collapsed');
     if (!next) {
+      nodeFocus = null;
       nodeQuery = '';
       editingSize = false;
       resizingKind = null;
@@ -534,16 +503,19 @@
       panelW = clamped.w;
       panelH = clamped.h;
     }
-    try {
-      await api.floatingSetExpanded(next);
-    } catch {
-      // The window could not be resized: keep the panel visible anyway.
+    if (notifyBackend) {
+      await api.floatingSetExpanded(next).catch(() => {
+        // Keep the panel usable if resizing the window failed.
+      });
     }
-    if (next) {
-      store.syncSharedProxyState();
-      await store.refreshProxies();
-      await store.refreshConnections();
-    }
+    if (next && expanded && collecting) void refreshPanel();
+  }
+
+  async function refreshPanel(): Promise<void> {
+    const current = activation;
+    store.syncSharedProxyState();
+    await store.refreshStatus();
+    if (current === activation && collecting && expanded) await store.refreshConnections();
   }
 
   // ---- dragging ----------------------------------------------------------
@@ -681,21 +653,13 @@
     }
     const target = targetGroup;
     if (!target) return;
-    const result = await store.pickAndRouteProxy(target, name, switcher);
+    const result = await store.pickAndRouteProxy(target, name);
     if (result.status === 'stale') return;
     if (result.status === 'failed') {
       say('切换失败');
       return;
     }
-    if (result.status === 'confirmed') {
-      if (result.matches) {
-        say(result.message ?? `已切换到 ${stripFlagEmoji(name)}`);
-      } else {
-        say(`已请求 ${name}，该组当前为 ${result.actual}`);
-      }
-    } else {
-      say(result.message ?? '切换请求已提交，暂时无法确认结果');
-    }
+    say(result.message ?? '切换请求已提交，暂时无法确认结果');
   }
 
   async function testGroup(): Promise<void> {
@@ -738,8 +702,15 @@
   // when it finishes: `startCollection` re-checks `visible` itself.
   let visible = true;
 
-  function startCollection(): void {
-    if (!visible || disposed) return;
+  let activation = 0;
+  async function startCollection(): Promise<void> {
+    const current = ++activation;
+    store.setPollSurface(expanded ? 'floating-expanded' : 'floating-collapsed');
+    await store.bootstrap();
+    if (current !== activation || !visible || disposed) return;
+    store.syncSharedProxyState();
+    collecting = true;
+    if (expanded) void store.refreshConnections();
     store.startPolling();
     if (!delayTimer) {
       delayTimer = setInterval(() => void measure(), DELAY_EVERY_MS);
@@ -747,6 +718,10 @@
   }
 
   function stopCollection(): void {
+    activation++;
+    collecting = false;
+    delaySeq++;
+    delayTesting = false;
     store.stopPolling();
     if (delayTimer) {
       clearInterval(delayTimer);
@@ -756,60 +731,26 @@
 
   onMount(() => {
     store.initTheme();
-    store.setPollSurface('floating-collapsed');
-    void store.bootstrap().then(() => {
-      store.syncSharedProxyState();
-      startCollection();
-    });
+    void startCollection();
     // The Rust side tells the window when it is hidden / shown again (tray,
     // settings, title-bar button, the panel's own ✕).
     const unlisten = listen<boolean>('aether://floating-visibility', (event) => {
+      if (visible === event.payload) return;
       visible = event.payload;
-      if (visible) {
-        store.setPollSurface(expanded ? 'floating-expanded' : 'floating-collapsed');
-        // Re-read everything for the window that is being shown again.
-        void store.bootstrap().then(() => {
-          store.syncSharedProxyState();
-          startCollection();
-        });
-      } else {
-        stopCollection();
-      }
+      if (visible) void startCollection();
+      else stopCollection();
     });
-    // The backend resizes the window itself when the ball loses focus; this
-    // keeps `expanded` (and therefore the rendered DOM) in step with it.
+    // Losing focus also resizes the native window. Apply the same DOM state
+    // without echoing the resize back to the backend.
     const unlistenExpanded = listen<boolean>('aether://floating-expanded', (event) => {
-      const next = !!event.payload;
-      if (expanded === next) return;
-      onPointerCancel();
-      resizeQueued = null;
-      expanded = next;
-      store.setPollSurface(next ? 'floating-expanded' : 'floating-collapsed');
-      if (!next) {
-        nodeQuery = '';
-        editingSize = false;
-        resizingKind = null;
-        resizePress = null;
-      }
-      if (next) {
-        store.syncSharedProxyState();
-        if (store.prefs?.floating_size) {
-          const clamped = clampPanelSize(store.prefs.floating_size[0], store.prefs.floating_size[1]);
-          panelW = clamped.w;
-          panelH = clamped.h;
-        }
-        void store.refreshProxies();
-        void store.refreshConnections();
-      }
+      void setExpanded(event.payload, false);
     });
     const unlistenTraffic = listen<api.TrafficPoint>('aether://traffic', (e) => {
       if (visible) store.pushLiveTraffic(e.payload);
     });
     const unlistenState = listen('aether://state-changed', () => {
       if (visible) {
-        store.syncSharedProxyState();
-        void Promise.all([store.refreshPrefs(), store.refreshProfiles(), store.refreshStatus()]);
-        if (expanded) void store.refreshConnections();
+        void Promise.all([store.refreshPrefs(), store.refreshProfiles(), refreshPanel()]);
       }
     });
     const unlistenStyle = listen<FloatingStyle>('aether://floating-style', (event) => {
@@ -1068,7 +1009,7 @@
         <span class="tel down"><Icon name="download" size={10} />{formatRate(latest?.down ?? 0)}</span>
         <span class="tel up"><Icon name="upload" size={10} />{formatRate(latest?.up ?? 0)}</span>
         <span class="tel muted">近60s {formatBytes(store.totalUp + store.totalDown)}</span>
-        <span class="tel muted">连接 {store.connections.length}</span>
+        <span class="tel muted">连接 {store.connectionCount}</span>
       </div>
     </section>
 
@@ -1129,7 +1070,7 @@
                   type="button"
                   class="chip {targetGroup === g.name ? 'active' : ''}"
                   aria-pressed={targetGroup === g.name}
-                  title={`${g.name} · 当前 ${g.now}`}
+                  title={`${g.name} · 当前 ${g.entry.now ?? '—'}`}
                   onclick={() => (picked = { mode: store.ruleMode, group: g.name })}
                 >
                   {g.name}
@@ -1200,38 +1141,62 @@
           <span class="count-badge num">{members.length}</span>
         </div>
 
-        <div class="nodes scroll">
-          <!-- Keyed by position + name: a group can legitimately list the same
-               member twice, and a duplicate key would break the block. -->
-          {#each members as m, i (`${i}:${m.name}`)}
-            {@const current = store.proxies[targetGroup]?.now === m.name}
-            {@const ms = delays[m.name]}
-            <div class="node-row" class:current class:dim={m.info}>
+        <div
+          class="nodes scroll"
+          role="list"
+          bind:this={nodeGrid}
+          bind:clientHeight={nodeHeight}
+          style:grid-template-rows={layout.template}
+          onscroll={(event) => (nodeTop = event.currentTarget.scrollTop)}
+          onfocusout={(event) => {
+            if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) nodeFocus = null;
+          }}
+        >
+          {#each layout.cells as { index: i, row, column } (i)}
+            {@const name = members[i]}
+            {@const entry = store.proxies[name]}
+            {@const current = store.proxies[targetGroup]?.now === name}
+            {@const group = isGroupEntry(entry)}
+            {@const special = SPECIAL_TYPES.has(entry?.type ?? '')}
+            {@const info = !special && !group && isInfoPseudoNode(name)}
+            {@const real = !info && !group && !special}
+            {@const ms = delays[name]}
+            <div
+              class="node-row"
+              class:current
+              class:dim={info}
+              role="listitem"
+              aria-posinset={i + 1}
+              aria-setsize={members.length}
+              style:grid-row={row}
+              style:grid-column={column}
+              onfocusin={() => (nodeFocus = i)}
+            >
               <button
                 type="button"
                 class="node-pick"
                 class:current
                 disabled={!kernelRunning || !!store.busy}
-                onclick={() => void pick(m.name)}
-                title={m.name}
+                onclick={() => void pick(name)}
+                title={name}
               >
-                {#if !m.special && !m.group && !m.info}
-                  {@const fc = detectCountryCode(m.name)}
+                {#if real}
+                  {@const fc = detectCountryCode(name)}
                   {#if fc}<Flag code={fc} size={15} shape="rect" />{/if}
                 {/if}
-                <span class="ellipsis">{!m.special && !m.group && !m.info ? stripFlagEmoji(m.name) : m.name}</span>
+                <span class="ellipsis">{real ? stripFlagEmoji(name) : name}</span>
                 {#if current}<Icon name="check" size={13} class="pop-once" />{/if}
               </button>
-              {#if !m.special && !m.group && !m.info}
+              {#if real}
                 <button
                   type="button"
                   class="delay-pill num {delayCls(ms)}"
                   title={ms === undefined ? '测速' : '点击重新测速'}
-                  aria-label="测速 {m.name}"
-                  disabled={testingNode === m.name || !kernelRunning}
-                  onclick={() => void testOne(m.name)}
+                  aria-label="测速 {name}"
+                  disabled={testingNode === name || !kernelRunning}
+                  onclick={() => void testOne(name)}
                 >
-                  {#if testingNode === m.name}
+                  {#if testingNode === name}
                     <Icon name="refresh" size={10} class="spin" />
                   {:else if ms === undefined}
                     <Icon name="zap" size={11} />
@@ -1240,7 +1205,7 @@
                   {/if}
                 </button>
               {:else}
-                <span class="muted small kind-lbl">{m.info ? '信息' : m.group ? '策略组' : m.type}</span>
+                <span class="muted small kind-lbl">{info ? '信息' : group ? '策略组' : entry?.type ?? ''}</span>
               {/if}
             </div>
           {:else}
@@ -1759,9 +1724,7 @@
   }
 
   .panel.two-col-nodes .nodes {
-    display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    align-content: start;
     gap: 4px 6px;
   }
 
@@ -2271,8 +2234,10 @@
   .nodes {
     flex: 1;
     min-height: 0;
-    display: flex;
-    flex-direction: column;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    overflow-anchor: none;
     gap: 3px;
     padding-right: 3px;
   }

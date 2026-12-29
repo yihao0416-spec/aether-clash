@@ -1,16 +1,10 @@
-// Tiny formatting helpers shared by the views (no dependencies).
+import type { SubscriptionUserinfo } from './ipc';
 
 export function formatBytes(n: number | null | undefined): string {
   if (n === null || n === undefined || Number.isNaN(n)) return '—';
   if (n < 1024) return `${n} B`;
-  const units = ['KB', 'MB', 'GB', 'TB'];
-  let v = n / 1024;
-  let i = 0;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i++;
-  }
-  return `${v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2)} ${units[i]}`;
+  const { value, unit } = splitBytes(n);
+  return value + ' ' + unit;
 }
 
 /** `{ value, unit }` split — for the big "1.2 KB/s" figures (number + small unit). */
@@ -135,6 +129,23 @@ export function daysUntil(sec: number | null | undefined): number | null {
 
 // ---- Subscription quota (shared by dashboard, profiles page and drawer) ----
 
+export function expireDate(ts: number | null | undefined): string {
+  return ts ? new Date(ts * 1000).toLocaleDateString('sv-SE') : '';
+}
+
+export function quotaOf(info: SubscriptionUserinfo | null) {
+  if (!info) return null;
+  const used = (info.upload ?? 0) + (info.download ?? 0);
+  const total = info.total ?? 0;
+  return {
+    used, total,
+    pct: quotaPercent(used, total),
+    width: quotaBarWidth(used, total),
+    pctText: formatQuotaPercent(used, total),
+    days: daysUntil(info.expire),
+  };
+}
+
 /** Used share of a quota, 0–100 and never rounded to whole percent. */
 export function quotaPercent(used: number, total: number): number {
   if (!Number.isFinite(used) || !Number.isFinite(total) || total <= 0 || used <= 0) return 0;
@@ -183,6 +194,68 @@ export function smoothTraffic(values: number[]): number[] {
   });
 }
 
+export function clamp(v: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, v));
+}
+
+/**
+ * Catmull-Rom → cubic Bézier (tension 1/6) with control points clamped to
+ * each segment's y-range: smooth curves, but never a dip below zero or an
+ * overshoot above a neighbour that would draw a phantom spike.
+ */
+function smoothPath(pts: { x: number; y: number }[]): string {
+  if (pts.length < 2) return '';
+  let d = `M${pts[0].x.toFixed(2)},${pts[0].y.toFixed(2)}`;
+  for (let i = 0; i < pts.length - 1; i += 1) {
+    const p0 = pts[i - 1] ?? pts[i];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[i + 2] ?? p2;
+    const lo = Math.min(p1.y, p2.y);
+    const hi = Math.max(p1.y, p2.y);
+    const c1x = p1.x + (p2.x - p0.x) / 6;
+    const c1y = clamp(p1.y + (p2.y - p0.y) / 6, lo, hi);
+    const c2x = p2.x - (p3.x - p1.x) / 6;
+    const c2y = clamp(p2.y - (p3.y - p1.y) / 6, lo, hi);
+    d += ` C${c1x.toFixed(2)},${c1y.toFixed(2)} ${c2x.toFixed(2)},${c2y.toFixed(2)} ${p2.x.toFixed(2)},${p2.y.toFixed(2)}`;
+  }
+  return d;
+}
+
+export function scrubIndex(e: PointerEvent, count: number): number | null {
+  if (count < 2) return null;
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  if (rect.width <= 0) return null;
+  const ratio = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+  return Math.round(ratio * (count - 1));
+}
+
+/** Both live charts use a 100 × 40 viewBox with slightly different baselines. */
+export function trafficChart(samples: readonly { up: number; down: number }[], baseline: number) {
+  let peakUp = 0;
+  let peakDown = 0;
+  for (const sample of samples) {
+    peakUp = Math.max(peakUp, sample.up);
+    peakDown = Math.max(peakDown, sample.down);
+  }
+  const peak = Math.max(peakUp, peakDown);
+  const maxRate = samples.length < 2 ? 1024 : Math.max(1024, peak * 1.3);
+
+  function track(direction: 'up' | 'down') {
+    const raw = samples.length < 2 ? [] : samples.map((point) => point[direction]);
+    const coords = smoothTraffic(raw).map((value, i) => ({
+      x: 1 + (i / (raw.length - 1)) * 98,
+      y: baseline - Math.min(1, value / maxRate) * 29,
+      raw: raw[i],
+    }));
+    const line = smoothPath(coords);
+    const area = line ? line + ' L99.00,40 L1.00,40 Z' : '';
+    return { line, area, coords, tip: coords.at(-1) ?? null };
+  }
+
+  return { up: track('up'), down: track('down'), peakUp, peakDown, maxRate, hasFlow: peak > 0 };
+}
+
 /** Latency colour bucket: green < 150ms, amber < 400ms, red otherwise. */
 export function delayClass(ms: number | null | undefined): string {
   if (ms === null || ms === undefined || ms <= 0) return 'delay-none';
@@ -212,17 +285,11 @@ export function slugifyId(
     .slice(0, 24)
     .replace(/-+$/g, '');
   const taken = new Set(existingIds ?? []);
-  const stamp = Math.max(0, Math.floor(nowMs)).toString(36);
+  const stamp = clamp(Math.floor(nowMs), 0, Number.MAX_SAFE_INTEGER).toString(36);
   const head = base || 'p';
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    const rand = Math.floor(random() * 36 ** 5)
-      .toString(36)
-      .padStart(5, '0')
-      .slice(0, 5);
-    const extra = attempt > 0 ? attempt.toString(36) : '';
-    const id = `${head}-${stamp}-${rand}${extra}`.slice(0, 64);
-    if (!taken.has(id)) return id;
-  }
-  // Deterministic fallback if `random` is stubbed to a constant and collides.
-  return `${head}-${stamp}-${Math.floor(Math.random() * 36 ** 6).toString(36).padStart(6, '0')}`.slice(0, 64);
+  const rand = Math.floor(random() * 36 ** 5).toString(36).padStart(5, '0').slice(0, 5);
+  const prefix = `${head}-${stamp}-${rand}`;
+  let id = prefix;
+  for (let i = 1; taken.has(id); i++) id = prefix + i.toString(36);
+  return id;
 }

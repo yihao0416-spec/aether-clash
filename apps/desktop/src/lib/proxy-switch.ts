@@ -1,8 +1,7 @@
 // Race-safe node switching helpers shared by the 代理 page, the dashboard
 // drawer and the floating ball.
 //
-// Type-only import of `./ipc` keeps this module self-contained for the Node
-// regression tests (transpileModule erases it). The core rules:
+// The core rules:
 //
 //  * every readback is checked against a sequence + kernel-session guard;
 //  * a late answer from an older click / reload is dropped, never applied;
@@ -19,11 +18,7 @@ export type VerifyResult =
   | { status: 'confirmed'; map: ProxyMap; actual: string; matches: boolean }
   | { status: 'unconfirmed'; map: ProxyMap | null };
 
-export type SwitchResult =
-  | { status: 'stale' }
-  | { status: 'failed' }
-  | { status: 'confirmed'; map: ProxyMap; actual: string; matches: boolean }
-  | { status: 'unconfirmed'; map: ProxyMap | null };
+export type SwitchResult = VerifyResult | { status: 'failed' };
 
 export interface VerifyOptions {
   group: string;
@@ -108,7 +103,11 @@ export class ProxySwitchCoordinator {
   private activeSwitches = 0;
   private selectChain: Promise<unknown> = Promise.resolve();
 
-  constructor(private readonly deps: SwitchCoordinatorDeps) {}
+  private readonly deps: SwitchCoordinatorDeps;
+
+  constructor(deps: SwitchCoordinatorDeps) {
+    this.deps = deps;
+  }
 
   /** True while at least one switch/readback is in flight. */
   get busy(): boolean {

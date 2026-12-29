@@ -1,11 +1,11 @@
 // Shared reactive app state + polling. Uses Svelte 5 runes (`.svelte.ts`).
 
 import * as api from './ipc';
-import { GLOBAL_GROUP, groupProbeTargets, resolveOutbound } from './outbound';
+import { GLOBAL_GROUP, groupProbeTargets, orderedProxyGroups, resolveOutbound } from './outbound';
 import type { NodeSortMode } from './outbound';
 import { stripFlagEmoji } from './flags';
 import { ProxySwitchCoordinator } from './proxy-switch';
-import { failedCheckSnapshot, shouldPollAppUpdateStatus } from './update-flow';
+import { failedCheckSnapshot, scheduleChecks, shouldPollAppUpdateStatus, SingleFlight, type CheckOptions } from './update-flow';
 import { theme } from './theme.svelte';
 import {
   canProbeProxyEgress,
@@ -38,7 +38,7 @@ import type { ServicePrefs } from './services';
 import type {
   AppInfo,
   AppPrefs,
-  ConnectionEntry,
+  ConnectionsResponse,
   CoreStatus,
   EgressInfo,
   LogLine,
@@ -264,6 +264,7 @@ class AppStore {
   info = $state<AppInfo | null>(null);
   status = $state<CoreStatus | null>(null);
   profiles = $state<ProfileSummary[]>([]);
+  private activeProfileId = $derived(this.profiles.find((p) => p.meta.active)?.meta.id ?? null);
   ruleMode = $state<RuleMode>('rule');
   busy = $state<string | null>(null);
   /** Labels of the actions currently in flight (oldest first). */
@@ -284,12 +285,18 @@ class AppStore {
   health = $state<string | null>(null);
   /** Banner de-duplication / acknowledgement state (see `health-banner.ts`). */
   private healthAlert: HealthAlertState = initialHealthAlertState();
-  traffic = $state<TrafficPoint[]>([]);
-  logs = $state<LogLine[]>([]);
-  connections = $state<ConnectionEntry[]>([]);
+  // IPC snapshots are replaced as a whole. Avoid a reactive proxy per row.
+  traffic = $state.raw<TrafficPoint[]>([]);
+  logs = $state.raw<LogLine[]>([]);
+  private connectionSnapshot = $state.raw<ConnectionsResponse>({ connections: [] });
+  connections = $derived(this.connectionSnapshot.connections);
+  connectionCount = $derived(this.connectionSnapshot.total ?? this.connections.length);
+  tcpCount = $derived(this.connectionSnapshot.tcp ??
+    this.connections.reduce((n, c) => n + Number(c.metadata?.network?.toLowerCase() === 'tcp'), 0));
+  udpCount = $derived(this.connectionCount - this.tcpCount);
   lastReport = $state<UpdateReport | null>(null);
   metrics = $state<RuntimeMetrics | null>(null);
-  memoryHistory = $state<MemorySample[]>([]);
+  memoryHistory = $state.raw<MemorySample[]>([]);
   servicePrefs = $state<ServicePrefs>(loadServicePrefs());
   serviceResults = $state<Record<string, { key: string; ms: number; checkedAt: number }>>({});
   serviceTestingIds = $state<Record<string, boolean>>({});
@@ -298,24 +305,28 @@ class AppStore {
   private serviceAutoKey = '';
   visibleServices = $derived(resolveVisibleServices(this.servicePrefs));
   pinnedServices = $derived(resolvePinnedServices(this.servicePrefs));
-  proxies = $state<ProxyMap>({});
-  proxyDelays = $state<Record<string, number>>({});
+  proxies = $state.raw<ProxyMap>({});
+  private hasProxies = $derived(Object.keys(this.proxies).length > 0);
+  private lastProxyRead = -Infinity;
+  private proxyRevision = 0;
+  outbound = $derived(resolveOutbound(this.proxies, this.ruleMode));
+  proxyDelays = $state.raw<Record<string, number>>({});
   testingProxyGroups = $state<Record<string, boolean>>({});
   private autoTestedGroups = new Set<string>();
   nodeSortMode = $state<NodeSortMode>('default');
-  proxyPreview = $state<ProxyPreview | null>(null);
+  proxyPreview = $state.raw<ProxyPreview | null>(null);
   proxyPreviewId = $state<string | null>(null);
   proxyPreviewError = $state<string | null>(null);
   private previewKey: string | null = null;
   private previewSequence = 0;
   private profilesSequence = 0;
-  proxyCatalog = $derived(this.kernelIsRunning() && Object.keys(this.proxies).length
+  proxyCatalog = $derived(this.kernelIsRunning() && this.hasProxies
     ? this.proxies
     : this.proxyPreview?.proxies ?? {});
+  proxyGroups = $derived(orderedProxyGroups(this.proxyCatalog));
   tab = $state<Tab>('dashboard');
-  /** Cumulative session totals (derived from the traffic ring, not fake). */
-  totalUp = $state(0);
-  totalDown = $state(0);
+  totalUp = $derived(this.traffic.reduce((sum, point) => sum + point.up, 0));
+  totalDown = $derived(this.traffic.reduce((sum, point) => sum + point.down, 0));
   /** Dashboard card visibility + order (editable via the ✎ button). */
   dashOrder = $state<DashCardId[]>([...DEFAULT_DASH_ORDER]);
   dashHidden = $state<DashCardId[]>([...DEFAULT_DASH_HIDDEN]);
@@ -331,7 +342,7 @@ class AppStore {
   appearanceOpen = $state(false);
   /** Shared node-switch coordinator across 代理 page and dashboard drawer. */
   readonly proxySwitch = new ProxySwitchCoordinator({
-    session: () => this.sessionId,
+    session: () => this.kernelIsRunning() ? this.sessionId : -1,
     select: (group, name) => this.runVoid('切换节点', () => api.selectProxy(group, name)),
     list: () => api.listProxies(),
   });
@@ -351,19 +362,19 @@ class AppStore {
   kernelUpdateError = $state<string | null>(null);
   kernelUpdateModalOpen = $state(false);
   private updatePollTimer: ReturnType<typeof setTimeout> | null = null;
-  private autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
-  private autoKernelUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+  private cancelAutoUpdate: (() => void) | null = null;
+  private cancelAutoKernelUpdate: (() => void) | null = null;
   private onlineUpdateRetryTimer: ReturnType<typeof setTimeout> | null = null;
   updateStartupPromptPending = true;
   kernelStartupPromptPending = true;
   private appUpdateSeq = 0;
-  private appUpdateCheckPromise: Promise<api.AppUpdateSnapshot | null> | null = null;
-  private kernelCheckPromise: Promise<api.KernelUpdateInfo | null> | null = null;
+  private appCheck = new SingleFlight<api.AppUpdateSnapshot | null>();
+  private kernelCheck = new SingleFlight<api.KernelUpdateInfo | null>();
   private appDownloadStarting = false;
   private appApplyStarting = false;
   private appUpdatePollToken = 0;
   /** Persistent traffic statistics for the 流量统计 page. */
-  stats = $state<TrafficStats | null>(null);
+  stats = $state.raw<TrafficStats | null>(null);
   /** Public egress IP + geo (null until the first probe answers). */
   egress = $state<EgressInfo | null>(null);
   /** `true` while an egress IP probe is currently in flight (visual shimmer). */
@@ -400,13 +411,8 @@ class AppStore {
   /** Append a live 1 Hz traffic sample pushed from Rust (`aether://traffic`). */
   pushLiveTraffic(point: TrafficPoint): void {
     if (!this.kernelIsRunning()) return;
-    const next =
-      this.traffic.length >= 60
-        ? [...this.traffic.slice(-59), point]
-        : [...this.traffic, point];
-    this.traffic = next;
-    this.totalUp = next.reduce((a, p) => a + p.up, 0);
-    this.totalDown = next.reduce((a, p) => a + p.down, 0);
+    this.seq.traffic++;
+    this.traffic = [...this.traffic.slice(-59), point];
   }
 
   private readSharedEgress(): boolean {
@@ -459,23 +465,23 @@ class AppStore {
     }
   }
 
-  private delayKey(): string {
+  private delayKey = $derived.by(() => {
     const running = this.kernelIsRunning();
-    const id = running ? this.profiles.find((profile) => profile.meta.active)?.meta.id : this.proxyPreviewId;
+    const id = running ? this.activeProfileId : this.proxyPreviewId;
     const version = running ? this.status?.last_good : this.proxyPreview?.version;
     return id && version ? JSON.stringify([id, version]) : '';
-  }
+  });
 
   private delayContext = '';
   private delayEpoch = 0;
-  private delayTimes: Record<string, number> = {};
+  private delayTimes: Record<string, number> = Object.create(null);
 
   delayMeasuredAt(name: string): number {
     return this.delayTimes[name] ?? 0;
   }
 
   private syncDelayContext(reset = false): void {
-    const key = this.delayKey();
+    const key = this.delayKey;
     if (!reset && key === this.delayContext) return;
     this.delayEpoch++;
     this.testingProxyGroups = {};
@@ -483,7 +489,7 @@ class AppStore {
     if (key !== this.delayContext) {
       this.delayContext = key;
       this.proxyDelays = {};
-      this.delayTimes = {};
+      this.delayTimes = Object.create(null);
       this.readSharedDelays();
     }
   }
@@ -502,7 +508,7 @@ class AppStore {
       if (typeof parsed.ts !== 'number' || Date.now() - parsed.ts >= PROXY_DELAYS_TTL_MS) return;
       if (parsed.context !== this.delayContext) return;
       if (!parsed.delays || typeof parsed.delays !== 'object') return;
-      const valid: Record<string, number> = {};
+      const valid: Record<string, number> = Object.create(null);
       for (const [k, v] of Object.entries(parsed.delays)) {
         const time = parsed.times?.[k];
         if (typeof time !== 'number' || !Number.isFinite(time) || time <= this.delayMeasuredAt(k)) continue;
@@ -579,7 +585,7 @@ class AppStore {
 
   /** Toggle light/dark quickly (auto → opposite of current). */
   toggleTheme(): void {
-    theme.setMode(theme.resolved === 'dark' ? 'light' : 'dark');
+    theme.setOption('mode', theme.resolved === 'dark' ? 'light' : 'dark');
   }
 
   loadDashLayout(): void {
@@ -817,24 +823,13 @@ class AppStore {
     this.drawer = null;
   }
 
-  /** Hand the pending 代理 target to the page (it clears it once applied). */
-  takeFocusGroup(): string | null {
-    return this.focusGroup;
-  }
-
-  clearFocusGroup(): void {
-    this.focusGroup = null;
-  }
-
   private toastSeq = 0;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private toastRemainingMs = 0;
   private toastStartedAt = 0;
-  /** Single poll loop (status + traffic + metrics + proxies), see `pollTick`. */
+  /** Single poll loop for this window. */
   private pollTimer: ReturnType<typeof setInterval> | null = null;
-  private pollBusy = false;
-  private pollTicks = 0;
-  private started = false;
+  private lifecycle = 0;
   /**
    * Per-source request sequence. Every `await` result is committed only when
    * no newer request for that source has been issued meanwhile, so a slow
@@ -852,6 +847,7 @@ class AppStore {
     ruleMode: 0,
     backendSwitching: 0,
     prefs: 0,
+    stats: 0,
   };
 
   /**
@@ -893,19 +889,20 @@ class AppStore {
   /**
    * Forget everything that belongs to a kernel session (traffic ring, totals,
    * proxy map, live connections). Idempotent and allocation-free when already
-   * empty, so the 2.5 s poll does not churn reactive state while the kernel is
+   * empty, so the 2 s poll does not churn reactive state while the kernel is
    * stopped.
    */
   private dropSessionData(): void {
     this.seq.traffic += 1;
     this.seq.proxies += 1;
     this.seq.connections += 1;
+    this.seq.logs += 1;
     this.seq.ruleMode += 1;
     if (this.traffic.length) this.traffic = [];
-    if (this.totalUp !== 0) this.totalUp = 0;
-    if (this.totalDown !== 0) this.totalDown = 0;
-    if (Object.keys(this.proxies).length) this.proxies = {};
-    if (this.connections.length) this.connections = [];
+    this.lastProxyRead = -Infinity;
+    this.proxyRevision = 0;
+    if (this.hasProxies) this.proxies = {};
+    if (this.connectionCount) this.connectionSnapshot = { connections: [] };
     if (!isProxyEngaged(this.status)) {
       this.egress = null;
       this.egressKeyShown = '';
@@ -917,9 +914,9 @@ class AppStore {
 
   private seedDelaysFromProxies(map: ProxyMap): void {
     let next: Record<string, number> | null = null;
-    for (const [name, entry] of Object.entries(map)) {
-      if (name in this.proxyDelays) continue;
-      const history = entry.history;
+    for (const name of Object.keys(map)) {
+      if (Object.hasOwn(this.proxyDelays, name)) continue;
+      const history = map[name].history;
       if (!history?.length) continue;
       const latest = history[history.length - 1]?.delay;
       if (typeof latest === 'number' && latest > 0) {
@@ -935,19 +932,26 @@ class AppStore {
     this.mergeProxyDelays({ [name]: ms });
   }
 
-  mergeProxyDelays(map: Record<string, number>): void {
-    if (!Object.keys(map).length) return;
+  mergeProxyDelays(map: Record<string, number>, measured?: Record<string, number>): void {
+    const names = Object.keys(map);
+    if (!names.length) return;
     this.readSharedDelays();
     const now = Date.now();
-    for (const name of Object.keys(map)) this.delayTimes[name] = now;
-    this.proxyDelays = { ...this.proxyDelays, ...map };
+    const updates: Record<string, number> = Object.create(null);
+    for (const name of names) {
+      const time = measured?.[name] ?? now;
+      if (time < this.delayMeasuredAt(name)) continue;
+      this.delayTimes[name] = time;
+      updates[name] = map[name];
+    }
+    this.proxyDelays = { ...this.proxyDelays, ...updates };
     this.persistSharedDelays();
   }
 
   async testNodeDelays(names: string[], silent = false): Promise<Record<string, number> | null> {
     this.syncDelayContext();
     const epoch = this.delayEpoch;
-    const current = () => epoch === this.delayEpoch && this.delayContext === this.delayKey();
+    const current = () => epoch === this.delayEpoch && this.delayContext === this.delayKey;
     if (!names.length) {
       if (!silent) this.notify('info', '当前没有可测速的节点');
       return null;
@@ -967,7 +971,17 @@ class AppStore {
       }
     }
     let cursor = 0;
-    const map: Record<string, number> = {};
+    const map: Record<string, number> = Object.create(null);
+    let pending: Record<string, number> = Object.create(null);
+    const measured: Record<string, number> = Object.create(null);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Publish progress in batches. Each write serializes the entire shared
+    // cache, so a synchronous write per node would make a burst quadratic.
+    const flush = () => {
+      timer = undefined;
+      if (current()) this.mergeProxyDelays(pending, measured);
+      pending = Object.create(null);
+    };
     const worker = async () => {
       while (current() && cursor < names.length) {
         const name = names[cursor++];
@@ -975,10 +989,14 @@ class AppStore {
           .catch(() => -1);
         if (!current()) return;
         map[name] = delay;
-        this.setProxyDelay(name, delay);
+        pending[name] = delay;
+        measured[name] = Date.now();
+        timer ??= setTimeout(flush, 100);
       }
     };
     await Promise.all(Array.from({ length: Math.min(names.length, 8) }, worker));
+    clearTimeout(timer);
+    flush();
     return current() ? map : null;
   }
 
@@ -1180,29 +1198,27 @@ class AppStore {
     this.syncDelayContext(wasRunning !== running || (running && restarted));
     if (running && restarted) {
       this.sessionId += 1;
+      if (this.logs.length) this.logs = [];
       // A new kernel process (not merely mode re-engage) may have new problems.
       this.resetHealthContext(false);
     }
-    if (!(running && wasRunning)) {
+    if (!running || restarted) {
       // Either the kernel just stopped or a new session started: the rings and
       // the proxy map belong to the old session. Bumping the sequences makes
       // any in-flight sample of that session get dropped on arrival.
       this.dropSessionData();
     }
 
-    // Satellite data for this snapshot (each guarded by its own sequence).
-    await Promise.all([
-      running ? this.refreshTraffic() : Promise.resolve(),
-      this.refreshMetrics(),
-      // The proxy map + actual kernel rule mode drive the dashboard's group
-      // shortcuts, outbound pills and speed test. Reading `GET /configs` from
-      // mihomo keeps tray-reopened windows and custom overrides in sync.
-      running ? this.refreshProxies() : Promise.resolve(),
-      running ? this.refreshRuleMode() : Promise.resolve(),
-      this.refreshBackendSwitching(),
-      wasRunning && !running ? this.refreshProfiles() : Promise.resolve(),
-    ]);
+    // The collapsed ball displays live rates and the current exit's delay.
+    const reads: Promise<void>[] = [];
+    if (running) reads.push(this.refreshTraffic(), this.refreshProxies(), this.refreshRuleMode());
+    if (this.pollSurface !== 'floating-collapsed') {
+      reads.push(this.refreshMetrics(), this.refreshBackendSwitching());
+    }
+    if (wasRunning && !running) reads.push(this.refreshProfiles());
+    await Promise.all(reads);
 
+    if (seq !== this.seq.status) return;
     // Never awaited: the probe is a network round-trip that may take seconds,
     // and the status poll must not stall behind it. `refreshEgress` itself
     // decides whether a probe is needed (see its guards).
@@ -1241,14 +1257,14 @@ class AppStore {
     }
   }
 
-  async refreshProfiles(): Promise<void> {
+  async refreshProfiles(forcePreview = false): Promise<void> {
     const sequence = ++this.profilesSequence;
     try {
       const profiles = await api.listProfiles();
       if (sequence !== this.profilesSequence) return;
-      const prevActive = this.profiles.find((p) => p.meta.active)?.meta.id ?? null;
-      const nextActive = profiles.find((p) => p.meta.active)?.meta.id ?? null;
+      const prevActive = this.activeProfileId;
       this.profiles = profiles;
+      const nextActive = this.activeProfileId;
       this.syncDelayContext();
       if (prevActive !== nextActive) {
         // Switching the active profile invalidates any acknowledged warning.
@@ -1260,7 +1276,9 @@ class AppStore {
           this.readRuleWarningAcked(nextActive),
         );
       }
-      await this.refreshProxyPreview(prevActive !== nextActive ? nextActive : this.proxyPreviewId);
+      if (this.pollSurface === 'main') {
+        await this.refreshProxyPreview(prevActive !== nextActive ? nextActive : this.proxyPreviewId, forcePreview);
+      }
     } catch {
       /* handled by caller when needed */
     }
@@ -1316,11 +1334,6 @@ class AppStore {
       // while this one was in flight.
       if (seq !== this.seq.traffic || !this.kernelIsRunning()) return;
       this.traffic = pts;
-      // Each sample is the controller's per-second rate (bytes/s). Summing the
-      // ring (≈ last 60 s) gives a real "近 60 秒流量" figure — no accumulation
-      // guesses, no fake numbers.
-      this.totalUp = pts.reduce((a, p) => a + p.up, 0);
-      this.totalDown = pts.reduce((a, p) => a + p.down, 0);
     } catch {
       /* kernel may have just stopped */
     }
@@ -1349,7 +1362,7 @@ class AppStore {
     const cutoff = Date.now() - 15 * 60_000;
     let pruned = false;
     const nextDelays: Record<string, number> = {};
-    const nextTimes: Record<string, number> = {};
+    const nextTimes: Record<string, number> = Object.create(null);
     for (const [name, ms] of Object.entries(this.proxyDelays)) {
       const at = this.delayTimes[name] ?? 0;
       if (at > 0 && at < cutoff) {
@@ -1376,7 +1389,7 @@ class AppStore {
   }
 
   serviceExitKey(): string {
-    const outbound = resolveOutbound(this.proxies, this.ruleMode);
+    const outbound = this.outbound;
     return [
       this.sessionId,
       this.status?.last_good ?? '',
@@ -1389,7 +1402,7 @@ class AppStore {
   }
 
   serviceDelayFor(id: string): number | null {
-    const outbound = resolveOutbound(this.proxies, this.ruleMode);
+    const outbound = this.outbound;
     if (!this.kernelIsRunning() || !outbound.probe) return null;
     const r = this.serviceResults[id];
     return r && r.key === this.serviceExitKey() ? r.ms : null;
@@ -1404,7 +1417,7 @@ class AppStore {
   }
 
   async probeService(id: string): Promise<number | null> {
-    const outbound = resolveOutbound(this.proxies, this.ruleMode);
+    const outbound = this.outbound;
     const probe = outbound.probe;
     if (!this.kernelIsRunning() || !probe) return null;
     const svc = this.visibleServices.find((s) => s.id === id);
@@ -1435,7 +1448,7 @@ class AppStore {
   }
 
   async probeServices(ids?: string[], opts?: { auto?: boolean }): Promise<void> {
-    const outbound = resolveOutbound(this.proxies, this.ruleMode);
+    const outbound = this.outbound;
     const probe = outbound.probe;
     if (!this.kernelIsRunning() || !probe) return;
     const targetIds = Array.from(
@@ -1490,7 +1503,7 @@ class AppStore {
   }
 
   ensurePinnedServicesProbed(): void {
-    const outbound = resolveOutbound(this.proxies, this.ruleMode);
+    const outbound = this.outbound;
     if (!this.kernelIsRunning() || !outbound.probe) {
       if (this.serviceAutoKey || Object.keys(this.serviceResults).length) {
         this.invalidateServiceResults();
@@ -1593,126 +1606,75 @@ class AppStore {
     this.notify('ok', '已恢复默认服务列表');
   }
 
-  /**
-   * Apply a proxy map that a caller has just read back from the kernel
-   * (verified node switch). Bumps the proxy sequence so an older in-flight
-   * refresh cannot overwrite the newer answer.
-   */
-  async pickAndRouteProxy(
-    group: string,
-    name: string,
-    switcher: ProxySwitchCoordinator = this.proxySwitch,
-  ): Promise<{
-    status: 'confirmed' | 'unconfirmed' | 'stale' | 'failed';
-    matches: boolean;
-    actual?: string;
-    message: string | null;
-    hasMap: boolean;
-  }> {
-    const result = await switcher.pick(group, name);
-    if (result.status === 'stale') {
-      return { status: 'stale', matches: false, message: null, hasMap: false };
+  /** Confirm both the group selection and any change to its parent selector. */
+  async pickAndRouteProxy(group: string, name: string, switcher = this.proxySwitch) {
+    let result = await switcher.pick(group, name);
+    let selector = group;
+    const cleanName = stripFlagEmoji(name);
+    let message = `已选择「${group}」→ ${cleanName}`;
+
+    if (result.status === 'confirmed' && result.matches) {
+      const map = result.map;
+      if (group === GLOBAL_GROUP) {
+        message = `已选择 GLOBAL → ${cleanName}`;
+      } else if (this.ruleMode === 'direct') {
+        message += '，当前为直连';
+      } else {
+        const global = this.ruleMode === 'global';
+        const entry = global ? GLOBAL_GROUP : resolveOutbound(map, 'rule').entry;
+        const parent = entry ? map[entry] : undefined;
+        const members = parent?.all ?? [];
+        const target = members.includes(group) ? group : global && members.includes(name) ? name : null;
+        if (entry && entry !== group && target && (global || parent?.type === 'Selector')) {
+          this.applyProxies(map);
+          selector = entry;
+          result = await switcher.pick(entry, target);
+        }
+        if (entry === group || selector !== group) message = `已切换到 ${cleanName}`;
+      }
     }
-    if (result.status === 'failed') {
-      return { status: 'failed', matches: false, message: '切换失败', hasMap: false };
+
+    if (result.status === 'stale' || result.status === 'failed') {
+      return { status: result.status, matches: false, message: null, hasMap: false };
     }
     if (result.map) this.applyProxies(result.map);
-
-    let message: string | null = null;
-    let matches = false;
-    let actual: string | undefined;
-
-    if (result.status === 'confirmed') {
-      matches = result.matches;
-      actual = result.actual;
-      if (result.matches) {
-        const latestMap = result.map ?? this.proxies;
-        const cleanName = stripFlagEmoji(name);
-        if (group === GLOBAL_GROUP) {
-          message = `已选择 GLOBAL → ${cleanName}`;
-        } else if (this.ruleMode === 'global') {
-          const globalAll = latestMap[GLOBAL_GROUP]?.all ?? [];
-          const routeTo = globalAll.includes(group)
-            ? group
-            : globalAll.includes(name)
-              ? name
-              : null;
-          if (routeTo) {
-            const routed = await switcher.pick(GLOBAL_GROUP, routeTo);
-            if (routed.status !== 'stale' && routed.status !== 'failed' && routed.map) {
-              this.applyProxies(routed.map);
-            }
-            message = `已切换到 ${cleanName}`;
-          } else {
-            message = `已切换「${group}」→ ${cleanName}`;
-          }
-        } else if (this.ruleMode === 'direct') {
-          message = `已选择「${group}」→ ${cleanName}，当前为直连`;
-        } else {
-          const currentEntry = resolveOutbound(latestMap, 'rule').entry;
-          if (
-            currentEntry &&
-            currentEntry !== group &&
-            latestMap[currentEntry]?.type === 'Selector' &&
-            (latestMap[currentEntry]?.all ?? []).includes(group)
-          ) {
-            const routed = await switcher.pick(currentEntry, group);
-            if (routed.status !== 'stale' && routed.status !== 'failed' && routed.map) {
-              this.applyProxies(routed.map);
-            }
-            message = `已切换到 ${cleanName}`;
-          } else if (currentEntry && currentEntry !== group) {
-            message = `已切换「${group}」→ ${cleanName}`;
-          } else {
-            message = `已切换到 ${cleanName}`;
-          }
-        }
-      } else {
-        message = `切换未生效：${group} 当前为「${result.actual}」`;
-      }
-    } else {
-      message = '切换请求已提交，暂时无法确认结果';
-    }
-
-    void this.refreshEgress();
     if (!result.map) void this.refreshProxies();
-
-    return {
-      status: result.status,
-      matches,
-      actual,
-      message,
-      hasMap: !!result.map,
-    };
+    void this.refreshEgress();
+    if (result.status === 'unconfirmed') {
+      return { status: result.status, matches: false, message: '切换请求已提交，暂时无法确认结果', hasMap: !!result.map };
+    }
+    const { matches, actual } = result;
+    if (!matches) message = `切换未生效：${selector} 当前为「${actual}」`;
+    return { status: result.status, matches, actual, message, hasMap: true };
   }
 
-  applyProxies(map: ProxyMap): void {
+  applyProxies(map: ProxyMap, revision = 0): void {
     if (!this.kernelIsRunning()) return;
+    this.lastProxyRead = performance.now();
+    this.proxyRevision = revision;
     this.seq.proxies += 1;
-    this.proxies = map;
-    if (Object.keys(this.proxyDelays).length === 0) {
-      this.readSharedDelays();
-    }
+    if (Object.keys(this.proxyDelays).length === 0) this.readSharedDelays();
     this.seedDelaysFromProxies(map);
+    this.proxies = map;
     this.syncEgressKey();
   }
 
+  hasRecentProxies(): boolean {
+    return this.kernelIsRunning() && this.hasProxies && performance.now() - this.lastProxyRead < POLL_INTERVAL_MS;
+  }
+
   /** Refresh the proxy map (dashboard speed test + group shortcuts). */
-  async refreshProxies(): Promise<void> {
+  async refreshProxies(forcePreview = false): Promise<void> {
     if (!this.kernelIsRunning()) {
-      await this.refreshProfiles();
+      await this.refreshProfiles(forcePreview);
       return;
     }
     const seq = ++this.seq.proxies;
     try {
-      const map = await api.listProxies();
+      const [revision, map] = await api.proxySnapshot(forcePreview ? 0 : this.proxyRevision);
       if (seq !== this.seq.proxies || !this.kernelIsRunning()) return;
-      this.proxies = map;
-      if (Object.keys(this.proxyDelays).length === 0) {
-        this.readSharedDelays();
-      }
-      this.seedDelaysFromProxies(map);
-      this.syncEgressKey();
+      if (map) this.applyProxies(map, revision);
+      else if (revision === this.proxyRevision) this.lastProxyRead = performance.now();
     } catch {
       /* kernel may be transitioning */
     }
@@ -1720,6 +1682,10 @@ class AppStore {
 
   async refreshLogs(limit = 200): Promise<void> {
     const seq = ++this.seq.logs;
+    if (!this.kernelIsRunning() && this.tab === 'logs') {
+      if (this.logs.length) this.logs = [];
+      return;
+    }
     try {
       const lines = await api.logsRecent(limit);
       if (seq !== this.seq.logs) return;
@@ -1730,17 +1696,20 @@ class AppStore {
   }
 
   async refreshConnections(): Promise<void> {
+    const seq = ++this.seq.connections;
     if (!this.kernelIsRunning()) {
-      this.connections = [];
+      if (this.connectionCount) this.connectionSnapshot = { connections: [] };
       return;
     }
-    const seq = ++this.seq.connections;
     try {
-      const resp = await api.connections();
+      // The ball displays a count. Only the requests page needs every row.
+      const showTable = this.pollSurface === 'main' && !this.dashHidden.includes('connections');
+      const limit = this.tab === 'logs' && this.pollSurface === 'main' ? undefined : showTable ? 200 : 0;
+      const resp = await api.connections(limit);
       if (seq !== this.seq.connections || !this.kernelIsRunning()) return;
-      this.connections = resp.connections ?? [];
+      this.connectionSnapshot = resp;
     } catch {
-      if (seq === this.seq.connections) this.connections = [];
+      if (seq === this.seq.connections) this.connectionSnapshot = { connections: [] };
     }
   }
 
@@ -1772,6 +1741,7 @@ class AppStore {
   }
 
   async refreshEgress(force = false): Promise<void> {
+    if (!force && this.pollSurface === 'floating-collapsed') return;
     const key = this.syncEgressKey();
     if (!canProbeProxyEgress(this.status, this.ruleMode)) {
       if (this.egress) this.egress = null;
@@ -1830,7 +1800,7 @@ class AppStore {
 
   /** Everything that can change the exit the probe goes through. */
   private egressKey(): string {
-    const target = resolveOutbound(this.proxies, this.ruleMode);
+    const target = this.outbound;
     return [
       this.sessionId,
       // A restart (new config version) can change the exit even when the node
@@ -1846,10 +1816,6 @@ class AppStore {
       target.node ?? '',
       target.unresolved ?? '',
     ].join('|');
-  }
-
-  private activeProfileId(): string | null {
-    return this.profiles.find((p) => p.meta.active)?.meta.id ?? null;
   }
 
   private ruleWarningAckStorageKey(profileId: string): string {
@@ -1881,11 +1847,11 @@ class AppStore {
       const msg = await api.kernelHealthCheck();
       // Read-only probe: the Rust background monitor performs recovery.
       const res = applyHealthCheckResult(this.healthAlert, req, msg);
+      if (res.state === this.healthAlert) return; // stale / superseded response
       if (msg === null) {
-        const activeId = this.activeProfileId();
+        const activeId = this.activeProfileId;
         if (activeId) this.writeRuleWarningAcked(activeId, false);
       }
-      if (res.state === this.healthAlert) return; // stale / superseded response
       this.healthAlert = res.state;
       this.health = res.state.visible;
       // Only re-read status & profiles ONCE when a new alert message appears.
@@ -1905,7 +1871,7 @@ class AppStore {
       this.healthAlert.visible !== null &&
       healthWarningKey(this.healthAlert.visible) === RULE_PROVIDER_WARNING_KEY
     ) {
-      const activeId = this.activeProfileId();
+      const activeId = this.activeProfileId;
       if (activeId) this.writeRuleWarningAcked(activeId, true);
     }
     this.healthAlert = dismissHealthAlert(this.healthAlert);
@@ -1923,7 +1889,7 @@ class AppStore {
       clearVisible: clearBanner,
     });
     if (!clearBanner) {
-      const activeId = this.activeProfileId();
+      const activeId = this.activeProfileId;
       if (activeId) {
         this.healthAlert = hydrateRuleWarningAck(
           this.healthAlert,
@@ -1935,32 +1901,39 @@ class AppStore {
   }
 
   async bootstrap(): Promise<void> {
+    const lifecycle = this.lifecycle;
     this.busy = '加载中';
     try {
-      const [info, lockRaw] = await Promise.all([api.appInfo(), api.coreLock()]);
-      this.info = info;
-      try {
-        const lock = JSON.parse(lockRaw) as { version?: string };
-        if (lock.version && this.info) {
-          this.info = { ...this.info, kernel_version: lock.version };
+      const main = this.pollSurface === 'main';
+      if (main) {
+        const [info, lockRaw] = await Promise.all([api.appInfo(), api.coreLock()]);
+        if (lifecycle !== this.lifecycle) return;
+        this.info = info;
+        try {
+          const lock = JSON.parse(lockRaw) as { version?: string };
+          if (lock.version && this.info) this.info = { ...this.info, kernel_version: lock.version };
+        } catch {
+          /* lock parse is best-effort */
         }
-      } catch {
-        /* lock parse is best-effort */
       }
       await Promise.all([
         this.refreshStatus(),
         this.refreshProfiles(),
         this.refreshPrefs(),
-        this.loadKernelVersionInfo(),
+        main && this.loadKernelVersionInfo(),
       ]);
-      this.loadDashLayout();
+      if (lifecycle !== this.lifecycle) return;
+      if (main) {
+        this.loadDashLayout();
+        if (this.tab === 'dashboard') void this.refreshStats();
+      }
       // First egress probe runs in the background: it must never delay the
       // first frame (it is a network round-trip through the tunnel).
       void this.refreshEgress();
     } catch (e) {
-      this.notify('err', `初始化失败：${e instanceof Error ? e.message : String(e)}`);
+      if (lifecycle === this.lifecycle) this.notify('err', `初始化失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
-      this.busy = null;
+      if (lifecycle === this.lifecycle) this.busy = null;
     }
     // The poll loop is deliberately **not** started here: the caller owns that
     // decision. A window that was hidden while this was still in flight must
@@ -1974,68 +1947,52 @@ class AppStore {
    * mid-bootstrap does not resume by itself.
    */
   startPolling(): void {
-    if (this.started) return;
-    this.started = true;
-    this.pollTicks = 0;
-    this.pollTimer = setInterval(() => {
-      void this.pollTick();
+    if (this.pollTimer !== null) return;
+    const lifecycle = this.lifecycle;
+    let busy = false;
+    let ticks = 0;
+    // Each interval owns its own busy flag. A previous window session can
+    // finish late without unlocking a newer tick or scheduling more reads.
+    this.pollTimer = setInterval(async () => {
+      if (busy || lifecycle !== this.lifecycle) return;
+      busy = true;
+      try {
+        await this.refreshStatus();
+        if (lifecycle !== this.lifecycle) return;
+        ticks++;
+        const main = this.pollSurface === 'main';
+        if (main && ticks % HEALTH_EVERY_TICKS === 0) await this.checkHealth();
+        if (lifecycle !== this.lifecycle) return;
+        const reads: Promise<void>[] = [];
+        if (ticks % STATS_EVERY_TICKS === 0) {
+          reads.push(this.refreshPrefs());
+          if (main && (this.tab === 'traffic' || this.tab === 'dashboard')) reads.push(this.refreshStats());
+        }
+        if (main && this.tab === 'dashboard') {
+          const table = !this.dashHidden.includes('connections');
+          if (table || !this.dashHidden.includes('uptime') || this.drawer?.kind === 'memory') {
+            reads.push(this.refreshConnections());
+          }
+          if (table || !this.dashHidden.includes('mini_logs')) reads.push(this.refreshLogs(120));
+        } else if (this.pollSurface === 'floating-expanded') {
+          reads.push(this.refreshConnections());
+        }
+        await Promise.all(reads);
+      } finally {
+        busy = false;
+      }
     }, POLL_INTERVAL_MS);
   }
 
-  /**
-   * One poll tick: kernel status plus the traffic ring, runtime metrics and the
-   * proxy map that belong to that snapshot — one round of IPC instead of three
-   * independent timers. The health probe runs every other tick (≈ 5 s) and the
-   * traffic statistics every fourth (≈ 10 s). Ticks never overlap, and every
-   * response is dropped if a newer one already won.
-   */
-  private async pollTick(): Promise<void> {
-    if (this.pollBusy) return;
-    this.pollBusy = true;
-    try {
-      await this.refreshStatus();
-      this.pollTicks += 1;
-      // The probe is read-only: when it reports nothing, the status we already
-      // fetched this tick stands; a newly-appearing alert triggers one re-read.
-      if (this.pollTicks % HEALTH_EVERY_TICKS === 0) await this.checkHealth();
-      if (this.pollTicks % STATS_EVERY_TICKS === 0) {
-        // The tray can flip the floating ball / close behaviour behind the
-        // window's back: re-read the preferences so the switches stay honest.
-        await Promise.all([this.refreshStats(), this.refreshPrefs()]);
-      }
-      if (this.pollSurface === 'main' && this.tab === 'dashboard') {
-        // The dashboard's live-connection table and its "最近请求" tab. Other
-        // views poll what they show themselves (the 请求 page has its own
-        // timers), so the shared loop must not overwrite their buffers.
-        await Promise.all([this.refreshConnections(), this.refreshLogs(120)]);
-      } else if (this.pollSurface === 'floating-expanded') {
-        await this.refreshConnections();
-      }
-    } catch {
-      /* refreshStatus/checkHealth handle their own failures */
-    } finally {
-      this.pollBusy = false;
-    }
-  }
-
   stopPolling(): void {
-    if (this.pollTimer) clearInterval(this.pollTimer);
+    if (this.pollTimer !== null) clearInterval(this.pollTimer);
     this.pollTimer = null;
-    this.pollBusy = false;
-    this.started = false;
-    // Invalidate everything still in flight: the store is going away.
-    this.seq.status += 1;
-    this.seq.traffic += 1;
-    this.seq.metrics += 1;
-    this.seq.proxies += 1;
-    this.seq.connections += 1;
-    this.seq.logs += 1;
-    this.seq.egress += 1;
-    this.seq.ruleMode += 1;
-    this.seq.backendSwitching += 1;
-    this.seq.prefs += 1;
+    this.lifecycle++;
+    this.syncDelayContext(true);
+    for (const key of Object.keys(this.seq) as (keyof typeof this.seq)[]) this.seq[key]++;
     this.profilesSequence += 1;
     this.previewSequence += 1;
+    if (!this.proxyPreview) this.previewKey = null;
     this.resetHealthContext(false);
   }
 
@@ -2094,7 +2051,7 @@ class AppStore {
   }
 
   async loadAppUpdateStatus(): Promise<void> {
-    if (this.appUpdateCheckPromise) return;
+    if (this.appCheck.inFlight) return;
     const seq = ++this.appUpdateSeq;
     try {
       const snap = await api.appUpdateStatus();
@@ -2141,60 +2098,28 @@ class AppStore {
     }
   }
 
-  async checkAppUpdates(opts?: { silent?: boolean; allowStartupPrompt?: boolean }): Promise<api.AppUpdateSnapshot | null> {
-    const silent = opts?.silent ?? false;
-    const allowStartupPrompt = opts?.allowStartupPrompt ?? false;
-    if (this.appUpdateCheckPromise) {
-      if (!silent && this.appUpdate && this.appUpdate.status !== 'downloading' && this.appUpdate.status !== 'applying') {
-        this.appUpdate = { ...this.appUpdate, status: 'checking', message: '正在检查 GitHub 最新版本…' };
-      }
-      const snap = await this.appUpdateCheckPromise;
-      if (snap) {
-        this.applyAppUpdateNotifications(snap, { silent, allowStartupPrompt });
-      } else if (!silent) {
-        if (this.appUpdate?.status === 'checking') {
-          await this.loadAppUpdateStatus();
-        }
-        if (this.appUpdate?.status === 'error') {
-          this.notify('err', this.appUpdate.error || '检查更新失败');
-        }
-      }
-      return snap;
-    }
-
+  checkAppUpdates(opts: CheckOptions = {}): Promise<api.AppUpdateSnapshot | null> {
     const prev = this.appUpdate;
-    const seq = ++this.appUpdateSeq;
-    if (!silent && prev && prev.status !== 'downloading' && prev.status !== 'applying') {
+    if (!opts.silent && prev && prev.status !== 'downloading' && prev.status !== 'applying') {
       this.appUpdate = { ...prev, status: 'checking', message: '正在检查 GitHub 最新版本…' };
     }
-    const run = (async (): Promise<api.AppUpdateSnapshot | null> => {
+    return this.appCheck.run(async (options) => {
+      const seq = ++this.appUpdateSeq;
       try {
         const snap = await api.appUpdateCheck();
-        if (seq !== this.appUpdateSeq) return null; // superseded by download/apply
+        if (seq !== this.appUpdateSeq) return null;
         this.appUpdate = snap;
-        if (shouldPollAppUpdateStatus(snap.status)) {
-          this.pollAppUpdateStatus();
-        }
+        if (shouldPollAppUpdateStatus(snap.status)) this.pollAppUpdateStatus();
+        this.applyAppUpdateNotifications(snap, options);
         return snap;
       } catch (e) {
+        if (seq !== this.appUpdateSeq) return null;
         const msg = e instanceof Error ? e.message : String(e);
-        if (seq === this.appUpdateSeq) {
-          this.appUpdate = failedCheckSnapshot(prev, msg, silent);
-          if (!silent) {
-            this.notify('err', `检查更新失败：${msg}`);
-          }
-        }
+        this.appUpdate = failedCheckSnapshot(prev, msg, options.silent);
+        if (!options.silent) this.notify('err', `检查更新失败：${msg}`);
         return null;
       }
-    })().finally(() => {
-      if (this.appUpdateCheckPromise === run) this.appUpdateCheckPromise = null;
-    });
-    this.appUpdateCheckPromise = run;
-    const snap = await run;
-    if (snap) {
-      this.applyAppUpdateNotifications(snap, { silent, allowStartupPrompt });
-    }
-    return snap;
+    }, opts);
   }
 
   /** Open the app-update dialog manually (marks startup prompt handled). */
@@ -2319,18 +2244,14 @@ class AppStore {
    * Must not cancel an in-flight update download progress poller.
    */
   stopAutoUpdateLoop(): void {
-    if (this.autoUpdateTimer) {
-      clearTimeout(this.autoUpdateTimer);
-      this.autoUpdateTimer = null;
-    }
+    this.cancelAutoUpdate?.();
+    this.cancelAutoUpdate = null;
     this.syncOnlineUpdateRetryTimer();
   }
 
   stopAutoKernelUpdateLoop(): void {
-    if (this.autoKernelUpdateTimer) {
-      clearTimeout(this.autoKernelUpdateTimer);
-      this.autoKernelUpdateTimer = null;
-    }
+    this.cancelAutoKernelUpdate?.();
+    this.cancelAutoKernelUpdate = null;
     this.syncOnlineUpdateRetryTimer();
   }
 
@@ -2347,6 +2268,7 @@ class AppStore {
   stopAllUpdateTimers(): void {
     this.stopAutoUpdateLoop();
     this.stopAutoKernelUpdateLoop();
+    this.appUpdateSeq++;
     this.appUpdatePollToken += 1;
     if (this.updatePollTimer) {
       clearTimeout(this.updatePollTimer);
@@ -2361,20 +2283,12 @@ class AppStore {
   startAutoUpdateLoop(): void {
     this.stopAutoUpdateLoop();
     void this.loadAppUpdateStatus();
-    if (this.prefs && !this.prefs.auto_check_updates) return;
-    const tick = async () => {
-      this.autoUpdateTimer = null;
-      if (this.prefs && !this.prefs.auto_check_updates) return;
-      const st = this.appUpdate?.status;
-      if (!this.appUpdateCheckPromise && st !== 'downloading' && st !== 'applying' && st !== 'checking') {
-        await this.checkAppUpdates({
-          silent: true,
-          allowStartupPrompt: this.updateStartupPromptPending,
-        });
+    this.cancelAutoUpdate = scheduleChecks(2500, () => this.prefs?.auto_check_updates ?? true, async () => {
+      const status = this.appUpdate?.status;
+      if (!this.appCheck.inFlight && !shouldPollAppUpdateStatus(status) && status !== 'applying') {
+        await this.checkAppUpdates({ silent: true, allowStartupPrompt: this.updateStartupPromptPending });
       }
-      this.autoUpdateTimer = setTimeout(() => void tick(), 3_600_000);
-    };
-    this.autoUpdateTimer = setTimeout(() => void tick(), 2500);
+    });
   }
 
   hasKernelUpdate(): boolean {
@@ -2426,92 +2340,54 @@ class AppStore {
     }
   }
 
-  async checkKernelUpdates(opts?: {
-    silent?: boolean;
-    allowStartupPrompt?: boolean;
-  }): Promise<api.KernelUpdateInfo | null> {
-    const silent = opts?.silent ?? false;
-    const allowStartupPrompt = opts?.allowStartupPrompt ?? false;
+  async checkKernelUpdates(opts: CheckOptions = {}): Promise<api.KernelUpdateInfo | null> {
     if (this.kernelUpdating) return this.kernelUpdate;
-    if (this.kernelCheckPromise) {
-      if (!silent) this.kernelUpdateError = null;
-      const info = await this.kernelCheckPromise;
-      if (info) {
-        this.applyKernelUpdateNotifications(info, { silent, allowStartupPrompt });
-      }
-      return info;
-    }
-    this.kernelChecking = true;
-    if (!silent) this.kernelUpdateError = null;
-    const run = (async (): Promise<api.KernelUpdateInfo | null> => {
+    if (!opts.silent) this.kernelUpdateError = null;
+    return this.kernelCheck.run(async (options) => {
+      this.kernelChecking = true;
       try {
         const info = await api.kernelCheckUpdate();
         this.kernelUpdate = info;
         this.kernelUpdateError = null;
         await this.loadKernelVersionInfo();
+        this.applyKernelUpdateNotifications(info, options);
         return info;
       } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        if (!silent) {
-          this.kernelUpdateError = msg;
-          this.notify('err', `检查内核更新失败：${msg}`);
+        if (!options.silent) {
+          this.kernelUpdateError = e instanceof Error ? e.message : String(e);
+          this.notify('err', `检查内核更新失败：${this.kernelUpdateError}`);
         }
         return null;
       } finally {
         this.kernelChecking = false;
       }
-    })().finally(() => {
-      if (this.kernelCheckPromise === run) this.kernelCheckPromise = null;
-    });
-    this.kernelCheckPromise = run;
-    const info = await run;
-    if (info) {
-      this.applyKernelUpdateNotifications(info, { silent, allowStartupPrompt });
-    }
-    return info;
+    }, opts);
   }
 
   async applyKernelUpdate(): Promise<boolean> {
     if (this.kernelUpdating || this.kernelChecking) return false;
-    if (this.exclusiveBusy) {
-      this.notify('info', `正在${this.exclusiveBusy}，请稍候`);
-      return false;
-    }
-    if (this.backendSwitching) {
-      this.notify('info', '后台正在切换代理模式，请稍候');
-      return false;
-    }
-    const label = '更新内核';
-    this.exclusiveBusy = label;
-    this.busyStack.push(label);
-    this.busy = label;
-    this.kernelUpdating = true;
-    this.kernelUpdateError = null;
-    try {
-      const info = await api.kernelUpdate();
-      this.kernelUpdate = info;
-      if (this.isKernelUpdateSkipped(info.latest_version)) {
-        void this.setPrefs({ skippedKernelUpdateVersion: '' });
+    const ok = await this.runExclusive('更新内核', async () => {
+      this.kernelUpdating = true;
+      this.kernelUpdateError = null;
+      try {
+        const info = await api.kernelUpdate();
+        this.kernelUpdate = info;
+        if (this.isKernelUpdateSkipped(info.latest_version)) {
+          void this.setPrefs({ skippedKernelUpdateVersion: '' });
+        }
+        this.kernelUpdateModalOpen = false;
+        this.notify('ok', `内核已更新到 ${info.latest_version}`);
+        return true;
+      } catch (e) {
+        this.kernelUpdateError = e instanceof Error ? e.message : String(e);
+        this.notify('err', `更新内核失败：${this.kernelUpdateError}`);
+        return false;
+      } finally {
+        await Promise.allSettled([this.loadKernelVersionInfo(), this.refreshStatus()]);
+        this.kernelUpdating = false;
       }
-      await this.loadKernelVersionInfo();
-      await this.refreshStatus();
-      this.kernelUpdateModalOpen = false;
-      this.notify('ok', `内核已更新到 ${info.latest_version}`);
-      return true;
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      this.kernelUpdateError = msg;
-      await this.loadKernelVersionInfo();
-      await this.refreshStatus();
-      this.notify('err', `更新内核失败：${msg}`);
-      return false;
-    } finally {
-      this.kernelUpdating = false;
-      this.exclusiveBusy = null;
-      const i = this.busyStack.lastIndexOf(label);
-      if (i >= 0) this.busyStack.splice(i, 1);
-      this.busy = this.busyStack.length ? this.busyStack[this.busyStack.length - 1] : null;
-    }
+    });
+    return ok === true;
   }
 
   async skipKernelUpdateVersion(version: string): Promise<void> {
@@ -2526,19 +2402,11 @@ class AppStore {
 
   startAutoKernelUpdateLoop(): void {
     this.stopAutoKernelUpdateLoop();
-    if (this.prefs && !this.prefs.auto_check_kernel_updates) return;
-    const tick = async () => {
-      this.autoKernelUpdateTimer = null;
-      if (this.prefs && !this.prefs.auto_check_kernel_updates) return;
+    this.cancelAutoKernelUpdate = scheduleChecks(3500, () => this.prefs?.auto_check_kernel_updates ?? true, async () => {
       if (!this.kernelUpdating && !this.kernelChecking) {
-        await this.checkKernelUpdates({
-          silent: true,
-          allowStartupPrompt: this.kernelStartupPromptPending,
-        });
+        await this.checkKernelUpdates({ silent: true, allowStartupPrompt: this.kernelStartupPromptPending });
       }
-      this.autoKernelUpdateTimer = setTimeout(() => void tick(), 3_600_000);
-    };
-    this.autoKernelUpdateTimer = setTimeout(() => void tick(), 3500);
+    });
   }
 
   private scheduleOnlineUpdateRetry(): void {
@@ -2549,7 +2417,7 @@ class AppStore {
       if (
         (this.prefs?.auto_check_updates ?? true) &&
         this.updateStartupPromptPending &&
-        !this.appUpdateCheckPromise &&
+        !this.appCheck.inFlight &&
         (!this.appUpdate || this.appUpdate.status === 'idle' || this.appUpdate.status === 'error')
       ) {
         void this.checkAppUpdates({ silent: true, allowStartupPrompt: true });
@@ -2565,8 +2433,10 @@ class AppStore {
   }
 
   async refreshStats(): Promise<void> {
+    const seq = ++this.seq.stats;
     try {
-      this.stats = await api.trafficStats();
+      const stats = await api.trafficStats();
+      if (seq === this.seq.stats) this.stats = stats;
     } catch {
       /* statistics are best-effort */
     }

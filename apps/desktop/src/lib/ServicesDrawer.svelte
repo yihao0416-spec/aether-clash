@@ -6,7 +6,6 @@
   import { store } from './store.svelte';
   import { detectCountryCode, stripFlagEmoji } from './flags';
   import { delayClass } from './format';
-  import { resolveOutbound } from './outbound';
   import {
     MAX_PINNED_SERVICES,
     resolveAllServices,
@@ -25,7 +24,7 @@
   let customUrl = $state('');
 
   let kernelRunning = $derived(store.kernelIsRunning());
-  let outbound = $derived(resolveOutbound(store.proxies, store.ruleMode));
+  let outbound = $derived(store.outbound);
   let probeTarget = $derived(outbound.probe);
   let visible = $derived(store.visibleServices);
   let allServices = $derived(resolveAllServices(store.servicePrefs));

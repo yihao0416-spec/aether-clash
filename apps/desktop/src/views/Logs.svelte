@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import * as api from '../lib/ipc';
   import { store } from '../lib/store.svelte';
   import { formatBytes, formatDuration } from '../lib/format';
@@ -7,7 +7,8 @@
   import Flag from '../lib/Flag.svelte';
   import Select from '../lib/Select.svelte';
   import { detectCountryCode, stripFlagEmoji } from '../lib/flags';
-  import { exitNodeName, formatChainText } from '../lib/outbound-chain';
+  import { connectionMatcher, exitNodeName, formatChainText } from '../lib/outbound-chain';
+  import { visibleRows, WINDOW_THRESHOLD } from '../lib/visible-rows';
   import type { ConnectionEntry, SystemConnection } from '../lib/ipc';
 
   const LOG_LEVEL_OPTIONS = [
@@ -19,7 +20,7 @@
 
   let view = $state<'system' | 'kernel' | 'logs'>('system');
   let connFilter = $state('');
-  let systemConnections = $state<SystemConnection[]>([]);
+  let systemConnections = $state.raw<SystemConnection[]>([]);
   let systemConnectionError = $state<string | null>(null);
   let systemConnectionsLoading = $state(false);
   let refreshing = $state(false);
@@ -57,12 +58,26 @@
     );
   });
 
-  function kernelMatch(connection: SystemConnection): ConnectionEntry | undefined {
-    return store.connections.find((candidate) => {
-      const metadata = candidate.metadata ?? {};
-      return String(metadata.sourcePort ?? '') === String(connection.localPort)
-        && String(metadata.destinationPort ?? '') === String(connection.remotePort);
-    });
+  let kernelMatch = $derived(connectionMatcher(store.connections));
+
+  let table = $state<HTMLDivElement>();
+  let tableHeight = $state(600);
+  let scrollTop = $state(0);
+  let rowCount = $derived(view === 'system' ? filteredSystemConnections.length : filteredConns.length);
+  let rowHeight = $derived(view === 'system' ? 60 : 46);
+  let windowed = $derived(rowCount > WINDOW_THRESHOLD);
+  let range = $derived(windowed ? visibleRows(rowCount, scrollTop, tableHeight, rowHeight) : { start: 0, end: rowCount });
+
+  $effect(() => {
+    // Both the query and the active tab start a new result set. Periodic
+    // snapshots keep the same scroll position.
+    void connFilter;
+    if (table) table.scrollTop = 0;
+    scrollTop = 0;
+  });
+
+  function endpoint(ip: string, port: number): string {
+    return (ip.includes(':') ? '[' + ip + ']' : ip) + ':' + port;
   }
 
   let totalUp = $derived(store.connections.reduce((a, c) => a + (c.upload ?? 0), 0));
@@ -97,7 +112,7 @@
       if (systemConnectionsLoading) return;
       systemConnectionsLoading = true;
       try {
-        systemConnections = await api.systemConnections();
+        [systemConnections] = await Promise.all([api.systemConnections(), store.refreshConnections()]);
         systemConnectionError = null;
       } catch (e) {
         systemConnectionError = e instanceof Error ? e.message : String(e);
@@ -107,21 +122,12 @@
       }
       return;
     }
-    if (view === 'kernel') {
-      if (!kernelUp) {
-        store.connections = [];
-        return;
-      }
-      await store.refreshConnections();
-    }
+    if (view === 'kernel') await store.refreshConnections();
   }
 
   async function refreshLogs(): Promise<void> {
-    if (!kernelUp) {
-      store.logs = [];
-      return;
-    }
     await store.refreshLogs(200);
+    await tick();
     if (!logPaused && logBox) {
       logBox.scrollTop = logBox.scrollHeight;
     }
@@ -135,23 +141,12 @@
     }
   }
 
-  async function manualRefreshConns(): Promise<void> {
+  async function manualRefresh(): Promise<void> {
     if (refreshing) return;
     refreshing = true;
     const minSpin = new Promise((resolve) => setTimeout(resolve, 580));
     try {
-      await Promise.all([refreshConnections(), minSpin]);
-    } finally {
-      refreshing = false;
-    }
-  }
-
-  async function manualRefreshLogs(): Promise<void> {
-    if (refreshing) return;
-    refreshing = true;
-    const minSpin = new Promise((resolve) => setTimeout(resolve, 580));
-    try {
-      await Promise.all([refreshLogs(), minSpin]);
+      await Promise.all([view === 'logs' ? refreshLogs() : refreshConnections(), minSpin]);
     } finally {
       refreshing = false;
     }
@@ -254,7 +249,7 @@
         <button
           type="button"
           class="sm"
-          onclick={() => void manualRefreshConns()}
+          onclick={manualRefresh}
           disabled={systemConnectionsLoading || refreshing || (view === 'kernel' && !kernelUp)}
         >
           <Icon name="refresh" size={13} class={systemConnectionsLoading || refreshing ? 'spin' : ''} />刷新
@@ -270,81 +265,82 @@
         <p class="empty err">读取本机 TCP 连接失败：{systemConnectionError}</p>
       {:else if view === 'system' && !filteredSystemConnections.length}
         <p class="empty">{systemConnectionsLoading ? '正在读取本机 TCP 连接…' : systemConnections.length ? '没有匹配的 TCP 连接。' : '当前没有已建立的 TCP 连接。'}</p>
-      {:else if view === 'system'}
-        <div class="table-wrap scroll">
-          <table>
-            <thead>
-              <tr><th>进程</th><th>目标</th><th>协议</th><th>本机端点</th><th>规则 / 出口</th><th>流量</th><th>来源</th></tr>
-            </thead>
-            <tbody>
-              {#each filteredSystemConnections as connection (`${connection.processId}-${connection.localIp}-${connection.localPort}-${connection.remoteIp}-${connection.remotePort}`)}
-                {@const matched = kernelMatch(connection)}
-                <tr>
-                  <td>
-                    <div class="proc-cell">
-                      <strong>{connection.processName ?? 'PID ' + connection.processId}</strong>
-                      <span class="muted small num">PID {connection.processId}</span>
-                    </div>
-                  </td>
-                  <td class="host mono">{connection.remoteIp.includes(':') ? '[' + connection.remoteIp + ']' : connection.remoteIp}:{connection.remotePort}</td>
-                  <td><span class="badge small">{connection.protocol ?? 'TCP'}</span></td>
-                  <td class="host mono">{connection.localIp.includes(':') ? '[' + connection.localIp + ']' : connection.localIp}:{connection.localPort}</td>
-                  <td class="rule-cell">
-                    {#if matched?.rule}<span class="badge small">{matched.rule}</span>{/if}
-                    <span class="muted small ellipsis" title={formatChainText(matched?.chains) || (matched ? '内核连接' : '未进入内核')}>{formatChainText(matched?.chains) || (matched ? '内核连接' : '未进入内核')}</span>
-                  </td>
-                  <td class="num">{matched ? formatBytes((matched.upload ?? 0) + (matched.download ?? 0)) : '—'}</td>
-                  <td class="muted small source-cell">{matched ? 'mihomo / Windows TCP' : (connection.source ?? 'Windows TCP')}</td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-      {:else if !kernelUp}
+      {:else if view === 'kernel' && !kernelUp}
         <p class="empty">内核未运行。</p>
-      {:else if !filteredConns.length}
+      {:else if !rowCount}
         <p class="empty">{store.connections.length ? '没有匹配的连接。' : '当前没有活动连接。'}</p>
       {:else}
-        <div class="table-wrap scroll">
-          <table>
+        <div class="table-wrap scroll" bind:this={table} bind:clientHeight={tableHeight}
+          onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}>
+          <table class:windowed class:system={view === 'system'} aria-rowcount={rowCount + 1}
+            style:--row-height={rowHeight + 'px'}>
             <thead>
               <tr>
-                <th>主机</th>
-                <th>规则</th>
-                <th>链路</th>
-                <th>上行</th>
-                <th>下行</th>
-                <th>时长</th>
+                {#each view === 'system' ? ['进程', '目标', '协议', '本机端点', '规则 / 出口', '流量', '来源'] : ['主机', '规则', '链路', '上行', '下行', '时长'] as heading}
+                  <th>{heading}</th>
+                {/each}
               </tr>
             </thead>
             <tbody>
-              {#each filteredConns as c (c.id)}
-                <tr>
-                  <td class="host" title={c.metadata?.destinationIP ?? ''}>
-                    <span class="host-name">{c.metadata?.host || c.metadata?.destinationIP || '—'}</span>
-                    <span class="muted mono">:{c.metadata?.destinationPort ?? ''}</span>
-                  </td>
-                  <td class="rule-cell" title={`${c.rule ?? ''}${c.rulePayload ? ' ' + c.rulePayload : ''}`}>
-                    {#if c.rule}<span class="badge small">{c.rule}</span>{/if}
-                    {#if c.rulePayload}<span class="muted small ellipsis">{c.rulePayload}</span>{/if}
-                  </td>
-                  <td class="chain mono">
-                    {#if c.chains?.length}
-                      {@const leaf = exitNodeName(c.chains) ?? ''}
-                      {@const flagCode = detectCountryCode(leaf)}
-                      <span class="exit-chain">
-                        {#if flagCode}<Flag code={flagCode} size={13} shape="rect" />{/if}
-                        <span class="ellipsis" title={formatChainText(c.chains)}>{[...c.chains].reverse().map((ch) => stripFlagEmoji(ch)).join(' → ')}</span>
-                      </span>
-                    {:else}
-                      —
-                    {/if}
-                  </td>
-                  <td class="num">{formatBytes(c.upload ?? 0)}</td>
-                  <td class="num">{formatBytes(c.download ?? 0)}</td>
-                  <td class="num">{connAge(c)}</td>
-                </tr>
-              {/each}
+              {#if range.start}
+                <tr aria-hidden="true" style:height={range.start * rowHeight + 'px'}></tr>
+              {/if}
+              {#if view === 'system'}
+                {#each filteredSystemConnections.slice(range.start, range.end) as connection, index (range.start + index)}
+                  {@const matched = kernelMatch(connection)}
+                  {@const route = formatChainText(matched?.chains) || (matched ? '内核连接' : '未进入内核')}
+                  {@const remote = endpoint(connection.remoteIp, connection.remotePort)}
+                  {@const local = endpoint(connection.localIp, connection.localPort)}
+                  <tr aria-rowindex={range.start + index + 2}>
+                    <td title={connection.processName}>
+                      <div class="proc-cell">
+                        <strong>{connection.processName ?? 'PID ' + connection.processId}</strong>
+                        <span class="muted small num">PID {connection.processId}</span>
+                      </div>
+                    </td>
+                    <td class="host mono" title={remote}>{remote}</td>
+                    <td><span class="badge small">{connection.protocol ?? 'TCP'}</span></td>
+                    <td class="host mono" title={local}>{local}</td>
+                    <td class="rule-cell">
+                      {#if matched?.rule}<span class="badge small">{matched.rule}</span>{/if}
+                      <span class="muted small ellipsis" title={route}>{route}</span>
+                    </td>
+                    <td class="num">{matched ? formatBytes((matched.upload ?? 0) + (matched.download ?? 0)) : '—'}</td>
+                    <td class="muted small source-cell">{matched ? 'mihomo / Windows TCP' : (connection.source ?? 'Windows TCP')}</td>
+                  </tr>
+                {/each}
+              {:else}
+                {#each filteredConns.slice(range.start, range.end) as c, index (range.start + index)}
+                  <tr aria-rowindex={range.start + index + 2}>
+                    <td class="host" title={c.metadata?.destinationIP ?? ''}>
+                      <span class="host-name">{c.metadata?.host || c.metadata?.destinationIP || '—'}</span>
+                      <span class="muted mono">:{c.metadata?.destinationPort ?? ''}</span>
+                    </td>
+                    <td class="rule-cell" title={`${c.rule ?? ''}${c.rulePayload ? ' ' + c.rulePayload : ''}`}>
+                      {#if c.rule}<span class="badge small">{c.rule}</span>{/if}
+                      {#if c.rulePayload}<span class="muted small ellipsis">{c.rulePayload}</span>{/if}
+                    </td>
+                    <td class="chain mono">
+                      {#if c.chains?.length}
+                        {@const leaf = exitNodeName(c.chains) ?? ''}
+                        {@const flagCode = detectCountryCode(leaf)}
+                        <span class="exit-chain">
+                          {#if flagCode}<Flag code={flagCode} size={13} shape="rect" />{/if}
+                          <span class="ellipsis" title={formatChainText(c.chains)}>{[...c.chains].reverse().map((ch) => stripFlagEmoji(ch)).join(' → ')}</span>
+                        </span>
+                      {:else}
+                        —
+                      {/if}
+                    </td>
+                    <td class="num">{formatBytes(c.upload ?? 0)}</td>
+                    <td class="num">{formatBytes(c.download ?? 0)}</td>
+                    <td class="num">{connAge(c)}</td>
+                  </tr>
+                {/each}
+              {/if}
+              {#if range.end < rowCount}
+                <tr aria-hidden="true" style:height={(rowCount - range.end) * rowHeight + 'px'}></tr>
+              {/if}
             </tbody>
           </table>
         </div>
@@ -365,7 +361,7 @@
         <button type="button" class="sm" class:active={logPaused} onclick={() => (logPaused = !logPaused)}>
           <Icon name={logPaused ? 'play' : 'pause'} size={13} />{logPaused ? '继续滚动' : '暂停滚动'}
         </button>
-        <button type="button" class="sm" onclick={() => void manualRefreshLogs()} disabled={!kernelUp || refreshing}>
+        <button type="button" class="sm" onclick={manualRefresh} disabled={!kernelUp || refreshing}>
           <Icon name="refresh" size={13} class={refreshing ? 'spin' : ''} />刷新
         </button>
       </div>
@@ -479,7 +475,24 @@
     border: none;
     border-radius: var(--radius-inner);
     overflow-y: scroll;
+    overflow-anchor: none;
     scrollbar-gutter: stable;
+  }
+
+  .windowed {
+    table-layout: fixed;
+    min-width: 760px;
+  }
+
+  .windowed.system { min-width: 1020px; }
+  .windowed.system th:nth-child(3) { width: 76px; }
+  .windowed.system th:nth-child(6) { width: 112px; }
+  .windowed:not(.system) th:nth-child(n + 4) { width: 108px; }
+  .windowed tbody tr[aria-rowindex] { height: var(--row-height); }
+  .windowed td {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .table-wrap :global(th),
