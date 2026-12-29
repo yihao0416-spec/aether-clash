@@ -3,7 +3,13 @@
   import * as api from '../lib/ipc';
   import { partitionProfiles } from '../lib/ipc';
   import { store } from '../lib/store.svelte';
-  import { hasUsableVersion, isProxyEngaged, isProfileServing } from '../lib/profile-lifecycle';
+  import {
+    hasUsableVersion,
+    isProxyEngaged,
+    isProfileServing,
+    profileDisplayVersion,
+    hasActivePendingLocalUpdate,
+  } from '../lib/profile-lifecycle';
   import {
     formatBytes,
     formatUnixTime,
@@ -210,8 +216,8 @@
     if (!r.changed && !r.pending) {
       store.notify('info', '配置内容未变化，当前版本已是最新');
     } else if (r.pending) {
-      store.notify('ok', `${label}成功：已生成待应用版本 ${r.version ?? '—'}`, {
-        detail: '点击卡片即可应用该版本',
+      store.notify('ok', `${label}成功`, {
+        detail: `已同步最新配置（${r.version ?? '—'}），切换该配置时自动生效`,
       });
     } else {
       store.notify('ok', `${label}成功`, { detail: `版本 ${r.version ?? '—'}` });
@@ -426,7 +432,7 @@
         if (failCount === 0 && okCount > 0) {
           store.notify('ok', okCount === 1 ? '订阅更新成功' : `已更新 ${okCount} 个订阅`, {
             badges: activeBadges,
-            detail: '当前订阅已重新应用；未启用的订阅已更新待应用版本',
+            detail: others.length ? '当前订阅已刷新，其他订阅已同步最新信息' : '当前订阅已刷新并应用',
           });
         } else if (failCount > 0 && okCount > 0) {
           store.notify('info', `已更新 ${okCount} 个订阅，${failCount} 个失败`, {
@@ -547,9 +553,6 @@
   <header class="page-head">
     <h1>配置</h1>
     <span class="badge num">{myProfiles.length}</span>
-    {#if discoveredProfiles.length}
-      <span class="badge soft-warn num">待同步 {discoveredProfiles.length}</span>
-    {/if}
     <span class="spacer"></span>
     <div class="head-actions">
       <button
@@ -650,16 +653,17 @@
         {@const expDate = expireDate(p.meta.userinfo?.expire)}
         {@const isServing = isProfileServing(p, store.status)}
         {@const hasVersion = hasUsableVersion(p)}
-        {@const hasPendingUpdate = !!link?.pending_version && hasVersion}
-        {@const cardDisabled = (isServing && !hasPendingUpdate) || !hasVersion || !!store.busy || store.backendSwitching || !!busyCardId}
+        {@const hasActivePendingUpdate = hasActivePendingLocalUpdate(p, store.status)}
+        {@const displayVer = profileDisplayVersion(p)}
+        {@const cardDisabled = (isServing && !hasActivePendingUpdate) || !hasVersion || !!store.busy || store.backendSwitching || !!busyCardId}
         <article class="profile" class:active={p.meta.active} class:clickable={!cardDisabled}>
           <button
             type="button"
             class="card-hit"
             disabled={cardDisabled}
-            title={hasPendingUpdate ? `点击应用待启用版本 ${link?.pending_version ?? ''}` : !hasVersion ? '无可用配置版本，请刷新订阅或同步本地文件' : isServing ? (isProxyEngaged(store.status) ? '当前代理使用中' : '当前配置运行中（直连未开代理）') : p.meta.active ? '已选中，请点击电源键连接' : `点击切换到「${p.meta.name}」`}
-            aria-label={hasPendingUpdate ? `应用更新 ${p.meta.name}` : isServing ? `${p.meta.name} 当前使用中` : `启用订阅 ${p.meta.name}`}
-            onclick={() => (isServing && hasPendingUpdate ? reapply(p.meta.id) : activate(p.meta.id))}
+            title={hasActivePendingUpdate ? `点击应用新版本 ${link?.pending_version ?? ''}` : !hasVersion ? '无可用配置版本，请刷新订阅或同步本地文件' : isServing ? (isProxyEngaged(store.status) ? '当前代理使用中' : '当前配置运行中（直连未开代理）') : p.meta.active ? '已选中，请点击电源键连接' : `点击切换到「${p.meta.name}」`}
+            aria-label={hasActivePendingUpdate ? `应用更新 ${p.meta.name}` : isServing ? `${p.meta.name} 当前使用中` : `启用订阅 ${p.meta.name}`}
+            onclick={() => (hasActivePendingUpdate ? reapply(p.meta.id) : activate(p.meta.id))}
           ></button>
           <div class="p-head">
             <strong class="name" title={p.meta.name}>{p.meta.name}</strong>
@@ -673,12 +677,8 @@
                 {expDate}
               </span>
             {/if}
-            {#if p.queued_version}
-              <span class="badge tiny">待连接</span>
-            {:else if link?.pending_version && p.last_good}
-              <span class="badge soft-warn tiny" title={`新版本 ${link.pending_version} 待应用`}>有更新</span>
-            {:else if link?.pending_version}
-              <span class="badge tiny" title={`版本 ${link.pending_version} 待启用`}>待启用</span>
+            {#if hasActivePendingUpdate}
+              <span class="badge soft-warn tiny" title={`新版本 ${link?.pending_version ?? ''} 待应用`}>有更新</span>
             {:else if !hasVersion}
               <span class="badge soft-bad tiny" title="尚未生成可用配置版本，请刷新订阅或同步本地文件">无可用配置</span>
             {/if}
@@ -688,7 +688,9 @@
                 <Icon name="check" size={12} stroke={2.4} />
               </span>
             {:else if p.meta.active}
-              <span class="badge tiny" title="当前选中的配置，内核尚未运行">当前配置</span>
+              <span class="active-check idle" title="当前选中的配置（内核未运行）" aria-hidden="true">
+                <Icon name="check" size={12} stroke={2.4} />
+              </span>
             {/if}
           </div>
 
@@ -778,15 +780,15 @@
 
           {#if isExpanded}
             <div class="details-box">
-              {#if p.last_good}
+              {#if displayVer}
                 <div class="detail-line">
-                  <span class="faint">当前版</span>
-                  <span class="mono ellipsis" title={p.last_good}>{p.last_good}</span>
+                  <span class="faint">版本</span>
+                  <span class="mono ellipsis" title={displayVer}>{displayVer}</span>
                 </div>
               {/if}
-              {#if link?.pending_version}
+              {#if hasActivePendingUpdate && link?.pending_version}
                 <div class="detail-line">
-                  <span class="faint">待应用</span>
+                  <span class="faint">新版本</span>
                   <span class="mono ellipsis" title={link.pending_version}>{link.pending_version}</span>
                 </div>
               {/if}
@@ -820,10 +822,7 @@
         <span class="chev" class:open={discoveredOpen}><Icon name="chevron" size={13} /></span>
         <h2>本机 VPN 发现</h2>
       </button>
-      <span class="badge num {discoveredProfiles.length ? 'soft-warn' : ''}">{discoveredProfiles.length}</span>
-      {#if vpnReport?.detected_clients.length}
-        <span class="badge soft-ok clients-badge" title={`已识别 ${vpnReport.detected_clients.join('、')}`}><Icon name="check" size={11} /><span class="ellipsis">已识别 {vpnReport.detected_clients.join('、')}</span></span>
-      {/if}
+      <span class="badge num">{discoveredProfiles.length}</span>
       <span class="spacer"></span>
       <button type="button" class="sm ghost rescan-btn" onclick={() => scanVpn()} disabled={vpnScanning || !!store.busy}>
         <Icon name="refresh" size={13} class={vpnScanning ? 'spin' : ''} />{vpnScanning ? '扫描中…' : vpnReport ? '重新扫描' : '扫描'}
@@ -835,6 +834,9 @@
         <p class="hint" style="margin:0">
           点击上方「扫描」手动检测本机其他 Clash 兼容 VPN 的配置，不会自动扫描。「同步」仅加入上方「我的订阅」（不启动内核），「启用」会立即应用并启动内核；已导入的配置会一直保留在上方列表。
         </p>
+        {#if vpnReport?.detected_clients.length}
+          <span class="badge soft-ok clients-badge" title={`已识别 ${vpnReport.detected_clients.join('、')}`}><Icon name="check" size={11} /><span class="ellipsis">已识别 {vpnReport.detected_clients.join('、')}</span></span>
+        {/if}
         {#if vpnReport?.imported}<span class="badge soft-ok tiny">新发现 {vpnReport.imported}</span>{/if}
         {#if vpnReport?.updated}<span class="badge soft-ok tiny">已更新 {vpnReport.updated}</span>{/if}
         {#if vpnReport?.failed}<span class="badge soft-bad tiny">失败 {vpnReport.failed}</span>{/if}
@@ -1305,6 +1307,12 @@
     background: var(--primary);
     color: var(--on-primary);
     animation: pop-once 0.34s var(--ease-bounce);
+  }
+
+  .active-check.idle {
+    background: var(--primary-soft);
+    color: var(--primary);
+    animation: none;
   }
 
   .quota {

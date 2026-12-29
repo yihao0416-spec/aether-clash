@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   canProbeProxyEgress,
   createProfileActions,
+  hasActivePendingLocalUpdate,
   hasUsableVersion,
   isKernelServing,
   isKernelTransitioning,
@@ -11,6 +12,7 @@ import {
   kernelStatusText,
   pickDisplayProfile,
   pickKernelStartProfile,
+  profileDisplayVersion,
   proxySwitchActive,
 } from '../src/lib/profile-lifecycle.ts';
 import {
@@ -551,4 +553,89 @@ test('remembered switches are independent of current connectivity', () => {
   assert.equal(isProxyEngaged(offline), false);
   assert.equal(isProxyEngaged(statusOf('running', 'both')), true);
   assert.equal(hasUsableVersion(makeProfile({ queued_version: 'v0001' })), true);
+});
+
+test('profileDisplayVersion and hasActivePendingLocalUpdate hide staging noise for idle profiles', () => {
+  const running = statusOf('running', 'system_proxy', true);
+  const stopped = statusOf('stopped', 'direct', false);
+
+  assert.equal(
+    profileDisplayVersion(
+      makeProfile({
+        active_version: 'v0004',
+        last_good: 'v0003',
+        queued_version: 'v0002',
+        local_source: { source_path: 'a.yaml', pending_version: 'v0001', applied_version: null, adopted: true },
+        versions: ['v0001', 'v0005'],
+      }),
+    ),
+    'v0004',
+  );
+  assert.equal(
+    profileDisplayVersion(
+      makeProfile({
+        last_good: 'v0003',
+        queued_version: 'v0002',
+        versions: ['v0001', 'v0003'],
+      }),
+    ),
+    'v0003',
+  );
+  assert.equal(
+    profileDisplayVersion(
+      makeProfile({
+        queued_version: 'v0002',
+        local_source: { source_path: 'a.yaml', pending_version: 'v0001', applied_version: null, adopted: true },
+        versions: ['v0001', 'v0002'],
+      }),
+    ),
+    'v0002',
+  );
+  assert.equal(
+    profileDisplayVersion(
+      makeProfile({
+        local_source: { source_path: 'a.yaml', pending_version: 'v0001', applied_version: null, adopted: true },
+        versions: ['v0001'],
+      }),
+    ),
+    'v0001',
+  );
+  assert.equal(profileDisplayVersion(makeProfile({ versions: ['v0001', 'v0007'] })), 'v0007');
+  assert.equal(profileDisplayVersion(makeProfile({ versions: [] })), null);
+
+  // Newly synced inactive profile: must NOT show pending badge.
+  const syncedIdle = makeProfile({
+    meta: { active: false },
+    last_good: null,
+    local_source: { source_path: 'a.yaml', pending_version: 'v0001', applied_version: null, adopted: true },
+  });
+  assert.equal(hasActivePendingLocalUpdate(syncedIdle, running), false);
+  assert.equal(hasActivePendingLocalUpdate(syncedIdle, stopped), false);
+
+  // Previously-used inactive profile with pending update: must NOT show pending badge.
+  const usedInactive = makeProfile({
+    meta: { active: false },
+    last_good: 'v0001',
+    local_source: { source_path: 'a.yaml', pending_version: 'v0002', applied_version: 'v0001', adopted: true },
+  });
+  assert.equal(hasActivePendingLocalUpdate(usedInactive, running), false);
+
+  // Active profile while kernel is stopped: must NOT show pending badge.
+  const activeStopped = makeProfile({
+    meta: { active: true },
+    last_good: 'v0001',
+    local_source: { source_path: 'a.yaml', pending_version: 'v0002', applied_version: 'v0001', adopted: true },
+  });
+  assert.equal(hasActivePendingLocalUpdate(activeStopped, stopped), false);
+
+  // Active serving profile with same pending_version as last_good: must NOT show pending badge.
+  const activeSame = makeProfile({
+    meta: { active: true },
+    last_good: 'v0002',
+    local_source: { source_path: 'a.yaml', pending_version: 'v0002', applied_version: 'v0002', adopted: true },
+  });
+  assert.equal(hasActivePendingLocalUpdate(activeSame, running), false);
+
+  // Active serving profile with newer pending_version: SHOULD show update badge.
+  assert.equal(hasActivePendingLocalUpdate(activeStopped, running), true);
 });

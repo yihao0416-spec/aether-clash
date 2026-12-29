@@ -196,6 +196,37 @@ export function isProfileServing(p: ProfileSummary, status: CoreStatus | null | 
   return p.meta.active && isKernelServing(status);
 }
 
+/**
+ * Best human-facing version label for a profile card or details drawer.
+ * Falls back through active, last-good, queued, pending local, and newest version.
+ */
+export function profileDisplayVersion(p: ProfileSummary): string | null {
+  return (
+    p.active_version ??
+    p.last_good ??
+    p.queued_version ??
+    p.local_source?.pending_version ??
+    p.versions[p.versions.length - 1] ??
+    null
+  );
+}
+
+/**
+ * True only when the currently serving profile has a newer local-source version
+ * waiting to be applied on top of its running configuration.
+ */
+export function hasActivePendingLocalUpdate(
+  p: ProfileSummary,
+  status: CoreStatus | null | undefined,
+): boolean {
+  return (
+    isProfileServing(p, status) &&
+    !!p.local_source?.pending_version &&
+    hasUsableVersion(p) &&
+    p.local_source.pending_version !== p.last_good
+  );
+}
+
 export function createProfileActions(deps: ProfileActionDeps) {
   const makeId = deps.makeId ?? defaultMakeId;
 

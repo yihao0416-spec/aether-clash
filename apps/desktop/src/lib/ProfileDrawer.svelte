@@ -6,7 +6,15 @@
   import * as api from './ipc';
   import { partitionProfiles } from './ipc';
   import { store } from './store.svelte';
-  import { isKernelTransitioning, isProfileServing, isProxyEngaged, kernelStatusText, pickDisplayProfile } from './profile-lifecycle';
+  import {
+    isKernelTransitioning,
+    isProfileServing,
+    isProxyEngaged,
+    kernelStatusText,
+    pickDisplayProfile,
+    profileDisplayVersion,
+    hasActivePendingLocalUpdate,
+  } from './profile-lifecycle';
   import {
     formatBytes,
     formatAgo,
@@ -47,6 +55,8 @@
   let discoveredProfiles = $derived(partitioned.discovered);
   let active = $derived(pickDisplayProfile(myProfiles));
   let activeServing = $derived(active ? isProfileServing(active, store.status) : false);
+  let activeDisplayVer = $derived(active ? profileDisplayVersion(active) : null);
+  let activeHasPendingUpdate = $derived(active ? hasActivePendingLocalUpdate(active, store.status) : false);
   let proxyEngaged = $derived(isProxyEngaged(store.status));
   let activeSubtitle = $derived(
     !active
@@ -59,7 +69,7 @@
           ? isKernelTransitioning(store.status)
             ? `当前选中的订阅 · ${kernelStatusText(store.status)}`
             : '当前选中的订阅 · 内核未运行'
-          : '订阅预览（尚未启用）',
+          : '订阅预览 · 未启用',
   );
   let activeQuota = $derived(quotaOf(active?.meta.userinfo ?? null));
   let catalogStats = $derived.by(() => {
@@ -217,7 +227,7 @@
           {:else if active.meta.active}
             <span class="badge soft-warn">当前配置 · {isKernelTransitioning(store.status) ? kernelStatusText(store.status) : '内核未运行'}</span>
           {:else}
-            <span class="badge">配置预览（未启用）</span>
+            <span class="badge">未启用</span>
           {/if}
           <span class="badge">{active.meta.url ? '远程订阅' : active.local_source ? '本机同步' : '本地配置'}</span>
           {#if expDate}
@@ -333,9 +343,9 @@
         <div class="info-row">
           <span class="info-k">当前版本</span>
           <span class="info-v num">
-            <span class="nowrap">{active.active_version ?? active.last_good ?? '—'} · 共 {active.versions.length} 个版本</span>
-            {#if active.local_source?.pending_version}
-              <span class="badge soft-warn pending-pill">待应用 {active.local_source.pending_version}</span>
+            <span class="nowrap">{activeDisplayVer ?? '—'} · 共 {active.versions.length} 个版本</span>
+            {#if activeHasPendingUpdate && active.local_source?.pending_version}
+              <span class="badge soft-warn pending-pill">有更新 {active.local_source.pending_version}</span>
             {/if}
           </span>
         </div>
@@ -440,7 +450,7 @@
       <div class="empty-card">
         <span class="empty-icon"><Icon name="layers" size={22} /></span>
         <strong>还没有已同步的订阅</strong>
-        <span class="muted small">粘贴订阅链接导入，或从下方「本机 VPN 待同步」中选择同步。</span>
+        <span class="muted small">粘贴订阅链接导入，或从下方「本机 VPN 发现」中选择同步。</span>
       </div>
     {:else}
       <div class="sw-list">
@@ -487,7 +497,9 @@
                   <Icon name="check" size={13} stroke={2.4} class="pop-once" />
                 </span>
               {:else if p.meta.active}
-                <span class="badge tiny">未运行</span>
+                <span class="sw-check idle" title="当前选中的配置（内核未运行）" aria-hidden="true">
+                  <Icon name="check" size={13} stroke={2.4} />
+                </span>
               {/if}
             </div>
           </button>
@@ -504,7 +516,7 @@
           onclick={() => (discoveredOpen = !discoveredOpen)}
         >
           <span class="chev" class:open={discoveredOpen}><Icon name="chevron" size={12} /></span>
-          <span>本机 VPN 待同步（{discoveredProfiles.length}）</span>
+          <span>本机 VPN 发现（{discoveredProfiles.length}）</span>
         </button>
         {#if discoveredOpen}
           <div class="disc-list">
@@ -651,6 +663,11 @@
   }
 
   .sw-check.spinning {
+    background: var(--primary-soft);
+    color: var(--primary);
+  }
+
+  .sw-check.idle {
     background: var(--primary-soft);
     color: var(--primary);
   }
