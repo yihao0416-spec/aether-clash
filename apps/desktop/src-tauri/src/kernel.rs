@@ -2662,6 +2662,34 @@ impl KernelManager {
 }
 
 /// Removes the staging root on drop (success or failure).
+pub(crate) fn mirror_providers_into(
+    source: &Yaml,
+    root: &Path,
+    dir: &Path,
+) -> Result<serde_yaml::Mapping, String> {
+    let root = root.canonicalize().ok();
+    let mut providers = serde_yaml::Mapping::new();
+    if let Some(entries) = source.get("proxy-providers").and_then(Yaml::as_mapping) {
+        for (index, (key, provider)) in entries.iter().enumerate() {
+            let mut local = serde_yaml::Mapping::new();
+            if let Some(bytes) = crate::proxy_preview::provider_bytes(root.as_deref(), provider) {
+                let cache = format!("provider-{index}.yaml");
+                std::fs::write(dir.join(&cache), bytes).map_err(|error| error.to_string())?;
+                local.insert("type".into(), "file".into());
+                local.insert("path".into(), cache.into());
+            } else if let Some(payload) = provider.get("payload").filter(|value| value.is_sequence())
+            {
+                local.insert("type".into(), "inline".into());
+                local.insert("payload".into(), payload.clone());
+            } else {
+                continue;
+            }
+            providers.insert(key.clone(), Yaml::Mapping(local));
+        }
+    }
+    Ok(providers)
+}
+
 fn probe_config(source: &Yaml, root: &Path, dir: &Path, port: u16, secret: &str) -> Result<Yaml, String> {
     let mut config = serde_yaml::to_value(serde_json::json!({
         "external-controller": format!("127.0.0.1:{port}"), "secret": secret,
@@ -2673,25 +2701,7 @@ fn probe_config(source: &Yaml, root: &Path, dir: &Path, port: u16, secret: &str)
             config[key] = value.clone();
         }
     }
-    let root = root.canonicalize().ok();
-    let mut providers = serde_yaml::Mapping::new();
-    if let Some(entries) = source.get("proxy-providers").and_then(Yaml::as_mapping) {
-        for (index, (key, provider)) in entries.iter().enumerate() {
-            let mut local = serde_yaml::Mapping::new();
-            if let Some(bytes) = crate::proxy_preview::provider_bytes(root.as_deref(), provider) {
-                let cache = format!("provider-{index}.yaml");
-                std::fs::write(dir.join(&cache), bytes).map_err(|error| error.to_string())?;
-                local.insert("type".into(), "file".into());
-                local.insert("path".into(), cache.into());
-            } else if let Some(payload) = provider.get("payload").filter(|value| value.is_sequence()) {
-                local.insert("type".into(), "inline".into());
-                local.insert("payload".into(), payload.clone());
-            } else {
-                continue;
-            }
-            providers.insert(key.clone(), Yaml::Mapping(local));
-        }
-    }
+    let providers = mirror_providers_into(source, root, dir)?;
     if !providers.is_empty() {
         let mut group = serde_yaml::Mapping::new();
         group.insert("name".into(), format!("probe-{port}").into());
@@ -2701,6 +2711,83 @@ fn probe_config(source: &Yaml, root: &Path, dir: &Path, port: u16, secret: &str)
         config["proxy-groups"] = Yaml::Sequence(vec![Yaml::Mapping(group)]);
     }
     Ok(config)
+}
+
+/// Self-cleaning isolated mihomo child used by independent-channel bandwidth
+/// tests. Dropping it terminates the process (and Job Object) and removes its
+/// temporary runtime directory.
+pub(crate) struct EphemeralKernel {
+    _process: KernelProcess,
+    _cleanup: StagingCleanup,
+    pub mixed_port: u16,
+    pub controller_port: u16,
+    pub secret: String,
+}
+
+impl EphemeralKernel {
+    pub fn client(&self, timeout: Duration) -> Result<ControllerClient, String> {
+        ControllerClient::new(self.controller_port, &self.secret, timeout)
+            .map_err(|error| error.to_string())
+    }
+}
+
+impl KernelManager {
+    /// Allocate a fresh ACL-restricted temp dir under `runtime/speedtest-*`,
+    /// start an isolated mihomo instance on `mixed_port` + `controller_port`,
+    /// and wait until both controller and mixed port are ready.
+    pub(crate) fn spawn_ephemeral_speedtest(
+        &self,
+        dir: &Path,
+        config: &Yaml,
+        mixed_port: u16,
+        controller_port: u16,
+        secret: &str,
+    ) -> Result<EphemeralKernel, String> {
+        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+        let cleanup = StagingCleanup(dir.to_path_buf());
+        aether_sys::restrict_dir_to_current_user(dir)?;
+        let path = dir.join("config.yaml");
+        let yaml = serde_yaml::to_string(config).map_err(|_| "无法生成独立测速配置")?;
+        std::fs::write(&path, yaml).map_err(|error| error.to_string())?;
+        let mut proc = self.spawn_process(dir, &path, controller_port, secret)?;
+        self.wait_version(&mut proc)
+            .map_err(|_| "无法启动独立测速通道，请检查节点配置和内核文件".to_string())?;
+        Self::wait_initialization(
+            controller_port,
+            secret,
+            Duration::from_secs(6),
+            || proc.is_alive(),
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], mixed_port));
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if !proc.is_alive() {
+                return Err("独立测速通道启动后意外退出".to_string());
+            }
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !ready {
+            return Err("独立测速通道本地端口未就绪".to_string());
+        }
+        Ok(EphemeralKernel {
+            _process: proc,
+            _cleanup: cleanup,
+            mixed_port,
+            controller_port,
+            secret: secret.to_string(),
+        })
+    }
+
+    pub(crate) fn new_speedtest_dir(&self) -> PathBuf {
+        self.data_root
+            .join("runtime")
+            .join(format!("speedtest-{}", new_session_id()))
+    }
 }
 
 struct StagingCleanup(PathBuf);

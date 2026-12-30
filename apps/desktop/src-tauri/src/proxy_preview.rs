@@ -33,7 +33,7 @@ pub fn load(workflow: &Workflow, id: &str) -> Result<ProxyPreview, String> {
     Ok(preview)
 }
 
-fn load_config(workflow: &Workflow, id: &str) -> Result<(String, Value), String> {
+pub(crate) fn load_config(workflow: &Workflow, id: &str) -> Result<(String, Value), String> {
     ProfileManager::validate_id(id).map_err(|error| error.to_string())?;
     let store = workflow.store_for(id);
     let pending = workflow.queued_version(id)

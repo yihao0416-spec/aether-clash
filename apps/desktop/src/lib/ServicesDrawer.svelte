@@ -6,6 +6,7 @@
   import { store } from './store.svelte';
   import { detectCountryCode, stripFlagEmoji } from './flags';
   import { delayClass } from './format';
+  import { formatSpeed } from './speedtest';
   import {
     MAX_PINNED_SERVICES,
     resolveAllServices,
@@ -34,6 +35,7 @@
     store.serviceBatchTesting ||
       (visible.length > 0 && visible.some((s) => store.serviceTestingIds[s.id])),
   );
+  let latestSpeed = $derived(store.speedTestHistory[0] ?? null);
 
   let exitFlagCode = $derived.by(() => {
     if (store.egress?.country_code) return store.egress.country_code.toUpperCase();
@@ -101,6 +103,15 @@
       <button
         type="button"
         class="pill-ico"
+        title="上下行带宽测速（独立通道）"
+        aria-label="上下行带宽测速"
+        onclick={() => store.openDrawer({ kind: 'speedtest', targetKind: 'current_exit' })}
+      >
+        <Icon name="gauge" size={15} />
+      </button>
+      <button
+        type="button"
+        class="pill-ico"
         title="检测全部服务"
         aria-label="检测全部服务"
         disabled={!kernelRunning || !probeTarget || testingAll}
@@ -123,6 +134,27 @@
   {/snippet}
 
   {#if !manageMode}
+    <button
+      type="button"
+      class="bw-entry"
+      onclick={() => store.openDrawer({ kind: 'speedtest', targetKind: 'current_exit' })}
+    >
+      <span class="bw-ico" aria-hidden="true">
+        <Icon name="gauge" size={16} />
+      </span>
+      <span class="bw-main">
+        <strong>上下行带宽测速</strong>
+        <span class="muted small ellipsis">
+          {#if latestSpeed}
+            上次：↓ {formatSpeed(latestSpeed.downAvgBps, store.speedTestPrefs.unit)} · ↑ {formatSpeed(latestSpeed.upAvgBps, store.speedTestPrefs.unit)}
+          {:else}
+            独立通道 · 当前出口或指定节点
+          {/if}
+        </span>
+      </span>
+      <Icon name="chevron-right" size={14} />
+    </button>
+
     {#if !kernelRunning || !probeTarget}
       <div class="svc-notice">
         <Icon name="info" size={14} />
@@ -312,6 +344,52 @@
     background: var(--primary);
     color: var(--on-primary);
     filter: brightness(0.95);
+  }
+
+  .bw-entry {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+    border-radius: 14px;
+    background: var(--card-2);
+    border: 1px solid var(--line);
+    color: var(--text);
+    text-align: left;
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+
+  .bw-entry:hover:not(:disabled) {
+    background: var(--card-hover);
+    border-color: var(--primary-ring);
+  }
+
+  .bw-ico {
+    width: 34px;
+    height: 34px;
+    border-radius: 11px;
+    background: var(--primary-soft);
+    color: var(--primary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+
+  .bw-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .bw-main strong {
+    font-size: calc(13px * var(--ui-scale));
+    font-weight: 650;
+    color: var(--text-strong);
   }
 
   .svc-notice {

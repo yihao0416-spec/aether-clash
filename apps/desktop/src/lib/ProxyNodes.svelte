@@ -153,22 +153,39 @@
           {@const ms = store.proxyDelays[member]}
           {@const testing = list.testing.has(member)}
           {@const delay = ms < 0 ? '超时' : `${ms} ms`}
-          <button
-            type="button"
-            class="node-test {ms < 0 ? 'delay-bad' : delayClass(ms)}"
-            title={ms === undefined ? '单节点测速' : `${delay} · 点击重新测速`}
-            aria-label={ms === undefined ? `测速 ${member}` : `${member} 延迟 ${delay}，点击重新测速`}
-            disabled={testing || list.testingAll}
-            onclick={() => list.test([member])}
-          >
-            {#if testing}
-              <Icon name="refresh" size={12} class="spin" />
-            {:else if ms === undefined}
-              <Icon name="zap" size={13} />
-            {:else}
-              <span class="num">{delay}</span>
-            {/if}
-          </button>
+          <span class="node-actions">
+            <button
+              type="button"
+              class="node-bw"
+              title="独立通道带宽测速（不切换当前节点）"
+              aria-label={`带宽测速 ${member}`}
+              onclick={() =>
+                store.openDrawer({
+                  kind: 'speedtest',
+                  targetKind: 'node',
+                  nodeName: member,
+                  profileId: running ? null : store.proxyPreviewId,
+                })}
+            >
+              <Icon name="gauge" size={12} />
+            </button>
+            <button
+              type="button"
+              class="node-test {ms < 0 ? 'delay-bad' : delayClass(ms)}"
+              title={ms === undefined ? '单节点测速' : `${delay} · 点击重新测速`}
+              aria-label={ms === undefined ? `测速 ${member}` : `${member} 延迟 ${delay}，点击重新测速`}
+              disabled={testing || list.testingAll}
+              onclick={() => list.test([member])}
+            >
+              {#if testing}
+                <Icon name="refresh" size={12} class="spin" />
+              {:else if ms === undefined}
+                <Icon name="zap" size={13} />
+              {:else}
+                <span class="num">{delay}</span>
+              {/if}
+            </button>
+          </span>
         {:else if isGroup}
           <span class="node-kind">策略组</span>
         {/if}
@@ -384,6 +401,41 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .node-actions {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+  }
+
+  .node-bw {
+    flex: none;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--muted);
+    opacity: 0.72;
+    cursor: pointer;
+    transition: opacity 0.14s ease, color 0.14s ease, background 0.14s ease;
+  }
+
+  .node:hover .node-bw,
+  .node-bw:focus-visible {
+    opacity: 1;
+  }
+
+  .node-bw:hover:not(:disabled) {
+    color: var(--primary);
+    background: var(--primary-soft);
+    opacity: 1;
   }
 
   /* Latency read-out doubles as the single-node speed-test button: the quiet

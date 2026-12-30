@@ -2247,6 +2247,34 @@ pub fn reset_traffic_stats(state: tauri::State<'_, AppState>) -> Result<(), Stri
     state.stats.reset()
 }
 
+// ---------------------------------------------------------------------------
+// Independent-channel bandwidth speed test
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn speedtest_status(state: tauri::State<'_, AppState>) -> crate::speedtest::SpeedTestSnapshot {
+    state.speedtest.snapshot()
+}
+
+#[tauri::command]
+pub fn speedtest_cancel(state: tauri::State<'_, AppState>) {
+    state.speedtest.cancel();
+}
+
+#[tauri::command]
+pub fn speedtest_start(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    request: crate::speedtest::SpeedTestRequest,
+) -> Result<crate::speedtest::SpeedTestSnapshot, String> {
+    let workflow = std::sync::Arc::clone(&state.workflow);
+    let emit_app = app.clone();
+    let emit = std::sync::Arc::new(move |snap: crate::speedtest::SpeedTestSnapshot| {
+        let _ = emit_app.emit("aether://speedtest-progress", snap);
+    });
+    state.speedtest.start(workflow, request, emit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

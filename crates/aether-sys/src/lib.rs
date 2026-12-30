@@ -131,6 +131,63 @@ fn route_probe_ipv4() -> Option<std::net::Ipv4Addr> {
     }
 }
 
+/// Adapter candidate used to pick the real internet-facing physical NIC so an
+/// isolated speedtest kernel can bypass an active TUN adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AdapterCandidate {
+    index: u32,
+    adapter_type: u32,
+    ipv4: std::net::Ipv4Addr,
+    has_real_gateway: bool,
+}
+
+#[cfg(any(windows, test))]
+const ETHERNET_TYPE: u32 = 6;
+#[cfg(any(windows, test))]
+const WIFI_TYPE: u32 = 71;
+
+/// Choose the most plausible real internet-facing adapter index:
+/// 1) wired/Wi-Fi + real gateway + private IPv4
+/// 2) wired/Wi-Fi + real gateway
+/// 3) any non-virtual adapter + real gateway
+/// 4) wired/Wi-Fi + private IPv4 (fallback when gateway info is absent)
+#[cfg(any(windows, test))]
+fn select_physical_adapter_index(rows: &[AdapterCandidate]) -> Option<u32> {
+    let real = |r: &&AdapterCandidate| {
+        !r.ipv4.is_loopback() && !r.ipv4.is_unspecified() && !is_virtual_ipv4(r.ipv4)
+    };
+    let wired = |r: &&AdapterCandidate| r.adapter_type == ETHERNET_TYPE || r.adapter_type == WIFI_TYPE;
+    rows.iter()
+        .find(|r| r.has_real_gateway && wired(r) && real(r) && is_private_lan_ipv4(r.ipv4))
+        .or_else(|| rows.iter().find(|r| r.has_real_gateway && wired(r) && real(r)))
+        .or_else(|| rows.iter().find(|r| r.has_real_gateway && real(r)))
+        .or_else(|| rows.iter().find(|r| wired(r) && real(r) && is_private_lan_ipv4(r.ipv4)))
+        .map(|r| r.index)
+}
+
+/// Alias of the real physical network interface (e.g. `WLAN`, `以太网`) for
+/// binding an ephemeral speedtest kernel outside an active TUN route.
+pub fn physical_interface_name() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let candidates: Vec<AdapterCandidate> = win_ffi::adapter_ipv4_rows()
+            .into_iter()
+            .map(|r| AdapterCandidate {
+                index: r.index,
+                adapter_type: r.adapter_type,
+                ipv4: r.ipv4,
+                has_real_gateway: r.has_real_gateway,
+            })
+            .collect();
+        let idx = select_physical_adapter_index(&candidates)?;
+        win_ffi::interface_alias_by_index(idx)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// IPv4 of a real (non-virtual) adapter, preferring Ethernet / Wi-Fi and a
 /// private address. The virtual ranges above are never returned.
 fn physical_lan_ipv4() -> Option<std::net::Ipv4Addr> {
@@ -831,6 +888,60 @@ mod tests {
                 !is_virtual_ipv4(v4),
                 "a virtual/fake-ip address must never be reported as the LAN IP: {ip}"
             );
+        }
+    }
+
+    #[test]
+    fn select_physical_adapter_prefers_gateway_physical_over_wsl_and_tun() {
+        use std::net::Ipv4Addr;
+        let rows = [
+            // vEthernet (WSL): private IP, wired type, no gateway.
+            AdapterCandidate {
+                index: 57,
+                adapter_type: ETHERNET_TYPE,
+                ipv4: Ipv4Addr::new(172, 29, 112, 1),
+                has_real_gateway: false,
+            },
+            // vEthernet (Default Switch): private IP, wired type, no gateway.
+            AdapterCandidate {
+                index: 8,
+                adapter_type: ETHERNET_TYPE,
+                ipv4: Ipv4Addr::new(172, 19, 160, 1),
+                has_real_gateway: false,
+            },
+            // Meta TUN adapter: fake-ip pool.
+            AdapterCandidate {
+                index: 67,
+                adapter_type: 53,
+                ipv4: Ipv4Addr::new(198, 18, 0, 1),
+                has_real_gateway: false,
+            },
+            // Real WLAN adapter with gateway.
+            AdapterCandidate {
+                index: 28,
+                adapter_type: WIFI_TYPE,
+                ipv4: Ipv4Addr::new(192, 168, 9, 129),
+                has_real_gateway: true,
+            },
+            // Unplugged Ethernet with APIPA.
+            AdapterCandidate {
+                index: 30,
+                adapter_type: ETHERNET_TYPE,
+                ipv4: Ipv4Addr::new(169, 254, 200, 242),
+                has_real_gateway: false,
+            },
+        ];
+        assert_eq!(select_physical_adapter_index(&rows), Some(28));
+        // When only a gateway-less wired private adapter exists, fall back cleanly.
+        assert_eq!(select_physical_adapter_index(&rows[..2]), Some(57));
+        // Virtual-only adapters never get selected.
+        assert_eq!(select_physical_adapter_index(&rows[2..3]), None);
+    }
+
+    #[test]
+    fn physical_interface_name_is_valid_or_none() {
+        if let Some(name) = physical_interface_name() {
+            assert!(!name.trim().is_empty());
         }
     }
 

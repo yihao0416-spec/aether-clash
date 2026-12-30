@@ -158,6 +158,11 @@
     <path d="m15 4 4 4-4 4" />
     <path d="M20 16H5" />
     <path d="m9 12-4 4 4 4" />
+  {:else if name === 'gauge'}
+    <path d="M12 14l4-4" />
+    <circle cx="12" cy="14" r="1.4" fill="currentColor" stroke="none" />
+    <path d="M3.34 17A9.5 9.5 0 1 1 20.66 17" />
+    <path d="M6.5 17h.01M17.5 17h.01" />
   {:else if name === 'route'}
     <circle cx="6" cy="18" r="2.2" />
     <circle cx="18" cy="6" r="2.2" />

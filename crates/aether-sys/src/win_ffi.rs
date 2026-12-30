@@ -398,6 +398,12 @@ pub struct IP_ADAPTER_INFO {
 #[link(name = "iphlpapi")]
 extern "system" {
     pub fn GetAdaptersInfo(adapter_info: *mut IP_ADAPTER_INFO, size_pointer: *mut DWORD) -> DWORD;
+    fn ConvertInterfaceIndexToLuid(interface_index: DWORD, interface_luid: *mut u64) -> DWORD;
+    fn ConvertInterfaceLuidToAlias(
+        interface_luid: *const u64,
+        interface_alias: *mut u16,
+        length: usize,
+    ) -> DWORD;
     fn GetExtendedTcpTable(
         table: *mut core::ffi::c_void,
         size: *mut DWORD,
@@ -656,10 +662,27 @@ mod layout_tests {
     }
 }
 
-/// `(adapter type, IPv4)` for every address of every non-loopback adapter, in
-/// adapter order. Empty when the enumeration is unavailable.
-pub fn adapter_ipv4_addresses() -> Vec<(u32, std::net::Ipv4Addr)> {
-    let mut out: Vec<(u32, std::net::Ipv4Addr)> = Vec::new();
+/// One IPv4 row from `GetAdaptersInfo`, including its adapter index and
+/// whether the adapter carries a non-virtual IPv4 default gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdapterInfoRow {
+    pub index: u32,
+    pub adapter_type: u32,
+    pub ipv4: std::net::Ipv4Addr,
+    pub has_real_gateway: bool,
+}
+
+fn is_virtual_gateway(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    (a == 198 && (b == 18 || b == 19))
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 169 && b == 254)
+}
+
+/// Enumerate IPv4 addresses of non-loopback adapters together with their
+/// interface index and default-gateway flag.
+pub fn adapter_ipv4_rows() -> Vec<AdapterInfoRow> {
+    let mut out: Vec<AdapterInfoRow> = Vec::new();
     let mut size: DWORD = 0;
     // First call only reports the required buffer size.
     let rc = unsafe { GetAdaptersInfo(std::ptr::null_mut(), &mut size) };
@@ -682,13 +705,32 @@ pub fn adapter_ipv4_addresses() -> Vec<(u32, std::net::Ipv4Addr)> {
         adapters += 1;
         let info = unsafe { &*adapter };
         if info.adapter_type != IF_TYPE_SOFTWARE_LOOPBACK {
+            let mut has_real_gateway = false;
+            let mut gw: *const IP_ADDR_STRING = &info.gateway_list;
+            let mut gw_hops = 0usize;
+            while !gw.is_null() && gw_hops < 16 {
+                gw_hops += 1;
+                let entry = unsafe { &*gw };
+                if let Some(ip) = parse_ascii_ipv4(&entry.ip_address) {
+                    if !ip.is_loopback() && !ip.is_unspecified() && !is_virtual_gateway(ip) {
+                        has_real_gateway = true;
+                        break;
+                    }
+                }
+                gw = entry.next;
+            }
             let mut node: *const IP_ADDR_STRING = &info.ip_address_list;
             let mut hops = 0usize;
             while !node.is_null() && hops < 16 {
                 hops += 1;
                 let entry = unsafe { &*node };
                 if let Some(ip) = parse_ascii_ipv4(&entry.ip_address) {
-                    out.push((info.adapter_type, ip));
+                    out.push(AdapterInfoRow {
+                        index: info.index,
+                        adapter_type: info.adapter_type,
+                        ipv4: ip,
+                        has_real_gateway,
+                    });
                 }
                 node = entry.next;
             }
@@ -696,6 +738,34 @@ pub fn adapter_ipv4_addresses() -> Vec<(u32, std::net::Ipv4Addr)> {
         adapter = info.next;
     }
     out
+}
+
+/// `(adapter type, IPv4)` for every address of every non-loopback adapter, in
+/// adapter order. Empty when the enumeration is unavailable.
+pub fn adapter_ipv4_addresses() -> Vec<(u32, std::net::Ipv4Addr)> {
+    adapter_ipv4_rows()
+        .into_iter()
+        .map(|row| (row.adapter_type, row.ipv4))
+        .collect()
+}
+
+/// Resolve a Windows network interface alias (e.g. `WLAN`, `以太网`) from its
+/// `IfIndex` via `ConvertInterfaceIndexToLuid` + `ConvertInterfaceLuidToAlias`.
+pub fn interface_alias_by_index(index: u32) -> Option<String> {
+    let mut luid: u64 = 0;
+    let rc = unsafe { ConvertInterfaceIndexToLuid(index, &mut luid) };
+    if rc != ERROR_SUCCESS as DWORD {
+        return None;
+    }
+    let mut buf = [0u16; 257];
+    let rc = unsafe { ConvertInterfaceLuidToAlias(&luid, buf.as_mut_ptr(), buf.len()) };
+    if rc != ERROR_SUCCESS as DWORD {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let alias = String::from_utf16_lossy(&buf[..len]);
+    let trimmed = alias.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// Working-set (RSS) of a process in bytes. `pid = None` → the current process.

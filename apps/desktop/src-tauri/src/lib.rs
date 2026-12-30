@@ -27,6 +27,7 @@ pub mod obs;
 pub mod paths;
 pub mod prefs;
 mod proxy_preview;
+pub mod speedtest;
 pub mod traffic_stats;
 pub mod tun_config;
 mod update_archive;
@@ -140,6 +141,8 @@ pub struct AppState {
     pub prefs: Mutex<prefs::AppPrefs>,
     /// Long-lived traffic statistics (`<data_root>/traffic_stats.json`).
     pub stats: Arc<traffic_stats::TrafficStats>,
+    /// Independent-channel bandwidth speed test manager.
+    pub speedtest: Arc<speedtest::SpeedTestManager>,
     /// In-app self-updater checking GitHub Releases (`AetherClash-win-x64.zip`).
     pub app_updater: Arc<app_update::AppUpdater>,
     /// Latest moved/resized main window bounds waiting for debounced persistence.
@@ -172,6 +175,7 @@ impl AppState {
         km.load_saved_selections(loaded_prefs.selected_proxies.clone());
         let workflow = Arc::new(Workflow::new(data_root.clone(), km).with_manual_start());
         let stats = Arc::new(traffic_stats::TrafficStats::open(&data_root));
+        let speedtest = Arc::new(speedtest::SpeedTestManager::new());
         let install_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(std::path::PathBuf::from))
@@ -197,6 +201,7 @@ impl AppState {
             collectors: obs::CollectorHandle::new(),
             prefs: Mutex::new(loaded_prefs),
             stats,
+            speedtest,
             app_updater,
             pending_main_bounds: Mutex::new(None),
             bounds_seq: AtomicU64::new(0),
@@ -1856,6 +1861,7 @@ pub(crate) fn request_quit(app: &AppHandle, exit_code: i32) {
     std::thread::spawn(move || {
         if let Some(state) = handle.try_state::<AppState>() {
             crate::flush_main_window_bounds(&state);
+            state.speedtest.cancel();
             modes::shutdown(&state);
             if let Err(e) = state.stats.flush_if_due(true) {
                 eprintln!("traffic stats flush on exit: {e}");
@@ -2010,6 +2016,9 @@ pub fn run() {
             commands::egress_ip_info,
             commands::traffic_stats,
             commands::reset_traffic_stats,
+            commands::speedtest_start,
+            commands::speedtest_cancel,
+            commands::speedtest_status,
         ])
         .setup(move |app| {
             let state = app.state::<AppState>();
@@ -2564,6 +2573,7 @@ mod obs_collector_attach_tests {
                 collectors: obs::CollectorHandle::new(),
                 prefs: Mutex::new(prefs::AppPrefs::default()),
                 stats,
+                speedtest: Arc::new(speedtest::SpeedTestManager::new()),
                 app_updater: Arc::new(app_update::AppUpdater::new(
                     root.path().to_path_buf(),
                     root.path().join("install"),

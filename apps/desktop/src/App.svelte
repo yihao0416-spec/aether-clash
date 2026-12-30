@@ -25,6 +25,14 @@
     settings: () => import('./views/Settings.svelte'),
   };
 
+  const drawers = {
+    proxies: () => import('./lib/ProxyDrawer.svelte'),
+    profiles: () => import('./lib/ProfileDrawer.svelte'),
+    services: () => import('./lib/ServicesDrawer.svelte'),
+    memory: () => import('./lib/MemoryDrawer.svelte'),
+    speedtest: () => import('./lib/SpeedTestDrawer.svelte'),
+  };
+
   const NAV: { id: Tab; label: string; icon: string }[] = [
     { id: 'dashboard', label: '仪表盘', icon: 'dashboard' },
     { id: 'proxies', label: '代理', icon: 'globe' },
@@ -83,6 +91,9 @@
       void store.refreshStatus();
       void store.refreshPrefs();
     });
+    const unlistenSpeedTest = listen<api.SpeedTestSnapshot>('aether://speedtest-progress', (e) =>
+      store.applySpeedTestSnapshot(e.payload),
+    );
     return () => {
       disposed = true;
       store.stopPolling();
@@ -92,6 +103,7 @@
       void unlistenMetadata.then((off) => off());
       void unlistenTraffic.then((off) => off());
       void unlistenState.then((off) => off());
+      void unlistenSpeedTest.then((off) => off());
     };
   });
 
@@ -470,6 +482,22 @@
         </button>
       </div>
     </div>
+  {/if}
+
+  {#if store.drawer}
+    {@const drawer = store.drawer}
+    {#await drawers[drawer.kind]() then panel}
+      <panel.default
+        focusGroup={drawer.kind === 'proxies' ? drawer.group : undefined}
+        mode={drawer.kind === 'profiles' ? drawer.mode : undefined}
+        targetKind={drawer.kind === 'speedtest' ? drawer.targetKind : undefined}
+        nodeName={drawer.kind === 'speedtest' ? drawer.nodeName : undefined}
+        profileId={drawer.kind === 'speedtest' ? drawer.profileId : undefined}
+        onclose={() => store.closeDrawer()}
+      />
+    {:catch}
+      <button type="button" class="err" onclick={() => store.closeDrawer()}>面板加载失败，点击关闭</button>
+    {/await}
   {/if}
 
   {#if store.updateModalOpen}

@@ -41,12 +41,6 @@ import { exitNodeName } from '../lib/outbound-chain';
   import type { RuleMode, ConnectionEntry } from '../lib/ipc';
 
   const RULE_MODES: RuleMode[] = ['rule', 'global', 'direct'];
-  const drawers = {
-    proxies: () => import('../lib/ProxyDrawer.svelte'),
-    profiles: () => import('../lib/ProfileDrawer.svelte'),
-    services: () => import('../lib/ServicesDrawer.svelte'),
-    memory: () => import('../lib/MemoryDrawer.svelte'),
-  };
 
   let pinnedServices = $derived(store.pinnedServices);
   let serviceTesting = $derived(
@@ -1333,6 +1327,15 @@ import { exitNodeName } from '../lib/outbound-chain';
             <button
               type="button"
               class="round-btn sm"
+              title="上下行带宽测速（独立通道）"
+              aria-label="上下行带宽测速"
+              onclick={() => store.openDrawer({ kind: 'speedtest', targetKind: 'current_exit' })}
+            >
+              <Icon name="gauge" size={13} />
+            </button>
+            <button
+              type="button"
+              class="round-btn sm"
               title="重新测速"
               aria-label="重新测速"
               disabled={serviceTesting || !kernelRunning || !probeTarget}
@@ -1849,6 +1852,16 @@ import { exitNodeName } from '../lib/outbound-chain';
             <span class="label">快捷操作</span>
           </div>
           <div class="quick-actions">
+            <button
+              type="button"
+              class="qa-btn"
+              onclick={() => store.openDrawer({ kind: 'speedtest', targetKind: 'current_exit' })}
+            >
+              <span class="qa-ico"><Icon name="gauge" size={13} /></span>
+              <span>带宽测速</span>
+              <span class="spacer"></span>
+              <span class="qa-arr"><Icon name="chevron-right" size={13} /></span>
+            </button>
             <button type="button" class="qa-btn" onclick={refreshProfile} disabled={!activeProfile}>
               <span class="qa-ico"><Icon name="refresh" size={13} /></span>
               <span>刷新订阅</span>
@@ -2002,19 +2015,6 @@ import { exitNodeName } from '../lib/outbound-chain';
       <Icon name="dashboard" size={13} />
       <span>{ghostLabel}</span>
     </div>
-  {/if}
-
-  {#if store.drawer}
-    {@const drawer = store.drawer}
-    {#await drawers[drawer.kind]() then panel}
-      <panel.default
-        focusGroup={drawer.kind === 'proxies' ? drawer.group : undefined}
-        mode={drawer.kind === 'profiles' ? drawer.mode : undefined}
-        onclose={() => store.closeDrawer()}
-      />
-    {:catch}
-      <button type="button" class="err" onclick={() => store.closeDrawer()}>面板加载失败，点击关闭</button>
-    {/await}
   {/if}
 </div>
 

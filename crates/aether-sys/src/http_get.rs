@@ -6,6 +6,31 @@
 /// Default body cap for subscription-style responses.
 pub const MAX_SUBSCRIPTION_BODY: usize = 32 * 1024 * 1024;
 
+/// Validate that `url` is a syntactically valid `http://` or `https://` URL
+/// without leaking userinfo/query in error text.
+pub fn validate_http_url(url: &str) -> Result<(), String> {
+    split_url(url).map(|_| ())
+}
+
+/// Deterministic incompressible 64 KiB buffer for upload bandwidth tests.
+#[cfg(windows)]
+fn random_chunk_64k() -> &'static [u8] {
+    static CHUNK: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    CHUNK
+        .get_or_init(|| {
+            let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+            let mut buf = vec![0u8; 64 * 1024];
+            for chunk in buf.chunks_exact_mut(8) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                chunk.copy_from_slice(&state.to_le_bytes());
+            }
+            buf
+        })
+        .as_slice()
+}
+
 /// Split `http(s)://[userinfo@]host[:port][/path][?query][#fragment]` into
 /// `(scheme_secure, connect_host, port, object_name)`.
 ///
@@ -213,6 +238,12 @@ mod imp {
             buffer: *mut core::ffi::c_void,
             to_read: DWORD,
             read: *mut DWORD,
+        ) -> BOOL;
+        fn WinHttpWriteData(
+            request: HINTERNET,
+            buffer: *const core::ffi::c_void,
+            to_write: DWORD,
+            written: *mut DWORD,
         ) -> BOOL;
         fn WinHttpCloseHandle(handle: HINTERNET) -> BOOL;
         fn GetLastError() -> DWORD;
@@ -500,6 +531,387 @@ mod imp {
         unsafe { WinHttpCloseHandle(session) };
         result
     }
+
+    fn open_session(timeout_ms: u32, access: ProxyAccess<'_>) -> Result<HINTERNET, String> {
+        let agent = wide("AetherClash/0.1");
+        let session = match access {
+            ProxyAccess::Named(p) => {
+                let proxy_w = wide(p);
+                unsafe {
+                    WinHttpOpen(
+                        agent.as_ptr(),
+                        WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                        proxy_w.as_ptr(),
+                        ptr::null(),
+                        0,
+                    )
+                }
+            }
+            ProxyAccess::Automatic => unsafe {
+                WinHttpOpen(
+                    agent.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                )
+            },
+            ProxyAccess::Direct => unsafe {
+                WinHttpOpen(
+                    agent.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_NO_PROXY,
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                )
+            },
+        };
+        if session.is_null() {
+            return Err(format!("WinHttpOpen failed ({})", unsafe {
+                GetLastError()
+            }));
+        }
+        let t = timeout_ms;
+        unsafe {
+            WinHttpSetOption(
+                session,
+                WINHTTP_OPTION_RESOLVE_TIMEOUT,
+                (&t as *const u32) as *mut _,
+                4,
+            );
+            WinHttpSetOption(
+                session,
+                WINHTTP_OPTION_CONNECT_TIMEOUT,
+                (&t as *const u32) as *mut _,
+                4,
+            );
+            WinHttpSetOption(
+                session,
+                WINHTTP_OPTION_SEND_TIMEOUT,
+                (&t as *const u32) as *mut _,
+                4,
+            );
+            WinHttpSetOption(
+                session,
+                WINHTTP_OPTION_RECEIVE_TIMEOUT,
+                (&t as *const u32) as *mut _,
+                4,
+            );
+        }
+        Ok(session)
+    }
+
+    pub(super) fn stream_download_discard(
+        url: &str,
+        headers: &[(String, String)],
+        timeout_ms: u32,
+        max_bytes: u64,
+        access: ProxyAccess<'_>,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_chunk: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<(u16, u64), String> {
+        use std::sync::atomic::Ordering;
+        let (secure, host, port, path) = super::split_url(url)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok((0, 0));
+        }
+        let session = open_session(timeout_ms, access)?;
+        let result = (|| -> Result<(u16, u64), String> {
+            let host_w = wide(&host);
+            let connect = unsafe { WinHttpConnect(session, host_w.as_ptr(), port, 0) };
+            if connect.is_null() {
+                return Err(format!("WinHttpConnect failed ({})", unsafe {
+                    GetLastError()
+                }));
+            }
+            let verb = wide("GET");
+            let object = wide(&path);
+            let flags = if secure { WINHTTP_FLAG_SECURE } else { 0 };
+            let request = unsafe {
+                WinHttpOpenRequest(
+                    connect,
+                    verb.as_ptr(),
+                    object.as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    flags,
+                )
+            };
+            if request.is_null() {
+                unsafe { WinHttpCloseHandle(connect) };
+                return Err(format!("WinHttpOpenRequest failed ({})", unsafe {
+                    GetLastError()
+                }));
+            }
+            let mut header_block = String::new();
+            for (k, v) in headers {
+                header_block.push_str(&format!("{k}: {v}\r\n"));
+            }
+            if !header_block.is_empty() {
+                let hw = wide(&header_block);
+                unsafe {
+                    WinHttpAddRequestHeaders(
+                        request,
+                        hw.as_ptr(),
+                        (hw.len() - 1) as DWORD,
+                        0x2000_0000,
+                    );
+                }
+            }
+            if cancel.load(Ordering::Relaxed) {
+                unsafe {
+                    WinHttpCloseHandle(request);
+                    WinHttpCloseHandle(connect);
+                }
+                return Ok((0, 0));
+            }
+            let sent =
+                unsafe { WinHttpSendRequest(request, ptr::null(), 0, ptr::null_mut(), 0, 0, 0) };
+            if sent == 0 {
+                let err = unsafe { GetLastError() };
+                unsafe {
+                    WinHttpCloseHandle(request);
+                    WinHttpCloseHandle(connect);
+                }
+                return Err(format!("WinHttpSendRequest failed ({err})"));
+            }
+            if cancel.load(Ordering::Relaxed) {
+                unsafe {
+                    WinHttpCloseHandle(request);
+                    WinHttpCloseHandle(connect);
+                }
+                return Ok((0, 0));
+            }
+            let received = unsafe { WinHttpReceiveResponse(request, ptr::null_mut()) };
+            if received == 0 {
+                let err = unsafe { GetLastError() };
+                unsafe {
+                    WinHttpCloseHandle(request);
+                    WinHttpCloseHandle(connect);
+                }
+                return Err(format!("WinHttpReceiveResponse failed ({err})"));
+            }
+            let mut status: DWORD = 0;
+            let mut status_len: DWORD = 4;
+            unsafe {
+                WinHttpQueryHeaders(
+                    request,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    ptr::null(),
+                    (&mut status as *mut DWORD).cast(),
+                    &mut status_len,
+                    ptr::null_mut(),
+                );
+            }
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut total_read: u64 = 0;
+            while total_read < max_bytes {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let remaining = (max_bytes - total_read).min(buf.len() as u64) as DWORD;
+                let mut read: DWORD = 0;
+                let ok = unsafe {
+                    WinHttpReadData(request, buf.as_mut_ptr().cast(), remaining, &mut read)
+                };
+                if ok == 0 {
+                    let err = unsafe { GetLastError() };
+                    unsafe {
+                        WinHttpCloseHandle(request);
+                        WinHttpCloseHandle(connect);
+                    }
+                    if total_read > 0 && cancel.load(Ordering::Relaxed) {
+                        return Ok((status as u16, total_read));
+                    }
+                    return Err(format!("WinHttpReadData failed ({err})"));
+                }
+                if read == 0 {
+                    break;
+                }
+                total_read += u64::from(read);
+                if !on_chunk(u64::from(read)) {
+                    break;
+                }
+            }
+            unsafe {
+                WinHttpCloseHandle(request);
+                WinHttpCloseHandle(connect);
+            }
+            Ok((status as u16, total_read))
+        })();
+        unsafe { WinHttpCloseHandle(session) };
+        result
+    }
+
+    pub(super) fn stream_upload_random(
+        url: &str,
+        headers: &[(String, String)],
+        timeout_ms: u32,
+        payload_bytes: u32,
+        access: ProxyAccess<'_>,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_chunk: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<(u16, u64), String> {
+        use std::sync::atomic::Ordering;
+        let (secure, host, port, path) = super::split_url(url)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok((0, 0));
+        }
+        let session = open_session(timeout_ms, access)?;
+        let result = (|| -> Result<(u16, u64), String> {
+            let host_w = wide(&host);
+            let connect = unsafe { WinHttpConnect(session, host_w.as_ptr(), port, 0) };
+            if connect.is_null() {
+                return Err(format!("WinHttpConnect failed ({})", unsafe {
+                    GetLastError()
+                }));
+            }
+            let verb = wide("POST");
+            let object = wide(&path);
+            let flags = if secure { WINHTTP_FLAG_SECURE } else { 0 };
+            let request = unsafe {
+                WinHttpOpenRequest(
+                    connect,
+                    verb.as_ptr(),
+                    object.as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    flags,
+                )
+            };
+            if request.is_null() {
+                unsafe { WinHttpCloseHandle(connect) };
+                return Err(format!("WinHttpOpenRequest failed ({})", unsafe {
+                    GetLastError()
+                }));
+            }
+            let mut has_ct = false;
+            let mut header_block = String::new();
+            for (k, v) in headers {
+                if k.eq_ignore_ascii_case("content-type") {
+                    has_ct = true;
+                }
+                header_block.push_str(&format!("{k}: {v}\r\n"));
+            }
+            if !has_ct {
+                header_block.push_str("Content-Type: application/octet-stream\r\n");
+            }
+            let hw = wide(&header_block);
+            unsafe {
+                WinHttpAddRequestHeaders(
+                    request,
+                    hw.as_ptr(),
+                    (hw.len() - 1) as DWORD,
+                    0x2000_0000,
+                );
+            }
+            if cancel.load(Ordering::Relaxed) {
+                unsafe {
+                    WinHttpCloseHandle(request);
+                    WinHttpCloseHandle(connect);
+                }
+                return Ok((0, 0));
+            }
+            let sent_req = unsafe {
+                WinHttpSendRequest(request, ptr::null(), 0, ptr::null_mut(), 0, payload_bytes, 0)
+            };
+            if sent_req == 0 {
+                let err = unsafe { GetLastError() };
+                unsafe {
+                    WinHttpCloseHandle(request);
+                    WinHttpCloseHandle(connect);
+                }
+                return Err(format!("WinHttpSendRequest failed ({err})"));
+            }
+            let chunk = super::random_chunk_64k();
+            let mut total_sent: u64 = 0;
+            let target = u64::from(payload_bytes);
+            let mut aborted = false;
+            while total_sent < target {
+                if cancel.load(Ordering::Relaxed) {
+                    aborted = true;
+                    break;
+                }
+                let to_write = (target - total_sent).min(chunk.len() as u64) as DWORD;
+                let mut written: DWORD = 0;
+                let ok = unsafe {
+                    WinHttpWriteData(
+                        request,
+                        chunk.as_ptr().cast(),
+                        to_write,
+                        &mut written,
+                    )
+                };
+                if ok == 0 {
+                    let err = unsafe { GetLastError() };
+                    unsafe {
+                        WinHttpCloseHandle(request);
+                        WinHttpCloseHandle(connect);
+                    }
+                    if total_sent > 0 && cancel.load(Ordering::Relaxed) {
+                        return Ok((0, total_sent));
+                    }
+                    return Err(format!("WinHttpWriteData failed ({err})"));
+                }
+                if written == 0 {
+                    break;
+                }
+                total_sent += u64::from(written);
+                if !on_chunk(u64::from(written)) {
+                    aborted = true;
+                    break;
+                }
+            }
+            if aborted || cancel.load(Ordering::Relaxed) || total_sent < target {
+                unsafe {
+                    WinHttpCloseHandle(request);
+                    WinHttpCloseHandle(connect);
+                }
+                return Ok((0, total_sent));
+            }
+            let received = unsafe { WinHttpReceiveResponse(request, ptr::null_mut()) };
+            if received == 0 {
+                let err = unsafe { GetLastError() };
+                unsafe {
+                    WinHttpCloseHandle(request);
+                    WinHttpCloseHandle(connect);
+                }
+                return Err(format!("WinHttpReceiveResponse failed ({err})"));
+            }
+            let mut status: DWORD = 0;
+            let mut status_len: DWORD = 4;
+            unsafe {
+                WinHttpQueryHeaders(
+                    request,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    ptr::null(),
+                    (&mut status as *mut DWORD).cast(),
+                    &mut status_len,
+                    ptr::null_mut(),
+                );
+            }
+            // Drain up to 4 KiB of response so keep-alive/server closes cleanly.
+            let mut drain = [0u8; 4096];
+            let mut read: DWORD = 0;
+            let _ = unsafe {
+                WinHttpReadData(
+                    request,
+                    drain.as_mut_ptr().cast(),
+                    drain.len() as DWORD,
+                    &mut read,
+                )
+            };
+            unsafe {
+                WinHttpCloseHandle(request);
+                WinHttpCloseHandle(connect);
+            }
+            Ok((status as u16, total_sent))
+        })();
+        unsafe { WinHttpCloseHandle(session) };
+        result
+    }
 }
 
 #[cfg(not(windows))]
@@ -515,6 +927,30 @@ mod imp {
         _on_progress: Option<&mut dyn FnMut(u64, u64) -> bool>,
     ) -> HttpResult {
         Err(crate::SysError::Unsupported("HTTP getter (WinHTTP)").to_string())
+    }
+
+    pub(super) fn stream_download_discard(
+        _url: &str,
+        _headers: &[(String, String)],
+        _timeout_ms: u32,
+        _max_bytes: u64,
+        _access: ProxyAccess<'_>,
+        _cancel: &std::sync::atomic::AtomicBool,
+        _on_chunk: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<(u16, u64), String> {
+        Err(crate::SysError::Unsupported("HTTP streaming download (WinHTTP)").to_string())
+    }
+
+    pub(super) fn stream_upload_random(
+        _url: &str,
+        _headers: &[(String, String)],
+        _timeout_ms: u32,
+        _payload_bytes: u32,
+        _access: ProxyAccess<'_>,
+        _cancel: &std::sync::atomic::AtomicBool,
+        _on_chunk: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<(u16, u64), String> {
+        Err(crate::SysError::Unsupported("HTTP streaming upload (WinHTTP)").to_string())
     }
 }
 
@@ -581,6 +1017,48 @@ impl WinHttpGet {
     ) -> HttpResult {
         let access = proxy.map_or(ProxyAccess::Automatic, ProxyAccess::Named);
         imp::get(url, headers, timeout_ms, max_body, access, Some(on_progress))
+    }
+
+    /// Streaming download that discards every chunk immediately (zero body
+    /// allocation in RAM) for bandwidth tests. Uses explicit `proxy` when
+    /// provided, otherwise connects directly (never inherits system proxy).
+    pub fn stream_download_discard(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout_ms: u32,
+        max_bytes: u64,
+        proxy: Option<&str>,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_chunk: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<(u16, u64), String> {
+        let access = proxy.map_or(ProxyAccess::Direct, ProxyAccess::Named);
+        imp::stream_download_discard(url, headers, timeout_ms, max_bytes, access, cancel, on_chunk)
+    }
+
+    /// Streaming `POST` upload of incompressible pseudo-random bytes for
+    /// upload bandwidth tests. Uses explicit `proxy` when provided, otherwise
+    /// connects directly (never inherits system proxy).
+    pub fn stream_upload_random(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout_ms: u32,
+        payload_bytes: u32,
+        proxy: Option<&str>,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_chunk: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<(u16, u64), String> {
+        let access = proxy.map_or(ProxyAccess::Direct, ProxyAccess::Named);
+        imp::stream_upload_random(
+            url,
+            headers,
+            timeout_ms,
+            payload_bytes,
+            access,
+            cancel,
+            on_chunk,
+        )
     }
 }
 
@@ -773,5 +1251,118 @@ mod tests {
             rx4b.recv_timeout(Duration::from_secs(5)).unwrap(),
             "GET / HTTP/1.1"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winhttp_loopback_stream_download_and_upload() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        let getter = crate::WinHttpGet;
+        let cancel = AtomicBool::new(false);
+
+        // 1) Streaming download capped by max_bytes.
+        let dl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dl_port = dl_listener.local_addr().unwrap().port();
+        let dl_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = dl_listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req);
+                let payload = vec![b'A'; 128 * 1024];
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&payload);
+            }
+        });
+        let mut dl_seen = 0u64;
+        let (status, got) = getter
+            .stream_download_discard(
+                &format!("http://127.0.0.1:{dl_port}/__down"),
+                &[],
+                5_000,
+                96 * 1024,
+                None,
+                &cancel,
+                &mut |n| {
+                    dl_seen += n;
+                    true
+                },
+            )
+            .unwrap();
+        let _ = dl_handle.join();
+        assert_eq!(status, 200);
+        assert_eq!(got, 96 * 1024);
+        assert_eq!(dl_seen, got);
+
+        // 2) Streaming upload of incompressible random bytes.
+        let ul_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ul_port = ul_listener.local_addr().unwrap().port();
+        let expected_ul = 150 * 1024usize;
+        let ul_handle = std::thread::spawn(move || -> (usize, usize) {
+            let (mut stream, _) = ul_listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut data = Vec::new();
+            let mut buf = [0u8; 8192];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&data[..pos]);
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(start) = header_end {
+                    if data.len() - start >= content_len {
+                        break;
+                    }
+                }
+            }
+            let start = header_end.unwrap_or(data.len());
+            let body = &data[start..];
+            let nonzero = body.iter().filter(|&&b| b != 0).count();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            (body.len(), nonzero)
+        });
+        let mut ul_seen = 0u64;
+        let (status, sent) = getter
+            .stream_upload_random(
+                &format!("http://127.0.0.1:{ul_port}/__up"),
+                &[],
+                5_000,
+                expected_ul as u32,
+                None,
+                &cancel,
+                &mut |n| {
+                    ul_seen += n;
+                    true
+                },
+            )
+            .unwrap();
+        let (recv_len, nonzero) = ul_handle.join().unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(sent, expected_ul as u64);
+        assert_eq!(ul_seen, sent);
+        assert_eq!(recv_len, expected_ul);
+        assert!(nonzero > expected_ul / 2, "upload payload must be incompressible random data");
     }
 }

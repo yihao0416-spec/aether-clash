@@ -764,3 +764,84 @@ export function sanitizeDiagnostic(jsonText: string): Promise<string> {
 export function exportDiagnostic(): Promise<string> {
   return invoke<string>('export_diagnostic');
 }
+
+// ---------------------------------------------------------------------------
+// Independent-channel bandwidth speed test
+// ---------------------------------------------------------------------------
+
+export type SpeedTestPreset = 'light' | 'standard';
+export type SpeedTestThreads = 'multi' | 'single';
+export type SpeedTestEndpointKind = 'cloudflare' | 'custom';
+export type SpeedTestStatus =
+  | 'idle'
+  | 'preparing'
+  | 'ping'
+  | 'download'
+  | 'upload'
+  | 'done'
+  | 'cancelled'
+  | 'error';
+
+export type SpeedTestTarget =
+  | { kind: 'current_exit'; resolved_node?: string | null }
+  | { kind: 'node'; name: string; profile_id?: string | null }
+  | { kind: 'direct' };
+
+export interface SpeedTestRequest {
+  target: SpeedTestTarget;
+  preset: SpeedTestPreset;
+  threads: SpeedTestThreads;
+  endpoint_kind: SpeedTestEndpointKind;
+  custom_down_url?: string | null;
+  custom_up_url?: string | null;
+}
+
+export interface SpeedTestSample {
+  elapsed_ms: number;
+  bytes_per_sec: number;
+}
+
+export interface SpeedTestSnapshot {
+  run_id: number;
+  status: SpeedTestStatus;
+  target_kind: 'current_exit' | 'node' | 'direct';
+  target_name: string;
+  preset: SpeedTestPreset;
+  threads: SpeedTestThreads;
+  endpoint_label: string;
+  isolated_channel: boolean;
+  physical_interface: string | null;
+  progress: number;
+  ping_ms: number | null;
+  jitter_ms: number | null;
+  ping_samples: number[];
+  down_current_bps: number;
+  down_avg_bps: number;
+  down_peak_bps: number;
+  down_bytes: number;
+  down_duration_ms: number;
+  down_samples: SpeedTestSample[];
+  up_current_bps: number;
+  up_avg_bps: number;
+  up_peak_bps: number;
+  up_bytes: number;
+  up_duration_ms: number;
+  up_samples: SpeedTestSample[];
+  upload_skipped_reason: string | null;
+  total_bytes: number;
+  started_at: number | null;
+  finished_at: number | null;
+  error: string | null;
+}
+
+export function speedtestStatus(): Promise<SpeedTestSnapshot> {
+  return invoke<SpeedTestSnapshot>('speedtest_status');
+}
+
+export function speedtestStart(request: SpeedTestRequest): Promise<SpeedTestSnapshot> {
+  return invoke<SpeedTestSnapshot>('speedtest_start', { request });
+}
+
+export function speedtestCancel(): Promise<void> {
+  return invoke<void>('speedtest_cancel');
+}

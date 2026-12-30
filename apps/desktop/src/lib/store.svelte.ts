@@ -35,6 +35,14 @@ import {
   sanitizeServicePrefs,
 } from './services';
 import type { ServicePrefs } from './services';
+import {
+  defaultSpeedTestPrefs,
+  sanitizeSpeedTestHistory,
+  sanitizeSpeedTestPrefs,
+  SPEEDTEST_HISTORY_LIMIT,
+  type SpeedTestHistoryItem,
+  type SpeedTestPrefs,
+} from './speedtest';
 import type {
   AppInfo,
   AppPrefs,
@@ -98,7 +106,13 @@ export type DrawerState =
   | { kind: 'proxies'; group: string | null }
   | { kind: 'profiles'; mode?: 'switch' | 'info' }
   | { kind: 'services' }
-  | { kind: 'memory' };
+  | { kind: 'memory' }
+  | {
+      kind: 'speedtest';
+      targetKind?: 'current_exit' | 'node' | 'direct';
+      nodeName?: string | null;
+      profileId?: string | null;
+    };
 
 export interface MemorySample {
   ts: number;
@@ -108,7 +122,29 @@ export interface MemorySample {
 }
 
 const SERVICES_PREFS_KEY = 'aether-clash-services-v1';
+const SPEEDTEST_PREFS_KEY = 'aether-clash-speedtest-prefs-v1';
+const SPEEDTEST_HISTORY_KEY = 'aether-clash-speedtest-history-v1';
 const MEMORY_HISTORY_LIMIT = 60;
+
+function loadSpeedTestPrefs(): SpeedTestPrefs {
+  try {
+    const raw = localStorage.getItem(SPEEDTEST_PREFS_KEY);
+    if (!raw) return defaultSpeedTestPrefs();
+    return sanitizeSpeedTestPrefs(JSON.parse(raw));
+  } catch {
+    return defaultSpeedTestPrefs();
+  }
+}
+
+function loadSpeedTestHistory(): SpeedTestHistoryItem[] {
+  try {
+    const raw = localStorage.getItem(SPEEDTEST_HISTORY_KEY);
+    if (!raw) return [];
+    return sanitizeSpeedTestHistory(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
 
 function loadServicePrefs(): ServicePrefs {
   try {
@@ -347,8 +383,13 @@ class AppStore {
     list: () => api.listProxies(),
   });
 
-  /** Slide-over drawer opened from the dashboard (null = closed). */
+  /** Slide-over drawer opened from the dashboard or child views (null = closed). */
   drawer = $state<DrawerState | null>(null);
+  /** Independent-channel bandwidth speed test state, preferences and history. */
+  speedTest = $state<api.SpeedTestSnapshot | null>(null);
+  speedTestPrefs = $state<SpeedTestPrefs>(loadSpeedTestPrefs());
+  speedTestHistory = $state<SpeedTestHistoryItem[]>(loadSpeedTestHistory());
+  private lastRecordedSpeedTestKey = '';
   /** Launch preferences (auto start kernel / restore last mode). */
   prefs = $state<AppPrefs | null>(null);
   /** In-app update state (GitHub Releases). */
@@ -2533,6 +2574,94 @@ class AppStore {
       await this.refreshStatus();
     });
     if (ok) this.notify('ok', '内核已停止，系统代理已按所有权还原');
+  }
+
+  // ---- Independent-channel bandwidth speed test --------------------------
+  async refreshSpeedTestStatus(): Promise<void> {
+    try {
+      const snap = await api.speedtestStatus();
+      this.applySpeedTestSnapshot(snap);
+    } catch {
+      // ignore transient IPC error
+    }
+  }
+
+  applySpeedTestSnapshot(snap: api.SpeedTestSnapshot): void {
+    if (this.speedTest && snap.run_id < this.speedTest.run_id) return;
+    this.speedTest = snap;
+    if (snap.status === 'done' && snap.finished_at && snap.total_bytes > 0) {
+      const key = `${snap.run_id}-${snap.finished_at}-${snap.target_name}`;
+      if (key !== this.lastRecordedSpeedTestKey) {
+        this.lastRecordedSpeedTestKey = key;
+        const entry: SpeedTestHistoryItem = {
+          runId: snap.run_id,
+          finishedAt: snap.finished_at,
+          targetKind: snap.target_kind,
+          targetName: snap.target_name,
+          preset: snap.preset,
+          threads: snap.threads,
+          endpointLabel: snap.endpoint_label,
+          pingMs: snap.ping_ms,
+          jitterMs: snap.jitter_ms,
+          downAvgBps: snap.down_avg_bps,
+          downPeakBps: snap.down_peak_bps,
+          upAvgBps: snap.up_avg_bps,
+          upPeakBps: snap.up_peak_bps,
+          totalBytes: snap.total_bytes,
+        };
+        const next = sanitizeSpeedTestHistory([entry, ...this.speedTestHistory]).slice(
+          0,
+          SPEEDTEST_HISTORY_LIMIT,
+        );
+        this.speedTestHistory = next;
+        try {
+          localStorage.setItem(SPEEDTEST_HISTORY_KEY, JSON.stringify(next));
+        } catch {
+          // ignore storage quota errors
+        }
+      }
+    }
+  }
+
+  setSpeedTestPrefs(patch: Partial<SpeedTestPrefs>): void {
+    const next = sanitizeSpeedTestPrefs({ ...this.speedTestPrefs, ...patch });
+    this.speedTestPrefs = next;
+    try {
+      localStorage.setItem(SPEEDTEST_PREFS_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  clearSpeedTestHistory(): void {
+    this.speedTestHistory = [];
+    this.lastRecordedSpeedTestKey = '';
+    try {
+      localStorage.removeItem(SPEEDTEST_HISTORY_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  async startSpeedTest(req: api.SpeedTestRequest): Promise<boolean> {
+    try {
+      const snap = await api.speedtestStart(req);
+      this.applySpeedTestSnapshot(snap);
+      return true;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.notify('err', `无法开始测速：${msg}`);
+      return false;
+    }
+  }
+
+  async cancelSpeedTest(): Promise<void> {
+    try {
+      await api.speedtestCancel();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.notify('err', `停止测速失败：${msg}`);
+    }
   }
 }
 
