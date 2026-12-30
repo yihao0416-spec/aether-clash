@@ -40,8 +40,11 @@ pub trait HttpGetter: Send + Sync {
 pub struct FetchOutcome {
     pub body: Vec<u8>,
     pub userinfo: Option<SubscriptionUserinfo>,
-    /// Name suggested by `Content-Disposition`.
+    /// Name suggested by `profile-title`, `Content-Disposition`, or URL host fallback.
     pub suggested_name: Option<String>,
+    /// `true` when `suggested_name` came only from the URL host fallback rather
+    /// than an explicit `profile-title` or `Content-Disposition` header.
+    pub suggested_name_is_fallback: bool,
     pub etag: Option<String>,
 }
 
@@ -77,21 +80,35 @@ pub fn fetch_subscription(
     let userinfo = resp
         .header("subscription-userinfo")
         .and_then(SubscriptionUserinfo::parse);
-    let suggested_name = resp.header("profile-title").and_then(|title| {
-        if let Some(encoded) = title.strip_prefix("base64:") {
-            String::from_utf8(crate::profile::render::try_base64_decode(encoded)?).ok()
-        } else {
-            Some(title.to_owned())
+    let explicit_name = resp
+        .header("profile-title")
+        .and_then(|title| {
+            if let Some(encoded) = title.strip_prefix("base64:") {
+                String::from_utf8(crate::profile::render::try_base64_decode(encoded)?).ok()
+            } else {
+                Some(title.to_owned())
+            }
+        })
+        .and_then(|name| clean_profile_name(&name))
+        .or_else(|| {
+            resp.header("content-disposition")
+                .and_then(parse_content_disposition_name)
+                .and_then(|name| clean_profile_name(&name))
+        });
+    let (suggested_name, suggested_name_is_fallback) = match explicit_name {
+        Some(name) => (Some(name), false),
+        None => {
+            let fallback = fallback_host_name(&url);
+            let is_fb = fallback.is_some();
+            (fallback, is_fb)
         }
-    }).and_then(|name| clean_profile_name(&name))
-        .or_else(|| resp.header("content-disposition").and_then(parse_content_disposition_name)
-            .and_then(|name| clean_profile_name(&name)))
-        .or_else(|| fallback_host_name(&url));
+    };
     let etag = resp.header("etag").map(|s| s.to_string());
     Ok(FetchOutcome {
         body: resp.body,
         userinfo,
         suggested_name,
+        suggested_name_is_fallback,
         etag,
     })
 }
@@ -164,7 +181,7 @@ fn authority_of(rest: &str) -> &str {
 /// The authority ends at the first `/`, `?` or `#` — URLs like
 /// `https://example.com?token=secret` must never turn `?token=secret` into the
 /// profile name. Credentials before `@` and `:port` are stripped as well.
-fn fallback_host_name(url: &str) -> Option<String> {
+pub fn fallback_host_name(url: &str) -> Option<String> {
     let rest = url.trim().split_once("://").map(|(_, r)| r)?;
     let authority = authority_of(rest);
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
@@ -221,9 +238,11 @@ mod tests {
         };
         let result = fetch_subscription(&getter, "https://example.com/private-token", DEFAULT_USER_AGENT).unwrap();
         assert_eq!(result.suggested_name.as_deref(), Some("示例节点™"));
+        assert!(!result.suggested_name_is_fallback);
         let getter = MockGetter { headers: vec![], ..getter };
         let result = fetch_subscription(&getter, "https://example.com/private-token", DEFAULT_USER_AGENT).unwrap();
         assert_eq!(result.suggested_name.as_deref(), Some("example.com"));
+        assert!(result.suggested_name_is_fallback);
     }
 
     #[test]
@@ -243,6 +262,7 @@ mod tests {
         let out = fetch_subscription(&g, "https://example.com/sub", DEFAULT_USER_AGENT).unwrap();
         assert_eq!(out.body, b"proxies: []");
         assert_eq!(out.suggested_name.as_deref(), Some("My Sub"));
+        assert!(!out.suggested_name_is_fallback);
         assert_eq!(out.etag.as_deref(), Some("\"abc\""));
         let ui = out.userinfo.unwrap();
         assert_eq!(ui.upload, Some(1));
@@ -304,6 +324,7 @@ mod tests {
         ] {
             let out = fetch_subscription(&g, url, DEFAULT_USER_AGENT).unwrap();
             assert_eq!(out.suggested_name.as_deref(), Some(expected), "url={url}");
+            assert!(out.suggested_name_is_fallback, "url={url}");
         }
         assert_eq!(fallback_host_name("https://?token=only"), None);
     }

@@ -1,40 +1,74 @@
+<script module lang="ts">
+  let nextDrawerId = 1;
+  const openDrawers: number[] = [];
+</script>
+
 <script lang="ts">
-  // Lightweight right-hand slide-over used by the dashboard's quick panels
-  // (代理 / 配置): a blurred scrim on the left, a 460 px rounded sheet on the
-  // right, a circular ✕ + title + optional round actions in the header.
+  // Unified right-hand slide-over sheet used across Aether Clash:
+  // a blurred scrim on the left, a rounded sheet on the right, circular ✕ +
+  // title + optional round actions in the header, and an optional sticky footer.
   //
-  // Closes on backdrop click, on Esc and on the caller's ✕; focus moves into
-  // the sheet when it opens and returns to the trigger when it closes.
+  // Maintains a stack of open drawer IDs so only the topmost sheet handles Esc.
   import { onMount, type Snippet } from 'svelte';
-  import { store } from './store.svelte';
   import Icon from './Icon.svelte';
 
   interface Props {
     title: string;
     subtitle?: string;
     scrollable?: boolean;
+    width?: string;
+    zIndex?: string;
+    closable?: boolean;
+    scrim?: 'default' | 'subtle';
+    role?: 'dialog' | 'alertdialog';
+    autoFocus?: boolean;
     onclose: () => void;
     actions?: Snippet;
+    footer?: Snippet;
     children?: Snippet;
   }
 
-  let { title, subtitle = '', scrollable = true, onclose, actions, children }: Props = $props();
+  let {
+    title,
+    subtitle = '',
+    scrollable = true,
+    width = '460px',
+    zIndex = 'var(--z-drawer)',
+    closable = true,
+    scrim = 'default',
+    role = 'dialog',
+    autoFocus = true,
+    onclose,
+    actions,
+    footer,
+    children,
+  }: Props = $props();
 
   let panelEl = $state<HTMLElement | undefined>(undefined);
   let previousFocus: HTMLElement | null = null;
+  const myId = nextDrawerId++;
+
+  function requestClose(): void {
+    if (closable) onclose();
+  }
 
   function onKeydown(e: KeyboardEvent): void {
-    if (store.confirmDialog) return;
     if (e.key !== 'Escape') return;
+    if (openDrawers[openDrawers.length - 1] !== myId) return;
     e.preventDefault();
     e.stopPropagation();
-    onclose();
+    requestClose();
   }
 
   onMount(() => {
+    openDrawers.push(myId);
     previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    panelEl?.focus({ preventScroll: true });
+    if (autoFocus) {
+      panelEl?.focus({ preventScroll: true });
+    }
     return () => {
+      const idx = openDrawers.lastIndexOf(myId);
+      if (idx >= 0) openDrawers.splice(idx, 1);
       previousFocus?.focus?.({ preventScroll: true });
     };
   });
@@ -42,13 +76,15 @@
 
 <svelte:window onkeydown={onKeydown} />
 
-<div class="drawer-root">
+<div class="drawer-root" style={`z-index:${zIndex}`}>
   <button
     type="button"
     class="drawer-backdrop"
+    class:subtle={scrim === 'subtle'}
     aria-label="关闭抽屉"
     tabindex="-1"
-    onclick={onclose}
+    disabled={!closable}
+    onclick={requestClose}
     onwheel={(e) => e.preventDefault()}
   ></button>
 
@@ -56,14 +92,22 @@
        (tabindex=-1) so Esc works at once without stealing the first button. -->
   <div
     class="drawer"
-    role="dialog"
+    {role}
     aria-modal="true"
     aria-label={title}
     tabindex="-1"
+    style={`width:min(${width}, 100vw)`}
     bind:this={panelEl}
   >
     <header class="drawer-head">
-      <button type="button" class="close-btn" title="关闭（Esc）" aria-label="关闭" onclick={onclose}>
+      <button
+        type="button"
+        class="close-btn"
+        title="关闭（Esc）"
+        aria-label="关闭"
+        disabled={!closable}
+        onclick={requestClose}
+      >
         <Icon name="close" size={17} />
       </button>
       <div class="drawer-title">
@@ -79,6 +123,11 @@
     <div class="drawer-body" class:scroll={scrollable} class:no-scroll={!scrollable}>
       {@render children?.()}
     </div>
+    {#if footer}
+      <footer class="drawer-foot">
+        {@render footer()}
+      </footer>
+    {/if}
   </div>
 </div>
 
@@ -86,7 +135,6 @@
   .drawer-root {
     position: fixed;
     inset: 0;
-    z-index: var(--z-drawer);
     overscroll-behavior: contain;
   }
 
@@ -105,23 +153,40 @@
   }
 
   .drawer-backdrop:hover:not(:disabled),
-  .drawer-backdrop:active:not(:disabled) {
+  .drawer-backdrop:active:not(:disabled),
+  .drawer-backdrop:disabled {
     background: rgba(8, 10, 18, 0.44);
     border-color: transparent;
     transform: none;
     filter: none;
+    opacity: 1;
   }
 
-  :global(html[data-theme='light']) .drawer-backdrop {
-    background: rgba(20, 26, 48, 0.26);
-  }
-
+  :global(html[data-theme='light']) .drawer-backdrop,
   :global(html[data-theme='light']) .drawer-backdrop:hover:not(:disabled),
-  :global(html[data-theme='light']) .drawer-backdrop:active:not(:disabled) {
+  :global(html[data-theme='light']) .drawer-backdrop:active:not(:disabled),
+  :global(html[data-theme='light']) .drawer-backdrop:disabled {
     background: rgba(20, 26, 48, 0.26);
     border-color: transparent;
     transform: none;
     filter: none;
+    opacity: 1;
+  }
+
+  .drawer-backdrop.subtle,
+  .drawer-backdrop.subtle:hover:not(:disabled),
+  .drawer-backdrop.subtle:active:not(:disabled),
+  .drawer-backdrop.subtle:disabled {
+    background: rgba(8, 10, 18, 0.14);
+    backdrop-filter: none;
+  }
+
+  :global(html[data-theme='light']) .drawer-backdrop.subtle,
+  :global(html[data-theme='light']) .drawer-backdrop.subtle:hover:not(:disabled),
+  :global(html[data-theme='light']) .drawer-backdrop.subtle:active:not(:disabled),
+  :global(html[data-theme='light']) .drawer-backdrop.subtle:disabled {
+    background: rgba(20, 26, 48, 0.08);
+    backdrop-filter: none;
   }
 
   .drawer {
@@ -129,7 +194,6 @@
     top: 0;
     right: 0;
     bottom: 0;
-    width: min(460px, 100vw);
     display: flex;
     flex-direction: column;
     background: color-mix(in srgb, var(--card) 96%, transparent);
@@ -201,7 +265,7 @@
     flex: none;
   }
 
-  /* Round action buttons in the header (search / refresh / add). */
+  /* Round action buttons in the header (search / refresh / add / edit). */
   .drawer-actions :global(button) {
     width: 34px;
     height: 34px;
@@ -238,6 +302,18 @@
   .drawer-body.no-scroll {
     overflow: hidden;
     scrollbar-gutter: auto;
+  }
+
+  .drawer-foot {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 12px 16px 14px;
+    border-top: 1px solid var(--line);
+    background: color-mix(in srgb, var(--card) 92%, transparent);
   }
 
   @keyframes scrim-in {

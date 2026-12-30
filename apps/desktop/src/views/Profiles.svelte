@@ -18,6 +18,7 @@
     quotaOf,
   } from '../lib/format';
   import Icon from '../lib/Icon.svelte';
+  import Drawer from '../lib/Drawer.svelte';
   import type { UpdateReport, VpnScanReport } from '../lib/ipc';
 
   const DISCOVERED_OPEN_KEY = 'aether-clash-discovered-open';
@@ -40,7 +41,7 @@
 
   // P6 popover menu & P7 centered modal state
   let addMenuOpen = $state(false);
-  let activeModal = $state<'url' | 'paste' | 'override' | null>(null);
+  let activeModal = $state<'url' | 'paste' | 'override' | 'edit' | null>(null);
   let updatingAll = $state(false);
 
   // Import form fields
@@ -50,6 +51,17 @@
   let pasteName = $state('');
   let pasteContent = $state('');
   let submitting = $state(false);
+
+  // Edit profile modal fields
+  let editId = $state('');
+  let editName = $state('');
+  let editUrl = $state('');
+  let editAgent = $state('');
+  let editOrigUrl = $state('');
+  let editHadUrl = $state(false);
+  let editHadAgent = $state(false);
+  let editUrlChanged = $derived(editUrl.trim() !== editOrigUrl.trim());
+  let canSaveAndRefresh = $derived(editUrlChanged && editUrl.trim().length > 0);
 
   // Local VPN scan state
   let vpnReport = $state<VpnScanReport | null>(null);
@@ -104,6 +116,37 @@
     activeModal = 'paste';
   }
 
+  function openEdit(p: api.ProfileSummary): void {
+    addMenuOpen = false;
+    editId = p.meta.id;
+    editName = p.meta.name;
+    editUrl = p.meta.url ?? '';
+    editAgent = p.meta.user_agent ?? '';
+    editOrigUrl = p.meta.url ?? '';
+    editHadUrl = p.meta.url !== null;
+    editHadAgent = p.meta.user_agent !== null;
+    activeModal = 'edit';
+  }
+
+  async function saveEdit(refreshAfter = false): Promise<void> {
+    if (submitting || !!store.busy || !editId) return;
+    submitting = true;
+    try {
+      const ok = await store.profileActions.editProfile({
+        id: editId,
+        name: editName,
+        url: editHadUrl || editUrl.trim() ? editUrl.trim() : null,
+        userAgent: editHadAgent || editAgent.trim() ? editAgent.trim() : null,
+        refreshAfter,
+      });
+      if (ok) {
+        activeModal = null;
+      }
+    } finally {
+      submitting = false;
+    }
+  }
+
   function closeModal(): void {
     if (submitting) return;
     if (activeModal === 'override') closeOverride();
@@ -116,11 +159,6 @@
     if (addMenuOpen) {
       e.preventDefault();
       addMenuOpen = false;
-      return;
-    }
-    if (activeModal) {
-      e.preventDefault();
-      closeModal();
     }
   }
 
@@ -720,6 +758,16 @@
               <button
                 type="button"
                 class="icon-act"
+                title="编辑名称与链接"
+                aria-label={`编辑 ${p.meta.name}`}
+                onclick={() => openEdit(p)}
+                disabled={!!store.busy}
+              >
+                <Icon name="edit" size={13} />
+              </button>
+              <button
+                type="button"
+                class="icon-act"
                 title="编辑覆写"
                 aria-label={`编辑 ${p.meta.name} 覆写`}
                 onclick={() => void openOverride(p.meta.id, p.meta.name)}
@@ -920,43 +968,17 @@
   </section>
 </div>
 
-<!-- P7-style centered grouped-form modals -->
+<!-- Right-side slide-over drawers for import / edit / override -->
 {#if activeModal}
-  <button
-    type="button"
-    class="modal-backdrop"
-    aria-label="关闭弹窗"
-    tabindex="-1"
-    onclick={closeModal}
-  ></button>
-
-  <div
-    class="modal-card"
-    class:wide={activeModal === 'paste'}
-    class:wider={activeModal === 'override'}
-    role="dialog"
-    aria-modal="true"
-    aria-label={activeModal === 'url' ? '从链接导入' : activeModal === 'paste' ? '粘贴导入' : `覆写 ${overrideName}`}
-    tabindex="-1"
+  <Drawer
+    title={activeModal === 'url' ? '从链接导入' : activeModal === 'paste' ? '粘贴导入' : activeModal === 'edit' ? '编辑订阅' : '编辑覆写'}
+    subtitle={activeModal === 'override' ? overrideName : activeModal === 'edit' ? '修改名称、订阅链接与 User-Agent' : activeModal === 'url' ? '拉取并校验远程订阅配置' : '粘贴 Clash YAML、Base64 或节点链接'}
+    width={activeModal === 'override' || activeModal === 'paste' ? '540px' : '460px'}
+    closable={!submitting && !store.busy}
+    onclose={closeModal}
   >
-    <div class="modal-head">
-      <h2>
-        {#if activeModal === 'url'}从链接导入{:else if activeModal === 'paste'}粘贴导入{:else}覆写 · {overrideName}{/if}
-      </h2>
-      <button
-        type="button"
-        class="modal-close"
-        title="关闭（Esc）"
-        aria-label="关闭"
-        disabled={submitting}
-        onclick={closeModal}
-      >
-        <Icon name="close" size={15} />
-      </button>
-    </div>
-
     {#if activeModal === 'url'}
-      <form class="modal-form" onsubmit={(e) => { e.preventDefault(); void importUrl(); }}>
+      <form id="profile-url-form" class="modal-form" onsubmit={(e) => { e.preventDefault(); void importUrl(); }}>
         <div class="group-box">
           <label class="group-row">
             <span class="row-label">名称</span>
@@ -971,16 +993,9 @@
             <input type="text" placeholder="可选，默认 clash.meta" bind:value={urlAgent} />
           </label>
         </div>
-
-        <div class="modal-foot">
-          <button type="button" class="pill-cancel" disabled={submitting} onclick={closeModal}>取消</button>
-          <button type="submit" class="pill-submit" disabled={submitting || !!store.busy || !urlValue.trim()}>
-            {submitting ? '导入中…' : '导入并应用'}
-          </button>
-        </div>
       </form>
     {:else if activeModal === 'paste'}
-      <form class="modal-form" onsubmit={(e) => { e.preventDefault(); void importPaste(); }}>
+      <form id="profile-paste-form" class="modal-form" onsubmit={(e) => { e.preventDefault(); void importPaste(); }}>
         <div class="group-box">
           <label class="group-row">
             <span class="row-label">名称</span>
@@ -988,48 +1003,109 @@
           </label>
           <div class="group-area">
             <span class="row-label">订阅内容（Clash YAML / Base64 / 节点 URI）</span>
-            <textarea rows="8" placeholder="粘贴订阅原文…" bind:value={pasteContent}></textarea>
+            <textarea class="paste-area" rows="12" placeholder="粘贴订阅原文…" bind:value={pasteContent}></textarea>
           </div>
         </div>
-
-        <div class="modal-foot">
-          <button type="button" class="pill-cancel" disabled={submitting} onclick={closeModal}>取消</button>
-          <button type="submit" class="pill-submit" disabled={submitting || !!store.busy || !pasteContent.trim()}>
-            {submitting ? '导入中…' : '导入并应用'}
-          </button>
+      </form>
+    {:else if activeModal === 'edit'}
+      <form id="profile-edit-form" class="modal-form" onsubmit={(e) => { e.preventDefault(); void saveEdit(canSaveAndRefresh); }}>
+        <div class="group-box">
+          <label class="group-row">
+            <span class="row-label">名称</span>
+            <input type="text" placeholder="必填" bind:value={editName} />
+          </label>
+          <label class="group-row">
+            <span class="row-label">链接</span>
+            <input type="text" placeholder="可选，https://…" bind:value={editUrl} />
+          </label>
+          <label class="group-row">
+            <span class="row-label">User-Agent</span>
+            <input type="text" placeholder="可选，默认 clash.meta" bind:value={editAgent} />
+          </label>
         </div>
+        {#if editUrlChanged}
+          <p class="drawer-hint">
+            {#if editUrl.trim()}
+              修改订阅链接后会清空旧流量数据；点击「保存并刷新」立即拉取新订阅。
+            {:else}
+              清空订阅链接后，将不再从远端自动刷新流量与配置。
+            {/if}
+          </p>
+        {/if}
       </form>
     {:else if activeModal === 'override'}
       <div class="modal-form">
-        <p class="modal-hint">深合并到订阅配置之上（映射递归合并、序列替换）。留空保存即删除覆写。</p>
+        <p class="drawer-hint">深合并到订阅配置之上（映射递归合并、序列替换）。留空保存即删除覆写。</p>
         <div class="group-box">
           <div class="group-area">
             {#if overrideLoading}
               <p class="muted small" style="margin:24px 0; text-align:center">读取中…</p>
             {:else}
               <textarea
-                rows="12"
+                class="override-area"
+                rows="16"
                 bind:value={overrideText}
                 placeholder={'# 例：\nmode: rule\ndns:\n  enable: true\n'}
               ></textarea>
             {/if}
           </div>
         </div>
-
-        <div class="modal-foot">
-          <button type="button" class="pill-cancel" disabled={!!store.busy} onclick={closeModal}>取消</button>
-          <button
-            type="button"
-            class="pill-submit"
-            disabled={!!store.busy || overrideLoading}
-            onclick={() => void saveOverride()}
-          >
-            保存并应用
-          </button>
-        </div>
       </div>
     {/if}
-  </div>
+
+    {#snippet footer()}
+      {#if activeModal === 'url'}
+        <button type="button" class="pill-cancel" disabled={submitting} onclick={closeModal}>取消</button>
+        <button type="submit" form="profile-url-form" class="pill-submit" disabled={submitting || !!store.busy || !urlValue.trim()}>
+          {submitting ? '导入中…' : '导入并应用'}
+        </button>
+      {:else if activeModal === 'paste'}
+        <button type="button" class="pill-cancel" disabled={submitting} onclick={closeModal}>取消</button>
+        <button type="submit" form="profile-paste-form" class="pill-submit" disabled={submitting || !!store.busy || !pasteContent.trim()}>
+          {submitting ? '导入中…' : '导入并应用'}
+        </button>
+      {:else if activeModal === 'edit'}
+        <button type="button" class="pill-cancel" disabled={submitting} onclick={closeModal}>取消</button>
+        {#if canSaveAndRefresh}
+          <button
+            type="button"
+            class="pill-cancel"
+            disabled={submitting || !!store.busy || !editName.trim()}
+            onclick={() => void saveEdit(false)}
+          >
+            仅保存
+          </button>
+          <button
+            type="submit"
+            form="profile-edit-form"
+            class="pill-submit"
+            disabled={submitting || !!store.busy || !editName.trim()}
+          >
+            {submitting ? '保存中…' : '保存并刷新'}
+          </button>
+        {:else}
+          <button
+            type="submit"
+            form="profile-edit-form"
+            class="pill-submit"
+            disabled={submitting || !!store.busy || !editName.trim()}
+          >
+            {submitting ? '保存中…' : '保存'}
+          </button>
+        {/if}
+      {:else if activeModal === 'override'}
+        <button type="button" class="pill-cancel" disabled={!!store.busy} onclick={closeModal}>取消</button>
+        <button
+          type="button"
+          class="pill-submit"
+          disabled={!!store.busy || overrideLoading}
+          onclick={() => void saveOverride()}
+        >
+          保存并应用
+        </button>
+      {/if}
+    {/snippet}
+  </Drawer>
 {/if}
 
 <style>
@@ -1607,125 +1683,19 @@
     background: var(--line);
   }
 
-  /* ---- P7 centered grouped-form modals ---- */
-  .modal-backdrop {
-    position: fixed;
-    inset: 0;
-    padding: 0;
-    border: none;
-    border-radius: 0;
-    background: rgba(8, 10, 18, 0.54);
-    backdrop-filter: blur(5px);
-    z-index: var(--z-modal-backdrop);
-    cursor: default;
-    animation: fade-in 0.16s ease both;
-  }
-
-  .modal-backdrop:hover:not(:disabled),
-  .modal-backdrop:active:not(:disabled) {
-    background: rgba(8, 10, 18, 0.54);
-    border-color: transparent;
-    transform: none;
-    filter: none;
-  }
-
-  :global(html[data-theme='light']) .modal-backdrop,
-  :global(html[data-theme='light']) .modal-backdrop:hover:not(:disabled),
-  :global(html[data-theme='light']) .modal-backdrop:active:not(:disabled) {
-    background: rgba(20, 26, 48, 0.28);
-    border-color: transparent;
-    transform: none;
-    filter: none;
-  }
-
-  @keyframes fade-in {
-    from { opacity: 0; }
-    to { opacity: 1; }
-  }
-
-  .modal-card {
-    position: fixed;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    z-index: var(--z-modal);
-    width: min(440px, calc(100vw - 32px));
-    max-height: calc(100vh - 48px);
-    overflow-y: auto;
-    scrollbar-gutter: stable;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-    padding: 18px 18px 16px;
-    border-radius: 22px;
-    background: color-mix(in srgb, var(--card) 94%, transparent);
-    backdrop-filter: blur(18px) saturate(1.2);
-    border: 1px solid var(--line-strong);
-    box-shadow: var(--shadow);
-    outline: none;
-    animation: modal-in 0.18s cubic-bezier(0.2, 0.8, 0.2, 1) both;
-  }
-
-  .modal-card.wide {
-    width: min(520px, calc(100vw - 32px));
-  }
-
-  .modal-card.wider {
-    width: min(580px, calc(100vw - 32px));
-  }
-
-  @keyframes modal-in {
-    from { opacity: 0; transform: translate(-50%, -48%) scale(0.96); }
-    to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
-  }
-
-  .modal-head {
-    position: relative;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    min-height: 30px;
-  }
-
-  .modal-head h2 {
-    font-size: calc(15px * var(--ui-scale));
-    font-weight: 650;
-    color: var(--text-strong);
-    max-width: calc(100% - 72px);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .modal-close {
-    position: absolute;
-    right: 0;
-    width: 30px;
-    height: 30px;
-    padding: 0;
-    border: none;
-    border-radius: 999px;
-    background: var(--card-2);
-    color: var(--muted);
-  }
-
-  .modal-close:hover:not(:disabled) {
-    background: var(--card-hover);
-    color: var(--text);
-  }
-
+  /* ---- Right-side drawer grouped forms ---- */
   .modal-form {
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
     min-width: 0;
   }
 
-  .modal-hint {
-    margin: -4px 2px 0;
-    font-size: calc(11.5px * var(--ui-scale));
+  .drawer-hint {
+    margin: 0 2px;
+    font-size: calc(12px * var(--ui-scale));
+    line-height: 1.5;
     color: var(--muted);
-    text-align: center;
   }
 
   .group-box {
@@ -1802,7 +1772,15 @@
     padding: 4px 0;
     box-shadow: none;
     resize: vertical;
-    min-height: 120px;
+    min-height: 160px;
+  }
+
+  .group-area textarea.paste-area {
+    min-height: 280px;
+  }
+
+  .group-area textarea.override-area {
+    min-height: 360px;
   }
 
   .group-area textarea:hover,
@@ -1813,19 +1791,16 @@
     outline: none;
   }
 
-  .modal-foot {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
-  }
-
   .pill-cancel,
   .pill-submit {
-    height: 38px;
+    height: 36px;
+    padding: 0 18px;
     border: none;
     border-radius: 999px;
-    font-size: calc(13px * var(--ui-scale));
+    font-size: calc(12.5px * var(--ui-scale));
     font-weight: 600;
+    white-space: nowrap;
+    flex: none;
   }
 
   .pill-cancel {

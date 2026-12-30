@@ -218,13 +218,57 @@ impl ProfileMeta {
         }
     }
 
+    /// True when the current display name is unset or a generated placeholder.
+    pub fn has_placeholder_name(&self) -> bool {
+        let trimmed = self.name.trim();
+        trimmed.is_empty() || trimmed == self.id || is_placeholder_name(trimmed)
+    }
+
+    /// True when `name` is currently controlled by an automatic/suggested source.
+    pub fn has_automatic_name(&self) -> bool {
+        self.automatic_name.as_deref() == Some(self.name.as_str())
+    }
+
     pub fn update_suggested_name(&mut self, suggested: Option<&str>) {
-        let Some(suggested) = suggested.and_then(clean_profile_name) else { return };
-        if self.automatic_name.as_deref() == Some(self.name.as_str())
-            || self.name == self.id || is_placeholder_name(&self.name)
-        {
+        self.apply_suggested_name(suggested, false);
+    }
+
+    /// Apply a server-suggested name or low-priority URL host fallback:
+    /// - Explicit user-owned names (`!has_automatic_name() && !has_placeholder_name()`)
+    ///   are never overwritten.
+    /// - A host fallback (`is_fallback == true`) only replaces an empty/id/placeholder
+    ///   name and never downgrades an existing readable name (even an automatic one).
+    pub fn apply_suggested_name(&mut self, suggested: Option<&str>, is_fallback: bool) {
+        let Some(suggested) = suggested.and_then(clean_profile_name) else {
+            return;
+        };
+        let placeholder = self.has_placeholder_name();
+        let can_replace = if is_fallback {
+            placeholder
+        } else {
+            placeholder || self.has_automatic_name()
+        };
+        if can_replace {
             self.name = suggested.clone();
             self.automatic_name = Some(suggested);
+        }
+    }
+
+    /// Adopt a real user-chosen profile name from an installed VPN client
+    /// (FlClash / Clash Verge / Mihomo Party / Clash Nyanpasu / CFW).
+    /// Marks the name as user-owned (`automatic_name = None`) so later HTTP
+    /// refreshes never overwrite it; preserves any existing explicit Aether Clash
+    /// rename (`automatic_name == None` and non-placeholder).
+    pub fn adopt_source_client_name(&mut self, source_name: Option<&str>) {
+        let Some(clean) = source_name.and_then(clean_profile_name) else {
+            return;
+        };
+        if is_placeholder_name(&clean) {
+            return;
+        }
+        if self.has_placeholder_name() || self.has_automatic_name() {
+            self.name = clean;
+            self.automatic_name = None;
         }
     }
 }
@@ -246,11 +290,31 @@ pub fn clean_profile_name(name: &str) -> Option<String> {
 
 fn is_placeholder_name(name: &str) -> bool {
     let name = name.trim();
-    name.is_empty()
-        || ["sub", "本地配置", "VPN 配置", "FlClash 配置"].contains(&name)
+    if name.is_empty()
+        || ["sub", "订阅", "本地配置", "VPN 配置", "FlClash 配置"].contains(&name)
         || ["sub-", "VPN 配置 ", "FlClash 配置 "].iter().any(|prefix| {
-            name.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric()))
+            name.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric()))
         })
+    {
+        return true;
+    }
+    if let Some(rest) = name.strip_prefix("VPN ") {
+        let is_token = !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        let has_digit_uid = rest.len() >= 6 && rest.chars().any(|c| c.is_ascii_digit());
+        let is_verge_uid = rest.len() == 12
+            && rest.starts_with('R')
+            && rest.chars().all(|c| c.is_ascii_alphanumeric())
+            && rest.chars().any(|c| c.is_ascii_lowercase())
+            && rest.chars().any(|c| c.is_ascii_uppercase());
+        if is_token && (has_digit_uid || is_verge_uid) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whole-file document `profiles.json`.
@@ -553,6 +617,50 @@ mod tests {
         assert_eq!(clean_profile_name("https://host/sub.yaml?token=abc#x").as_deref(), Some("sub"));
         assert_eq!(clean_profile_name("example.com?token=abc").as_deref(), Some("example.com"));
         assert_eq!(clean_profile_name("?token=only"), None);
+    }
+
+    #[test]
+    fn fallback_never_downgrades_names_and_source_client_name_is_user_owned() {
+        // Fallback fills genuine placeholders including Clash Verge UID names.
+        for placeholder in ["sub-4azf", "订阅", "VPN RP3Icw4PpvYe", "VPN RhAGtJRABjwV", "VPN item123"] {
+            let mut p = ProfileMeta::new("p1", placeholder);
+            assert!(p.has_placeholder_name(), "expected placeholder: {placeholder}");
+            p.apply_suggested_name(Some("fallback.example.com"), true);
+            assert_eq!(p.name, "fallback.example.com");
+            assert_eq!(p.automatic_name.as_deref(), Some("fallback.example.com"));
+        }
+
+        // Human names with "VPN " prefix are NOT placeholders.
+        for real in ["VPN US", "VPN Home", "VPN Airport"] {
+            let p = ProfileMeta::new("p2", real);
+            assert!(!p.has_placeholder_name(), "must not treat as placeholder: {real}");
+        }
+
+        // Fallback never downgrades an existing readable automatic name.
+        let mut auto_named = ProfileMeta::new("sub-abc", "示例机场");
+        auto_named.automatic_name = Some("示例机场".into());
+        auto_named.apply_suggested_name(Some("random.example.com"), true);
+        assert_eq!(auto_named.name, "示例机场");
+        assert_eq!(auto_named.automatic_name.as_deref(), Some("示例机场"));
+
+        // Source-client name heals an auto-clobbered host name and marks it user-owned.
+        let mut clobbered = ProfileMeta::new("vpn-1", "random.example.com");
+        clobbered.automatic_name = Some("random.example.com".into());
+        clobbered.adopt_source_client_name(Some("我的机场"));
+        assert_eq!(clobbered.name, "我的机场");
+        assert_eq!(clobbered.automatic_name, None);
+
+        // Neither host fallback nor explicit server title overwrites it afterwards.
+        clobbered.apply_suggested_name(Some("other.example.com"), true);
+        clobbered.apply_suggested_name(Some("服务端名称"), false);
+        assert_eq!(clobbered.name, "我的机场");
+        assert_eq!(clobbered.automatic_name, None);
+
+        // Explicit Aether Clash rename is preserved when source-client sync runs.
+        let mut renamed = ProfileMeta::new("vpn-2", "我的自命名");
+        renamed.adopt_source_client_name(Some("源客户端名称"));
+        assert_eq!(renamed.name, "我的自命名");
+        assert_eq!(renamed.automatic_name, None);
     }
 
     #[test]

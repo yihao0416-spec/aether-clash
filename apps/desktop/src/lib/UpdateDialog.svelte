@@ -1,9 +1,8 @@
 <script lang="ts">
-  import { fade, scale } from 'svelte/transition';
-  import { cubicOut } from 'svelte/easing';
   import { store } from './store.svelte';
   import { openExternalUrl, type AppUpdateHighlights } from './ipc';
   import Icon from './Icon.svelte';
+  import Drawer from './Drawer.svelte';
 
   interface Props {
     kernel?: boolean;
@@ -37,12 +36,6 @@
     if (!applying) onClose();
   }
 
-  function onKeydown(e: KeyboardEvent): void {
-    if (store.confirmDialog || applying || e.key !== 'Escape') return;
-    e.preventDefault();
-    close();
-  }
-
   async function openRelease(): Promise<void> {
     if (!releaseUrl) return;
     try {
@@ -53,37 +46,14 @@
   }
 </script>
 
-<svelte:window onkeydown={onKeydown} />
-
-<button
-  type="button"
-  class="um-backdrop"
-  aria-label={kernel ? '关闭内核更新弹窗' : '关闭更新弹窗'}
-  tabindex="-1"
-  transition:fade={{ duration: 160 }}
-  onclick={close}
-></button>
-
-<div
-  class="um-card"
-  role="dialog"
-  aria-modal="true"
-  aria-label={title}
-  tabindex="-1"
-  in:scale={{ start: 0.94, duration: 220, easing: cubicOut }}
-  out:fade={{ duration: 140 }}
+<Drawer
+  {title}
+  width="460px"
+  zIndex="var(--z-modal)"
+  closable={!applying}
+  onclose={close}
 >
-  <button
-    type="button"
-    class="um-close"
-    title={background ? '后台运行（Esc）' : '关闭（Esc）'}
-    aria-label="关闭"
-    disabled={applying}
-    onclick={close}
-  >
-    <Icon name="close" size={15} />
-  </button>
-  <div class="um-hero">
+  <div class="um-hero-card">
     <span class="um-icon {status}">
       {#if status === 'ready' || status === 'up_to_date'}
         <Icon name="check" size={20} stroke={2.2} />
@@ -97,13 +67,11 @@
         <Icon name={kernel ? 'chip' : 'upload'} size={20} />
       {/if}
     </span>
-    <div class="um-titles">
-      <h2>{title}</h2>
-      <p class="muted small">{subtitle}</p>
-    </div>
+    <p class="um-subtitle muted small">{subtitle}</p>
   </div>
+
   {#if highlights}
-    <div class="um-details scroll">
+    <div class="um-details">
       {#if highlights.purpose}
         <section class="um-block purpose">
           <div class="um-label">本次更新目的</div>
@@ -124,7 +92,7 @@
       {/each}
     </div>
   {:else if notes}
-    <div class="um-details scroll">
+    <div class="um-details">
       {#if kernel}
         <div class="um-meta-row">
           <span class="um-label">mihomo 更新日志</span>
@@ -134,6 +102,7 @@
       <pre class="um-notes mono">{notes}</pre>
     </div>
   {/if}
+
   {#if progress}
     <div class="um-progress">
       <div class="um-bar">
@@ -143,102 +112,42 @@
       <span class="muted small" class:num={!kernel}>{progress}</span>
     </div>
   {/if}
+
   {#if blocked}<p class="um-blocked small">{blocked}</p>{/if}
-  <div class="um-foot">
-    <div class="um-foot-left">
-      {#if onSkip}
-        <button type="button" class="ghost sm" onclick={onSkip}>跳过此版本</button>
-      {/if}
-      {#if releaseUrl}
-        <button type="button" class="ghost sm" onclick={openRelease}>
-          <Icon name="link" size={12} />查看 Release
+
+  {#snippet footer()}
+    <div class="um-foot">
+      <div class="um-foot-left">
+        {#if onSkip}
+          <button type="button" class="ghost sm" onclick={onSkip}>跳过此版本</button>
+        {/if}
+        {#if releaseUrl}
+          <button type="button" class="ghost sm" onclick={openRelease}>
+            <Icon name="link" size={12} />查看 Release
+          </button>
+        {/if}
+      </div>
+      <div class="um-foot-right">
+        <button type="button" class="pill-cancel" disabled={applying} onclick={close}>
+          {background ? '后台运行' : later ? '稍后' : '关闭'}
         </button>
-      {/if}
+        <button type="button" class="pill-primary" disabled={primaryDisabled} onclick={onPrimary}>
+          {primaryLabel}
+        </button>
+      </div>
     </div>
-    <div class="um-foot-right">
-      <button type="button" class="pill-cancel" disabled={applying} onclick={close}>
-        {background ? '后台运行' : later ? '稍后' : '关闭'}
-      </button>
-      <button type="button" class="pill-primary" disabled={primaryDisabled} onclick={onPrimary}>
-        {primaryLabel}
-      </button>
-    </div>
-  </div>
-</div>
+  {/snippet}
+</Drawer>
 
 <style>
-  .um-backdrop {
-    position: fixed;
-    inset: 0;
-    padding: 0;
-    border: none;
-    border-radius: 0;
-    background: rgba(8, 10, 18, 0.52);
-    backdrop-filter: blur(5px);
-    z-index: var(--z-modal-backdrop);
-    cursor: default;
-  }
-
-  .um-backdrop:hover:not(:disabled),
-  .um-backdrop:active:not(:disabled) {
-    background: rgba(8, 10, 18, 0.52);
-    border-color: transparent;
-    transform: none;
-    filter: none;
-  }
-
-  :global(html[data-theme='light']) .um-backdrop,
-  :global(html[data-theme='light']) .um-backdrop:hover:not(:disabled),
-  :global(html[data-theme='light']) .um-backdrop:active:not(:disabled) {
-    background: rgba(20, 26, 48, 0.28);
-    border-color: transparent;
-    transform: none;
-    filter: none;
-  }
-
-  .um-card {
-    position: fixed;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    z-index: var(--z-modal);
-    width: min(468px, calc(100vw - 32px));
-    max-height: calc(100vh - 56px);
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-    padding: 20px 20px 18px;
-    border-radius: 22px;
-    background: color-mix(in srgb, var(--card) 94%, transparent);
-    backdrop-filter: blur(18px) saturate(1.2);
-    border: 1px solid var(--line-strong);
-    box-shadow: var(--shadow);
-    outline: none;
-  }
-
-  .um-close {
-    position: absolute;
-    top: 14px;
-    right: 14px;
-    width: 30px;
-    height: 30px;
-    padding: 0;
-    border: none;
-    border-radius: 999px;
-    background: var(--card-2);
-    color: var(--muted);
-  }
-
-  .um-close:hover:not(:disabled) {
-    background: var(--card-hover);
-    color: var(--text);
-  }
-
-  .um-hero {
+  .um-hero-card {
     display: flex;
     align-items: center;
     gap: 12px;
-    padding-right: 34px;
+    padding: 12px;
+    border-radius: 14px;
+    background: var(--card-2);
+    border: 1px solid var(--line);
   }
 
   .um-icon {
@@ -265,32 +174,18 @@
     color: var(--bad);
   }
 
-  .um-titles {
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .um-titles h2 {
-    font-size: calc(15.5px * var(--ui-scale));
-    font-weight: 650;
-    color: var(--text-strong);
-  }
-
-  .um-titles p {
+  .um-subtitle {
     margin: 0;
-    line-height: 1.4;
+    line-height: 1.5;
     overflow-wrap: anywhere;
     word-break: break-word;
   }
 
   .um-details {
-    max-height: 240px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 10px 12px;
+    gap: 10px;
+    padding: 12px 13px;
     border-radius: 14px;
     background: var(--card-2);
     border: 1px solid var(--line);
@@ -308,9 +203,9 @@
     padding-left: 16px;
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
     font-size: calc(12px * var(--ui-scale));
-    line-height: 1.45;
+    line-height: 1.48;
     color: var(--text);
   }
 
@@ -389,20 +284,20 @@
 
   .um-blocked {
     margin: 0;
-    padding: 8px 11px;
-    border-radius: 11px;
+    padding: 9px 12px;
+    border-radius: 12px;
     background: var(--warn-soft);
     color: var(--warn);
     line-height: 1.45;
   }
 
   .um-foot {
+    width: 100%;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
     flex-wrap: wrap;
-    padding-top: 2px;
   }
 
   .um-foot-left,
@@ -418,12 +313,14 @@
 
   .pill-cancel,
   .pill-primary {
-    height: 34px;
+    height: 36px;
     padding: 0 16px;
     border: none;
     border-radius: 999px;
     font-size: calc(12.5px * var(--ui-scale));
     font-weight: 600;
+    white-space: nowrap;
+    flex: none;
   }
 
   .pill-cancel {

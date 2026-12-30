@@ -45,6 +45,15 @@
   let submitting = $state(false);
   let busyId = $state<string | null>(null);
   let refreshingActive = $state(false);
+  let editOpen = $state(false);
+  let editId = $state('');
+  let editName = $state('');
+  let editUrl = $state('');
+  let editAgent = $state('');
+  let editHadUrl = $state(false);
+  let editHadAgent = $state(false);
+  let editOrigUrl = $state('');
+  let savingEdit = $state(false);
   let copiedField = $state<'url' | 'path' | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -52,6 +61,13 @@
   let myProfiles = $derived(partitioned.mine);
   let discoveredProfiles = $derived(partitioned.discovered);
   let active = $derived(pickDisplayProfile(myProfiles));
+  let editUrlChanged = $derived(editUrl.trim() !== editOrigUrl.trim());
+  let canSaveAndRefresh = $derived(editUrlChanged && editUrl.trim().length > 0);
+  $effect(() => {
+    if (view !== 'info' || active?.meta.id !== editId) {
+      editOpen = false;
+    }
+  });
   let activeServing = $derived(active ? isProfileServing(active, store.status) : false);
   let activeDisplayVer = $derived(active ? profileDisplayVersion(active) : null);
   let activeHasPendingUpdate = $derived(active ? hasActivePendingLocalUpdate(active, store.status) : false);
@@ -144,6 +160,41 @@
     }
   }
 
+  function toggleEditActive(): void {
+    if (editOpen) {
+      editOpen = false;
+      return;
+    }
+    if (!active) return;
+    editId = active.meta.id;
+    editName = active.meta.name;
+    editUrl = active.meta.url ?? '';
+    editAgent = active.meta.user_agent ?? '';
+    editOrigUrl = active.meta.url ?? '';
+    editHadUrl = active.meta.url !== null;
+    editHadAgent = active.meta.user_agent !== null;
+    editOpen = true;
+  }
+
+  async function saveEditActive(refreshAfter = false): Promise<void> {
+    if (savingEdit || !!store.busy || !editId) return;
+    savingEdit = true;
+    try {
+      const ok = await store.profileActions.editProfile({
+        id: editId,
+        name: editName,
+        url: editHadUrl || editUrl.trim() ? editUrl.trim() : null,
+        userAgent: editHadAgent || editAgent.trim() ? editAgent.trim() : null,
+        refreshAfter,
+      });
+      if (ok) {
+        editOpen = false;
+      }
+    } finally {
+      savingEdit = false;
+    }
+  }
+
   onMount(() => {
     void store.refreshProfiles();
     return () => {
@@ -155,6 +206,17 @@
 {#if view === 'info'}
   <Drawer title={active?.meta.name ?? '机场信息'} subtitle={activeSubtitle} {onclose}>
     {#snippet actions()}
+      <button
+        type="button"
+        class={editOpen ? 'on' : ''}
+        title={editOpen ? '收起编辑' : '编辑名称与订阅链接'}
+        aria-label="编辑订阅"
+        aria-expanded={editOpen}
+        disabled={!active || !!store.busy}
+        onclick={toggleEditActive}
+      >
+        <Icon name={editOpen ? 'x' : 'edit'} size={15} />
+      </button>
       <button
         type="button"
         title="切换订阅"
@@ -188,6 +250,82 @@
       {@const uploadBytes = active.meta.userinfo?.upload ?? 0}
       {@const downloadBytes = active.meta.userinfo?.download ?? 0}
       {@const remainBytes = activeQuota && activeQuota.total > 0 ? Math.max(0, activeQuota.total - activeQuota.used) : 0}
+      {#if editOpen}
+        <form
+          class="import-card edit-card"
+          onsubmit={(e) => {
+            e.preventDefault();
+            void saveEditActive(canSaveAndRefresh);
+          }}
+        >
+          <div class="row">
+            <strong class="card-label">编辑订阅信息</strong>
+            <span class="spacer"></span>
+            <span class="muted small">名称 / 链接 / UA</span>
+          </div>
+          <label class="edit-field">
+            <span class="edit-label">名称</span>
+            <input
+              placeholder="必填"
+              aria-label="订阅名称"
+              bind:value={editName}
+            />
+          </label>
+          <label class="edit-field">
+            <span class="edit-label">订阅链接</span>
+            <input
+              placeholder="可选，https://…"
+              aria-label="订阅链接"
+              bind:value={editUrl}
+            />
+          </label>
+          <label class="edit-field">
+            <span class="edit-label">User-Agent</span>
+            <input
+              placeholder="可选，默认 clash.meta"
+              aria-label="User-Agent"
+              bind:value={editAgent}
+            />
+          </label>
+          {#if editUrlChanged}
+            <span class="muted small edit-hint">
+              {editUrl.trim()
+                ? '修改链接后会清空旧流量数据；点击「保存并刷新」立即拉取新订阅。'
+                : '清空链接后，将不再从远端自动刷新流量与配置。'}
+            </span>
+          {/if}
+          <div class="import-btns">
+            <button type="button" class="ghost sm" disabled={savingEdit} onclick={() => (editOpen = false)}>
+              取消
+            </button>
+            {#if canSaveAndRefresh}
+              <button
+                type="button"
+                class="ghost sm"
+                disabled={savingEdit || !!store.busy || !editName.trim()}
+                onclick={() => void saveEditActive(false)}
+              >
+                仅保存
+              </button>
+              <button
+                type="submit"
+                class="pill-primary sm-pill"
+                disabled={savingEdit || !!store.busy || !editName.trim()}
+              >
+                {savingEdit ? '保存中…' : '保存并刷新'}
+              </button>
+            {:else}
+              <button
+                type="submit"
+                class="pill-primary sm-pill"
+                disabled={savingEdit || !!store.busy || !editName.trim()}
+              >
+                {savingEdit ? '保存中…' : '保存'}
+              </button>
+            {/if}
+          </div>
+        </form>
+      {/if}
       <section class="info-hero">
         <div class="info-tags">
           {#if activeServing && proxyEngaged}
@@ -693,6 +831,26 @@
   .import-btns > button {
     flex: none;
     white-space: nowrap;
+  }
+
+  .edit-card {
+    gap: 9px;
+  }
+
+  .edit-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .edit-label {
+    font-size: calc(11.5px * var(--ui-scale));
+    font-weight: 500;
+    color: var(--muted);
+  }
+
+  .edit-hint {
+    line-height: 1.45;
   }
 
   /* ---- discovered local configs ---- */

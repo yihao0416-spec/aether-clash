@@ -658,3 +658,125 @@ test('profileDisplayVersion and hasActivePendingLocalUpdate hide staging noise f
   // Active serving profile with newer pending_version: SHOULD show update badge.
   assert.equal(hasActivePendingLocalUpdate(activeStopped, running), true);
 });
+
+test('importUrlProfile passes empty name when omitted and uses refreshed server title', async () => {
+  const deps = makeDeps();
+  deps.api.saveProfile = async (id, name, url, userAgent) => {
+    deps.calls.push(['saveProfile', id, name, url, userAgent]);
+    deps.state.profiles.push(makeProfile({ meta: { id, name, url, user_agent: userAgent } }));
+  };
+  deps.api.refreshProfile = async (id) => {
+    deps.calls.push(['refreshProfile', id]);
+    const p = deps.state.profiles.find((x) => x.meta.id === id);
+    if (p) p.meta.name = '服务端标题';
+    return makeReport(true, null, id);
+  };
+  const actions = createProfileActions(deps);
+
+  const ok = await actions.importUrlProfile({ name: '   ', url: 'https://example.com/sub' });
+  assert.equal(ok, true);
+  const saveCall = deps.calls.find((c) => c[0] === 'saveProfile');
+  assert.equal(saveCall[2], '', 'blank optional name must be forwarded as empty string for auto-naming');
+  const lastNote = deps.notes[deps.notes.length - 1];
+  assert.match(lastNote.text + lastNote.detail, /服务端标题/);
+
+  const okNamed = await actions.importUrlProfile({ name: '  我的订阅  ', url: 'https://example.com/sub2' });
+  assert.equal(okNamed, true);
+  const namedSave = deps.calls.filter((c) => c[0] === 'saveProfile')[1];
+  assert.equal(namedSave[2], '我的订阅');
+});
+
+test('editProfile rejects blank names, saves inside lock, and surfaces backend errors', async () => {
+  const existing = makeProfile({ meta: { id: 'p-edit', name: '原名', url: 'https://example.com/sub' } });
+  const deps = makeDeps([existing]);
+  const actions = createProfileActions(deps);
+
+  assert.equal(await actions.editProfile({ id: 'p-edit', name: '   ' }), false);
+  assert.equal(deps.calls.length, 0);
+  assert.equal(deps.notes.at(-1)?.kind, 'err');
+
+  const ok = await actions.editProfile({
+    id: 'p-edit',
+    name: '  新名称  ',
+    url: 'https://example.com/sub',
+    userAgent: null,
+  });
+  assert.equal(ok, true);
+  assert.deepEqual(deps.calls[0], ['runExclusive', '编辑订阅']);
+  assert.deepEqual(deps.calls[1], ['saveProfile', 'p-edit', '新名称', 'https://example.com/sub', null]);
+  assert.deepEqual(deps.calls[2], ['refreshProfiles']);
+  assert.equal(deps.notes.at(-1)?.kind, 'ok');
+
+  deps.api.saveProfile = async () => {
+    throw new Error('invalid subscription url');
+  };
+  const failed = await actions.editProfile({
+    id: 'p-edit',
+    name: '新名称',
+    url: 'ftp://bad',
+  });
+  assert.equal(failed, false);
+  assert.equal(deps.notes.at(-1)?.kind, 'err');
+  assert.match(deps.notes.at(-1)?.text ?? '', /invalid subscription url/);
+});
+
+test('editProfile refreshAfter refreshes active via refreshProfile and inactive via metadata only', async () => {
+  // Inactive profile: save then refreshProfileMetadata (never refreshProfile).
+  const inactive = makeProfile({ meta: { id: 'p-inact', name: '旧名', url: 'https://old.example/sub', active: false } });
+  const deps1 = makeDeps([inactive], statusOf('running', 'system_proxy'));
+  deps1.api.refreshProfileMetadata = async (id) => {
+    deps1.calls.push(['refreshProfileMetadata', id]);
+    return true;
+  };
+  const actions1 = createProfileActions(deps1);
+  const ok1 = await actions1.editProfile({
+    id: 'p-inact',
+    name: '新名',
+    url: 'https://new.example/sub',
+    refreshAfter: true,
+  });
+  assert.equal(ok1, true);
+  assert.equal(deps1.calls.some((c) => c[0] === 'refreshProfile'), false);
+  assert.equal(deps1.calls.some((c) => c[0] === 'refreshProfileMetadata' && c[1] === 'p-inact'), true);
+  assert.equal(deps1.notes.at(-1)?.kind, 'ok');
+
+  // Inactive profile with failing metadata refresh still returns true (save succeeded) and reports err toast.
+  deps1.api.refreshProfileMetadata = async () => {
+    throw new Error('timeout');
+  };
+  const ok1Fail = await actions1.editProfile({
+    id: 'p-inact',
+    name: '新名',
+    url: 'https://new2.example/sub',
+    refreshAfter: true,
+  });
+  assert.equal(ok1Fail, true);
+  assert.equal(deps1.notes.at(-1)?.kind, 'err');
+  assert.match(deps1.notes.at(-1)?.text ?? '', /timeout/);
+
+  // Active profile: save then refreshProfile content.
+  const active = makeProfile({ meta: { id: 'p-act', name: '当前', url: 'https://old.example/sub', active: true } });
+  const deps2 = makeDeps([active], statusOf('running', 'system_proxy'));
+  deps2.api.saveProfile = async (id, name, url, userAgent) => {
+    deps2.calls.push(['saveProfile', id, name, url, userAgent]);
+    const target = deps2.state.profiles.find((p) => p.meta.id === id);
+    if (target) {
+      target.meta.name = name;
+      target.meta.url = url;
+    }
+  };
+  deps2.api.refreshProfileMetadata = async () => {
+    throw new Error('must not call metadata for active profile');
+  };
+  const actions2 = createProfileActions(deps2);
+  const ok2 = await actions2.editProfile({
+    id: 'p-act',
+    name: '当前新名',
+    url: 'https://new.example/sub',
+    refreshAfter: true,
+  });
+  assert.equal(ok2, true);
+  assert.equal(deps2.calls.some((c) => c[0] === 'refreshProfile' && c[1] === 'p-act'), true);
+  assert.equal(deps2.notes.at(-1)?.kind, 'ok');
+});
+

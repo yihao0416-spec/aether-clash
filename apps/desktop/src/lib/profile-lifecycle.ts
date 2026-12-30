@@ -279,15 +279,82 @@ export function createProfileActions(deps: ProfileActionDeps) {
 
   async function importUrlProfile(input: { name: string; url: string; userAgent?: string }): Promise<boolean> {
     const url = input.url.trim();
-    const name = input.name.trim() || '订阅';
+    const explicitName = input.name.trim();
     if (!url) {
       deps.notify('err', '请输入订阅链接');
       return false;
     }
-    return importProfile(name, '订阅导入', async (id) => {
-      await deps.api.saveProfile(id, name, url, input.userAgent?.trim() || null);
+    return importProfile(explicitName || '订阅', '订阅导入', async (id) => {
+      await deps.api.saveProfile(id, explicitName, url, input.userAgent?.trim() || null);
       return deps.api.refreshProfile(id);
     });
+  }
+
+  async function editProfile(input: {
+    id: string;
+    name: string;
+    url?: string | null;
+    userAgent?: string | null;
+    refreshAfter?: boolean;
+  }): Promise<boolean> {
+    const name = input.name.trim();
+    if (!name) {
+      deps.notify('err', '请输入订阅名称');
+      return false;
+    }
+    const res = await deps.runExclusive('编辑订阅', async () => {
+      try {
+        await deps.api.saveProfile(
+          input.id,
+          name,
+          input.url === undefined ? null : input.url,
+          input.userAgent === undefined ? null : input.userAgent,
+        );
+        await deps.refreshProfiles();
+        return { ok: true as const };
+      } catch (e) {
+        return { ok: false as const, error: errMessage(e) };
+      }
+    });
+    if (!res) return false;
+    if (!res.ok) {
+      deps.notify('err', `保存订阅失败：${res.error}`);
+      return false;
+    }
+
+    const nextUrl = typeof input.url === 'string' ? input.url.trim() : '';
+    if (input.refreshAfter && nextUrl) {
+      const latest = deps.getProfiles().find((p) => p.meta.id === input.id);
+      if (latest?.meta.active) {
+        await refreshProfileContent(input.id);
+        return true;
+      }
+      if (deps.api.refreshProfileMetadata) {
+        const metaRes = await deps.runExclusive('刷新订阅信息', async () => {
+          try {
+            const updated = await deps.api.refreshProfileMetadata!(input.id);
+            await deps.refreshProfiles();
+            return { ok: true as const, updated };
+          } catch (e) {
+            await deps.refreshProfiles();
+            return { ok: false as const, error: errMessage(e) };
+          }
+        });
+        if (metaRes && !metaRes.ok) {
+          deps.notify('err', `已保存「${name}」，但刷新失败：${metaRes.error}`, { durationMs: 6000 });
+        } else if (metaRes?.updated) {
+          deps.notify('ok', `已保存并刷新「${name}」订阅信息`, {
+            detail: '未切换当前正在使用的订阅',
+          });
+        } else {
+          deps.notify('ok', `已更新「${name}」`);
+        }
+        return true;
+      }
+    }
+
+    deps.notify('ok', `已更新「${name}」`);
+    return true;
   }
 
   async function importPastedProfile(input: { name: string; content: string }): Promise<boolean> {
@@ -477,6 +544,7 @@ export function createProfileActions(deps: ProfileActionDeps) {
   return {
     importUrlProfile,
     importPastedProfile,
+    editProfile,
     switchProfileById,
     refreshProfileContent,
     reapplyById,

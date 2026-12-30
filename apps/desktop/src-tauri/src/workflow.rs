@@ -277,7 +277,10 @@ impl Workflow {
         match fetched {
             Ok(fetched) => {
                 let mut current = current;
-                current.update_suggested_name(fetched.suggested_name.as_deref());
+                current.apply_suggested_name(
+                    fetched.suggested_name.as_deref(),
+                    fetched.suggested_name_is_fallback,
+                );
                 if fetched.userinfo.is_some() {
                     current.userinfo = fetched.userinfo;
                 }
@@ -375,7 +378,10 @@ impl Workflow {
         let report = self.write_and_apply(profile_id, &fetched.body, runtime_override, false, None);
         match self.profiles.get(profile_id) {
             Ok(Some(mut updated)) => {
-                updated.update_suggested_name(fetched.suggested_name.as_deref());
+                updated.apply_suggested_name(
+                    fetched.suggested_name.as_deref(),
+                    fetched.suggested_name_is_fallback,
+                );
                 if report.outcome.ok {
                     updated.updated_at = now_epoch_secs();
                     if fetched.userinfo.is_some() {
@@ -605,7 +611,7 @@ impl Workflow {
         let mut yaml_cache = HashMap::new();
         let mut updated = 0;
         for mut meta in existing {
-            if meta.url.is_some() {
+            if meta.url.is_some() && !meta.has_placeholder_name() && !meta.has_automatic_name() {
                 continue;
             }
             let Ok(Some(link)) = read_local_source_link(&self.profiles.profile_dir(&meta.id))
@@ -738,6 +744,15 @@ impl Workflow {
                     error: Some(error),
                 });
                 continue;
+            }
+
+            if !existed {
+                if let Ok(Some(mut meta)) = self.profiles.get(&profile_id) {
+                    if meta.automatic_name.is_none() {
+                        meta.automatic_name = Some(meta.name.clone());
+                        let _ = self.profiles.upsert(meta);
+                    }
+                }
             }
 
             let mut name = name;
@@ -1346,12 +1361,8 @@ impl Workflow {
         let mut updated = 0;
         for meta in list {
             let Some(url) = meta.url.as_deref() else { continue };
-            if only_placeholders {
-                let mut probe = meta.clone();
-                probe.update_suggested_name(Some("订阅名称"));
-                if probe.name == meta.name {
-                    continue;
-                }
+            if only_placeholders && !meta.has_placeholder_name() {
+                continue;
             }
             // Network fetch happens outside commit_lock so a slow subscription
             // never blocks profile switches or mode transitions.
@@ -1373,7 +1384,10 @@ impl Workflow {
                 continue;
             }
             let previous = current.clone();
-            current.update_suggested_name(fetched.suggested_name.as_deref());
+            current.apply_suggested_name(
+                fetched.suggested_name.as_deref(),
+                fetched.suggested_name_is_fallback,
+            );
             if fetched.userinfo.is_some() {
                 current.userinfo = fetched.userinfo;
             }
@@ -1597,10 +1611,12 @@ impl Workflow {
         let next = match existing {
             Some(prev) => {
                 let mut next = prev.clone();
+                let prev_was_auto = prev.has_automatic_name() || prev.has_placeholder_name();
+                let mut url_changed = false;
                 if url_specified {
                     let old_url_trimmed = prev.url.as_deref().map(str::trim).unwrap_or("");
                     let new_url_str = next_url_str(&new_url);
-                    let url_changed = old_url_trimmed != new_url_str;
+                    url_changed = old_url_trimmed != new_url_str;
                     next.url = new_url;
 
                     if url_changed {
@@ -1608,7 +1624,7 @@ impl Workflow {
                         next.userinfo = None;
                         next.updated_at = 0;
                         next.last_error = None;
-                        if incoming_name.is_empty() || incoming_name == prev.name {
+                        if incoming_name.is_empty() || (incoming_name == prev.name && prev_was_auto) {
                             // Treat the current label as auto-managed so the next fetch's
                             // profile-title / host fallback updates it.
                             next.automatic_name = Some(next.name.clone());
@@ -1621,8 +1637,7 @@ impl Workflow {
                 // Never let a metadata-only save toggle active.
                 next.active = prev.active;
 
-                let name_changed = !incoming_name.is_empty() && incoming_name != prev.name;
-                if name_changed {
+                if !incoming_name.is_empty() && (!url_changed || incoming_name != prev.name) {
                     next.name = incoming_name;
                     next.automatic_name = None;
                 }
@@ -1631,11 +1646,13 @@ impl Workflow {
             }
             None => {
                 let mut next = meta;
-                next.name = if incoming_name.is_empty() {
-                    next.id.clone()
+                if incoming_name.is_empty() {
+                    next.name = next.id.clone();
+                    next.automatic_name = Some(next.id.clone());
                 } else {
-                    incoming_name
-                };
+                    next.name = incoming_name;
+                    next.automatic_name = None;
+                }
                 next.url = new_url;
                 next.user_agent = new_ua;
                 next.active = false;
@@ -1764,7 +1781,7 @@ fn apply_vpn_source_metadata(
         }
     }
     if !source.name.trim().is_empty() {
-        meta.update_suggested_name(Some(&source.name));
+        meta.adopt_source_client_name(Some(&source.name));
     }
     if let Some(ui) = &source.userinfo {
         let source_ts = source.updated_at.unwrap_or(0);
@@ -3081,14 +3098,32 @@ mod tests {
         assert_eq!(m.last_error, None);
         assert_eq!(m.url.as_deref(), Some("https://new.example.com/sub?token=abc"));
 
-        // URL change without rename marks name automatic so new title applies.
+        // URL change while keeping a custom name preserves user ownership (automatic_name = None).
         let mut change2 = ProfileMeta::new("sub", "Another Custom");
         change2.url = Some("https://third.example.com/sub".to_string());
         wf.save_profile_meta(change2).unwrap();
+        let m = wf.profiles.get("sub").unwrap().unwrap();
+        assert_eq!(m.automatic_name, None);
+        assert_eq!(m.name, "Another Custom");
+
+        // URL change with blank name marks name automatic so new title applies.
+        let mut change3 = ProfileMeta::new("sub", "");
+        change3.url = Some("https://fourth.example.com/sub".to_string());
+        wf.save_profile_meta(change3).unwrap();
         let mut m = wf.profiles.get("sub").unwrap().unwrap();
         assert_eq!(m.automatic_name.as_deref(), Some("Another Custom"));
-        m.update_suggested_name(Some("Third Airport"));
-        assert_eq!(m.name, "Third Airport");
+        m.update_suggested_name(Some("Fourth Airport"));
+        assert_eq!(m.name, "Fourth Airport");
+        wf.profiles.upsert(m).unwrap();
+
+        // URL change while name is already automatic keeps it automatic.
+        let mut change4 = ProfileMeta::new("sub", "Fourth Airport");
+        change4.url = Some("https://fifth.example.com/sub".to_string());
+        wf.save_profile_meta(change4).unwrap();
+        let mut m = wf.profiles.get("sub").unwrap().unwrap();
+        assert_eq!(m.automatic_name.as_deref(), Some("Fourth Airport"));
+        m.update_suggested_name(Some("Fifth Airport"));
+        assert_eq!(m.name, "Fifth Airport");
 
         // Rename sending only name (url=None, user_agent=None) preserves URL and UA.
         let mut name_only = ProfileMeta::new("sub", "Another Custom");
@@ -3096,7 +3131,7 @@ mod tests {
         name_only.user_agent = None;
         wf.save_profile_meta(name_only).unwrap();
         let m = wf.profiles.get("sub").unwrap().unwrap();
-        assert_eq!(m.url.as_deref(), Some("https://third.example.com/sub"));
+        assert_eq!(m.url.as_deref(), Some("https://fifth.example.com/sub"));
         assert_eq!(m.user_agent.as_deref(), Some("UA-2"));
         assert_eq!(m.name, "Another Custom");
         assert!(m.active);
@@ -3722,9 +3757,11 @@ mod tests {
         assert!(imp.error.is_none(), "{imp:?}");
         assert_eq!(wf.profiles.get("p-local").unwrap().unwrap().url, None);
 
-        // 1. Backfill recovers URL, name, and userinfo (with expire=0 normalized to None).
+        // 1. Backfill recovers URL, name (marked user-owned), and userinfo (with expire=0 normalized to None).
         assert_eq!(wf.backfill_local_source_metadata(), 1);
         let meta = wf.profiles.get("p-local").unwrap().unwrap();
+        assert_eq!(meta.name, "示例机场");
+        assert_eq!(meta.automatic_name, None);
         assert_eq!(meta.url.as_deref(), Some("https://sub.example.com/api/v1?token=abc"));
         let ui = meta.userinfo.expect("userinfo backfilled");
         assert_eq!((ui.upload, ui.download, ui.total, ui.expire), (Some(100), Some(200), Some(1000), None));
@@ -3762,18 +3799,109 @@ mod tests {
         };
         assert!(wf.refresh_profile_metadata("p-local", &getter).unwrap());
         let meta3 = wf.profiles.get("p-local").unwrap().unwrap();
+        assert_eq!(meta3.name, "示例机场");
         assert_eq!(meta3.url.as_deref(), Some("https://sub.example.com/api/v1?token=abc"));
         assert_eq!(meta3.userinfo.as_ref().and_then(|u| u.total), Some(2000));
         assert_eq!(meta3.userinfo.as_ref().and_then(|u| u.expire), None);
 
-        // 4. refresh_profile preserves existing userinfo when server omits header.
+        // 4. refresh_profile preserves existing userinfo and user-owned name when server omits headers.
         let no_hdr_getter = StaticGetter {
             body: clash_with_node("n1").into_bytes(),
             userinfo: None,
         };
         let _ = wf.refresh_profile("p-local", &no_hdr_getter, None);
         let meta4 = wf.profiles.get("p-local").unwrap().unwrap();
+        assert_eq!(meta4.name, "示例机场");
         assert_eq!(meta4.userinfo.as_ref().and_then(|u| u.total), Some(2000));
+    }
+
+    #[test]
+    fn source_client_name_heals_clobbered_host_fallback_and_resists_refreshes() {
+        struct HeaderGetter {
+            body: Vec<u8>,
+            headers: Vec<(String, String)>,
+        }
+        impl HttpGetter for HeaderGetter {
+            fn get(
+                &self,
+                _url: &str,
+                _headers: &[(String, String)],
+                _timeout_ms: u32,
+            ) -> Result<aether_core::profile::fetch::HttpGetResponse, String> {
+                Ok(aether_core::profile::fetch::HttpGetResponse {
+                    status: 200,
+                    headers: self.headers.clone(),
+                    body: self.body.clone(),
+                })
+            }
+        }
+
+        let (tmp, wf) = local_workflow("heal-source-name");
+        let client_dir = tmp.path().join("verge");
+        let profiles_dir = client_dir.join("profiles");
+        fs::create_dir_all(&profiles_dir).unwrap();
+        let src_yaml = profiles_dir.join("item123.yaml");
+        fs::write(&src_yaml, clash_with_node("n1")).unwrap();
+        fs::write(
+            client_dir.join("profiles.yaml"),
+            r#"items:
+  - uid: item123
+    name: 我的本地订阅
+    file: item123.yaml
+    url: https://host.example.com/sub
+    updated: 1800000000
+"#,
+        )
+        .unwrap();
+
+        let imp = wf.import_local_file("p-heal", "host.example.com", src_yaml.to_str().unwrap());
+        assert!(imp.error.is_none(), "{imp:?}");
+        let mut seeded = wf.profiles.get("p-heal").unwrap().unwrap();
+        seeded.url = Some("https://host.example.com/sub".to_string());
+        seeded.automatic_name = Some("host.example.com".to_string());
+        wf.profiles.upsert(seeded).unwrap();
+
+        // 1. Backfill heals the clobbered host fallback back to the source client's name and marks it user-owned.
+        assert_eq!(wf.backfill_local_source_metadata(), 1);
+        let healed = wf.profiles.get("p-heal").unwrap().unwrap();
+        assert_eq!(healed.name, "我的本地订阅");
+        assert_eq!(healed.automatic_name, None);
+
+        // 2. Subsequent metadata/content refreshes without headers (host fallback) or with profile-title never overwrite it.
+        let no_title = HeaderGetter {
+            body: clash_with_node("n1").into_bytes(),
+            headers: vec![],
+        };
+        assert!(wf.refresh_profile_metadata("p-heal", &no_title).unwrap());
+        assert_eq!(wf.profiles.get("p-heal").unwrap().unwrap().name, "我的本地订阅");
+
+        let _ = wf.refresh_profile("p-heal", &no_title, None);
+        assert_eq!(wf.profiles.get("p-heal").unwrap().unwrap().name, "我的本地订阅");
+
+        let with_title = HeaderGetter {
+            body: clash_with_node("n1").into_bytes(),
+            headers: vec![("profile-title".to_string(), "服务端标题".to_string())],
+        };
+        assert!(wf.refresh_profile_metadata("p-heal", &with_title).unwrap());
+        assert_eq!(wf.profiles.get("p-heal").unwrap().unwrap().name, "我的本地订阅");
+
+        let _ = wf.refresh_profile("p-heal", &with_title, None);
+        assert_eq!(wf.profiles.get("p-heal").unwrap().unwrap().name, "我的本地订阅");
+
+        // 3. Startup placeholder sweep skips already-named profiles.
+        assert_eq!(wf.refresh_subscription_metadata(true), 0);
+
+        // 4. Blank-name URL import adopts server title first, and never downgrades to URL host fallback later.
+        let mut auto = ProfileMeta::new("p-auto", "");
+        auto.url = Some("https://fallback.example.com/sub".to_string());
+        wf.save_profile_meta(auto).unwrap();
+        let _ = wf.refresh_profile("p-auto", &with_title, None);
+        assert_eq!(wf.profiles.get("p-auto").unwrap().unwrap().name, "服务端标题");
+
+        let _ = wf.refresh_profile("p-auto", &no_title, None);
+        assert_eq!(wf.profiles.get("p-auto").unwrap().unwrap().name, "服务端标题");
+        assert!(wf.refresh_profile_metadata("p-auto", &no_title).unwrap());
+        assert_eq!(wf.profiles.get("p-auto").unwrap().unwrap().name, "服务端标题");
     }
 
 }

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { fade, fly, scale } from 'svelte/transition';
+  import { fly } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import { listen } from '@tauri-apps/api/event';
   import { store, ruleModeLabel, type Tab } from './lib/store.svelte';
@@ -9,6 +9,7 @@
   import ThemeControls from './lib/ThemeControls.svelte';
   import { formatRate } from './lib/format';
   import Icon from './lib/Icon.svelte';
+  import Drawer from './lib/Drawer.svelte';
   import UpdateModal from './lib/UpdateModal.svelte';
   import KernelUpdateModal from './lib/KernelUpdateModal.svelte';
   import ConfirmModal from './lib/ConfirmModal.svelte';
@@ -181,24 +182,7 @@
     // Always re-read: the backend is the authority (a failed toggle keeps it).
     await store.refreshPrefs();
   }
-  function onWindowKeydown(e: KeyboardEvent): void {
-    if (e.key !== 'Escape') return;
-    if (store.confirmDialog || store.updateModalOpen || store.kernelUpdateModalOpen) return;
-    if (closeAsk) {
-      if (!closeBusy) {
-        e.preventDefault();
-        closeAsk = false;
-      }
-      return;
-    }
-    if (store.appearanceOpen) {
-      e.preventDefault();
-      store.appearanceOpen = false;
-    }
-  }
 </script>
-
-<svelte:window onkeydown={onWindowKeydown} />
 
 <div class="frame">
   <!-- Borderless title bar: brand, status capsule (click → traffic page) and
@@ -382,29 +366,15 @@
     </div>
   </div>
 
-  <!-- Quick appearance popover (palette button in the dashboard header). -->
+  <!-- Quick appearance drawer (palette button in the dashboard header). -->
   {#if store.appearanceOpen}
-    <button
-      type="button"
-      class="appearance-backdrop"
-      aria-label="关闭外观面板"
-      onclick={() => (store.appearanceOpen = false)}
-    ></button>
-    <dialog
-      class="appearance"
-      open
-      aria-label="外观设置"
-      in:fly={{ y: -10, duration: 220, easing: cubicOut }}
-      out:fade={{ duration: 130 }}
+    <Drawer
+      title="外观"
+      subtitle="实时预览配色、边框与圆角"
+      width="400px"
+      scrim="subtle"
+      onclose={() => (store.appearanceOpen = false)}
     >
-      <div class="row appearance-head">
-        <h2>外观</h2>
-        <span class="spacer"></span>
-        <button type="button" class="round-btn sm" aria-label="关闭" onclick={() => (store.appearanceOpen = false)}>
-          <Icon name="close" size={15} />
-        </button>
-      </div>
-
       <ThemeControls>
         {#snippet field(title, hint, control, inline)}
           <div class="field" class:row={inline}>
@@ -414,49 +384,29 @@
           </div>
         {/snippet}
       </ThemeControls>
-
-      <button type="button" class="sm" onclick={() => theme.reset()}>
-        <Icon name="reset" size={13} />恢复默认外观
-      </button>
-    </dialog>
+      {#snippet footer()}
+        <button type="button" class="pill-cancel" onclick={() => theme.reset()}>
+          <Icon name="reset" size={13} />恢复默认外观
+        </button>
+      {/snippet}
+    </Drawer>
   {/if}
 
   {#if closeAsk}
-    <button
-      type="button"
-      class="close-backdrop"
-      aria-label="取消关闭"
-      tabindex="-1"
-      transition:fade={{ duration: 160 }}
-      onclick={() => {
+    <Drawer
+      title="关闭 Aether Clash"
+      width="420px"
+      zIndex="var(--z-modal)"
+      closable={!closeBusy}
+      onclose={() => {
         if (!closeBusy) closeAsk = false;
       }}
-    ></button>
-    <div
-      class="close-dialog"
-      role="dialog"
-      aria-modal="true"
-      aria-label="关闭 Aether Clash"
-      tabindex="-1"
-      in:scale={{ start: 0.94, duration: 200, easing: cubicOut }}
-      out:fade={{ duration: 130 }}
     >
-      <button
-        type="button"
-        class="close-x"
-        title="关闭（Esc）"
-        aria-label="取消关闭"
-        disabled={closeBusy}
-        onclick={() => (closeAsk = false)}
-      >
-        <Icon name="close" size={15} />
-      </button>
       <div class="close-hero">
         <span class="close-ico" aria-hidden="true">
           <Icon name="power" size={19} stroke={2} />
         </span>
         <div class="close-titles">
-          <h2>关闭 Aether Clash</h2>
           <p class="muted small">最小化到托盘会保持后台运行；直接退出会还原系统代理并停止内核。</p>
         </div>
       </div>
@@ -470,18 +420,20 @@
           <span class="track"></span>
         </label>
       </div>
-      <div class="close-actions">
-        <button type="button" class="pill-cancel" disabled={closeBusy} onclick={() => (closeAsk = false)}>
-          取消
-        </button>
-        <button type="button" class="pill-danger" disabled={closeBusy} onclick={quitApp}>
-          <Icon name="power" size={14} />直接退出
-        </button>
-        <button type="button" class="pill-primary" disabled={closeBusy} onclick={closeToTray}>
-          <Icon name="minimize" size={14} />最小化到托盘
-        </button>
-      </div>
-    </div>
+      {#snippet footer()}
+        <div class="close-actions">
+          <button type="button" class="pill-cancel" disabled={closeBusy} onclick={() => (closeAsk = false)}>
+            取消
+          </button>
+          <button type="button" class="pill-danger" disabled={closeBusy} onclick={quitApp}>
+            <Icon name="power" size={14} />直接退出
+          </button>
+          <button type="button" class="pill-primary" disabled={closeBusy} onclick={closeToTray}>
+            <Icon name="minimize" size={14} />最小化到托盘
+          </button>
+        </div>
+      {/snippet}
+    </Drawer>
   {/if}
 
   {#if store.drawer}
@@ -1023,144 +975,21 @@
     }
   }
 
-  /* ---- appearance popover ---- */
-  .appearance-backdrop {
-    position: fixed;
-    inset: 0;
-    background: transparent;
-    border: none;
-    border-radius: 0;
-    z-index: var(--z-popover);
-    padding: 0;
-    cursor: default;
-  }
-
-  /* The shared `button:hover` / `button:active` rules must never paint this
-     click-catcher: it is the transparent layer that keeps the theme preview
-     visible while the pointer is outside the panel. `.frame >` + `.backdrop`
-     only beat the global `button:hover:not(:disabled)` by specificity — no
-     `!important` needed. */
-  .frame > button.appearance-backdrop:hover:not(:disabled),
-  .frame > button.appearance-backdrop:active:not(:disabled) {
-    background: transparent;
-    border-color: transparent;
-    transform: none;
-    filter: none;
-  }
-
-  /* Native <dialog open> (implicit role=dialog, no a11y warning) with the UA
-     chrome reset so it renders as a popover card. */
-  .appearance {
-    position: fixed;
-    top: 40px;
-    right: 16px;
-    left: auto;
-    margin: 0;
-    width: 320px;
-    max-width: calc(100vw - 32px);
-    max-height: calc(100vh - 56px);
-    overflow-y: auto;
-    scrollbar-gutter: stable;
-    background: color-mix(in srgb, var(--card) 92%, transparent);
-    backdrop-filter: blur(18px) saturate(1.2);
-    color: var(--text);
-    border: 1px solid var(--line-strong);
-    border-radius: 20px;
-    padding: 16px;
-    box-shadow: var(--shadow);
-    z-index: var(--z-popover-panel);
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-
-  .appearance-head {
-    padding-bottom: 10px;
-    border-bottom: 1px solid var(--line);
-  }
-
+  /* ---- appearance & close drawer content ---- */
   .field {
     display: flex;
     flex-direction: column;
     gap: 6px;
   }
 
-  /* ---- close confirmation ---- */
-  .close-backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(8, 10, 18, 0.52);
-    backdrop-filter: blur(5px);
-    border: none;
-    border-radius: 0;
-    z-index: var(--z-modal-backdrop);
-    padding: 0;
-    cursor: default;
-  }
-
-  /* The shared `button:hover` / `button:active` rules must never paint this
-     click-catcher (same reason as `.appearance-backdrop`). */
-  .frame > button.close-backdrop:hover:not(:disabled),
-  .frame > button.close-backdrop:active:not(:disabled) {
-    background: rgba(8, 10, 18, 0.52);
-    border-color: transparent;
-    transform: none;
-    filter: none;
-  }
-
-  :global(html[data-theme='light']) .close-backdrop,
-  :global(html[data-theme='light']) .frame > button.close-backdrop:hover:not(:disabled),
-  :global(html[data-theme='light']) .frame > button.close-backdrop:active:not(:disabled) {
-    background: rgba(20, 26, 48, 0.28);
-    border-color: transparent;
-    transform: none;
-    filter: none;
-  }
-
-  .close-dialog {
-    position: fixed;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    margin: 0;
-    width: min(432px, calc(100vw - 32px));
-    background: color-mix(in srgb, var(--card) 94%, transparent);
-    backdrop-filter: blur(18px) saturate(1.2);
-    color: var(--text);
-    border: 1px solid var(--line-strong);
-    border-radius: 22px;
-    padding: 20px 20px 18px;
-    box-shadow: var(--shadow);
-    z-index: var(--z-modal);
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-    outline: none;
-  }
-
-  .close-x {
-    position: absolute;
-    top: 14px;
-    right: 14px;
-    width: 30px;
-    height: 30px;
-    padding: 0;
-    border: none;
-    border-radius: 999px;
-    background: var(--card-2);
-    color: var(--muted);
-  }
-
-  .close-x:hover:not(:disabled) {
-    background: var(--card-hover);
-    color: var(--text);
-  }
-
   .close-hero {
     display: flex;
     align-items: center;
     gap: 12px;
-    padding-right: 34px;
+    padding: 12px;
+    border-radius: 14px;
+    background: var(--card-2);
+    border: 1px solid var(--line);
   }
 
   .close-ico {
@@ -1182,16 +1011,9 @@
     gap: 3px;
   }
 
-  .close-titles h2 {
-    margin: 0;
-    font-size: calc(15.5px * var(--ui-scale));
-    font-weight: 650;
-    color: var(--text-strong);
-  }
-
   .close-titles p {
     margin: 0;
-    line-height: 1.45;
+    line-height: 1.5;
   }
 
   .remember-row {
@@ -1199,7 +1021,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 10px 12px;
+    padding: 11px 12px;
     border-radius: 14px;
     background: var(--card-2);
     border: 1px solid var(--line);
@@ -1219,51 +1041,56 @@
   }
 
   .close-actions {
+    width: 100%;
     display: flex;
     align-items: center;
     justify-content: flex-end;
     gap: 8px;
     flex-wrap: wrap;
-    padding-top: 2px;
   }
 
-  .close-actions .pill-cancel,
-  .close-actions .pill-danger,
-  .close-actions .pill-primary {
+  .pill-cancel,
+  .pill-danger,
+  .pill-primary {
     height: 36px;
     padding: 0 15px;
     border: none;
     border-radius: 999px;
     font-size: calc(12.5px * var(--ui-scale));
     font-weight: 600;
+    white-space: nowrap;
+    flex: none;
+  }
+
+  .pill-cancel {
+    background: var(--card-2);
+    color: var(--text);
   }
 
   .close-actions .pill-cancel {
-    background: var(--card-2);
-    color: var(--text);
     margin-right: auto;
   }
 
-  .close-actions .pill-cancel:hover:not(:disabled) {
+  .pill-cancel:hover:not(:disabled) {
     background: var(--card-hover);
   }
 
-  .close-actions .pill-danger {
+  .pill-danger {
     background: var(--bad-soft);
     color: var(--bad);
   }
 
-  .close-actions .pill-danger:hover:not(:disabled) {
+  .pill-danger:hover:not(:disabled) {
     background: #e5484d;
     color: #ffffff;
   }
 
-  .close-actions .pill-primary {
+  .pill-primary {
     background: var(--primary);
     color: var(--on-primary);
   }
 
-  .close-actions .pill-primary:hover:not(:disabled) {
+  .pill-primary:hover:not(:disabled) {
     background: var(--primary-container);
     color: var(--on-primary-container);
   }
